@@ -25,6 +25,12 @@ on property:sys.boot_completed=1
     # vsync to a finished frame, against 12 ms with this (cpu capacities here: A53
     # 598, A72 1024, so anything above 58% only fits the big cores).
     write /dev/cpuctl/top-app/cpu.uclamp.min 65
+    # Up and running: from here on a restart or a kernel panic comes back to this system
+    # (LK's "boot recovery" flag; the recovery slot is where this kernel lives) instead
+    # of stopping at the fastboot screen, where only a host can take it further. Until
+    # here the flag says fastboot, so a system that does not get this far cannot loop.
+    # "reboot bootloader" still means fastboot.
+    write /sys/module/cappu_spike/parameters/exit recovery
 
 on post-fs-data
     # wpa_supplicant keeps its configuration and control sockets here, and neither it

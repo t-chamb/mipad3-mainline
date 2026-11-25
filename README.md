@@ -1311,6 +1311,30 @@ Not explained: one 2.4 s stall of a trivial GPU job at a screen-off with the old
 (the panel was not switched off in that cycle either). 1274 off/on cycles with three job
 tests running did not show it again.
 
+### Out of LineageOS 24 without a host (2026-11-25)
+
+Until now every exit from the mainline kernel stopped at LK's fastboot screen (the "fast
+boot" flag, RTC_PDN1 bit 13, set at every boot): a restart from the power menu or a
+kernel panic left the tablet waiting for a computer. LK acts on a second flag of the
+vendor kernel, "reboot recovery" (`rtc_mark_recovery`, RTC_PDN1 bits 5:4 = 01), and the
+recovery slot is where LineageOS 24's boot image lives.
+
+`/sys/module/cappu_spike/parameters/exit` takes `fastboot`, `recovery` or `normal`. The
+kernel starts with `fastboot`; `init.cappu.rc` writes `recovery` at
+`sys.boot_completed`. So:
+
+| exit | lands in |
+|---|---|
+| restart, panic, watchdog, after Android is up | LineageOS 24 again, about 70 s |
+| the same before Android is up | fastboot (a system that cannot boot does not loop) |
+| `reboot bootloader` | fastboot; `fastboot reboot` from there is LineageOS 19.1 |
+
+All three checked on the tablet (`reboot`, `echo c > /proc/sysrq-trigger`, `reboot
+bootloader`). Not tried: power off, which with a cable plugged in would end in the stock
+charger mode with nobody to press Power. From LineageOS 19.1 the way in is still its
+"restart to recovery". `normal` (the boot partition directly) still loops every 16 s
+after a warm reset out of this kernel.
+
 ### One umount that takes the data partition away (2026-11-25)
 
 Two restarts into fastboot while swapping test libraries in with bind mounts, both
