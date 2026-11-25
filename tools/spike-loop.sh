@@ -11,7 +11,7 @@
 # The spike is left running at the end. Its kernel sets the fastboot flag at boot, so
 # its next exit (restart, panic, watchdog, long-press) lands in fastboot again; from
 # there "fastboot reboot" boots LineageOS.
-# usage: spike-loop.sh        env: SPIKE=<boot image>
+# usage: spike-loop.sh        env: SPIKE=<boot image>, NOFLASH=1 to boot what is already there
 set -u
 [ -f "$(dirname "$0")/local.env" ] && . "$(dirname "$0")/local.env"
 SER=${ANDROID_SERIAL:?set ANDROID_SERIAL to the adb and fastboot serial of the tablet}
@@ -50,8 +50,21 @@ wait_for 300 anywhere || die "tablet not on USB (no spike gadget, fastboot or ad
 # fastboot is only used for commands after that. FLASHED=1 once the partition is written.
 FLASHED=0
 RECOVERY_DEV=/dev/block/platform/soc/11230000.mmc/by-name/recovery
+# NOFLASH=1: the recovery partition already holds this image; only boot it
+if [ "${NOFLASH:-0}" = 1 ]; then
+  FLASHED=1
+  if gadget; then
+    say "spike is running: restarting it (image already in recovery)"
+    sh_spike --wait 5 --timeout 30 '!cappu-helper restart || echo b > /proc/sysrq-trigger' >> $LOG 2>&1
+    wait_for 60 in_fastboot || die "tablet did not reach fastboot"
+  elif on_adb && ! in_fastboot; then
+    adb reboot bootloader
+  fi
+fi
 booted() { [ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
-if ! gadget && in_fastboot; then
+if [ $FLASHED = 1 ]; then
+  :
+elif ! gadget && in_fastboot; then
   # Nothing is running that could write the partition: go through LineageOS.
   timeout 20 fastboot getvar product >/dev/null 2>&1 \
     || die "fastboot not answering: hold Power for 15 to 20 s to restart the tablet"
@@ -59,7 +72,9 @@ if ! gadget && in_fastboot; then
   timeout 20 fastboot reboot >> $LOG 2>&1
   wait_for 300 booted || die "LineageOS did not come up after fastboot reboot"
 fi
-if gadget; then
+if [ $FLASHED = 1 ]; then
+  :
+elif gadget; then
   say "spike is running: uploading $(basename $SPIKE) to the recovery partition"
   if sh_spike --wait 5 --timeout 30 --upload $SPIKE recovery >> $LOG 2>&1; then
     FLASHED=1
@@ -75,14 +90,26 @@ if gadget; then
     || die "could not talk to the running spike"
 elif on_adb && ! in_fastboot; then
   wait_for 300 booted || die "LineageOS on adb but not booted"
+  # Not straight after boot: twice on 2026-11-22 a push that started the moment
+  # sys.boot_completed turned 1 went wrong (once the tablet's USB stopped answering
+  # for good). Give the system time to finish switching its USB configuration.
+  UP=$(adb shell cat /proc/uptime 2>/dev/null | cut -d. -f1)
+  [ "${UP:-0}" -lt 90 ] && { say "LineageOS has been up for ${UP:-?} s: waiting until 90 s"; sleep $((90 - ${UP:-0})); }
   say "LineageOS is up: writing $(basename $SPIKE) to the recovery partition over adb"
   adb root >> $LOG 2>&1; sleep 3
   wait_for 30 on_adb || die "adb did not come back as root"
   SZ=$(stat -c %s $SPIKE); SUM=$(sha256sum $SPIKE | cut -d' ' -f1)
-  adb push $SPIKE /data/local/tmp/spike.img >> $LOG 2>&1 || die "adb push failed"
-  adb shell "dd if=/data/local/tmp/spike.img of=$RECOVERY_DEV bs=1048576 2>/dev/null; sync; rm /data/local/tmp/spike.img" >> $LOG 2>&1
-  GOT=$(adb shell "head -c $SZ $RECOVERY_DEV | sha256sum" | cut -d' ' -f1)
-  [ "$GOT" = "$SUM" ] || die "recovery partition does not match the image after writing (got $GOT)"
+  # Twice if need be: right after boot one write did not verify (2026-11-22), the
+  # second did.
+  for try in 1 2; do
+    adb push $SPIKE /data/local/tmp/spike.img >> $LOG 2>&1 || die "adb push failed"
+    adb shell "dd if=/data/local/tmp/spike.img of=$RECOVERY_DEV bs=1048576; sync; rm /data/local/tmp/spike.img" >> $LOG 2>&1
+    GOT=$(adb shell "head -c $SZ $RECOVERY_DEV | sha256sum" | cut -d' ' -f1)
+    [ "$GOT" = "$SUM" ] && break
+    say "recovery partition does not match the image after writing (try $try, got $GOT)"
+    sleep 5
+  done
+  [ "$GOT" = "$SUM" ] || die "recovery partition does not match the image after two writes"
   FLASHED=1
   say "written and verified; adb reboot bootloader"
   adb reboot bootloader

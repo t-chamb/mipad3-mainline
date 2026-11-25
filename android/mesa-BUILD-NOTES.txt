@@ -1,0 +1,58 @@
+Mesa 26.1.6 for Android (aarch64), PowerVR Vulkan driver + zink, 2026-11-23
+
+1. Host tools (need libclang-21-dev, libllvmspirvlib-21-dev, libclc-21-dev, llvm-21-dev;
+   SPIRV-Tools libraries built from the Android tree's external/SPIRV-Tools into
+   host-tools/, Ubuntu has no dev package for them):
+     meson setup build-compiler --native-file native-llvm21.ini -Dprefix=$PWD/host-tools \
+       -Dplatforms= -Dgallium-drivers= -Dvulkan-drivers= -Dllvm=enabled -Dmesa-clc=enabled \
+       -Dinstall-mesa-clc=true -Dtools=imagination -Dprecomp-compiler=enabled \
+       -Dinstall-precomp-compiler=true ...          -> mesa_clc, vtn_bindgen2, pco_clc
+2. Cross build (android-aarch64.cross: the Android tree's clang 22 with the NDK r26
+   sysroot; NDK r26's own clang 17 rejects the constant struct initialisers in
+   src/imagination/common/device_info):
+     PATH=host-tools/bin:$PATH meson setup build --cross-file android-aarch64.cross \
+       -Dplatforms=android -Dplatform-sdk-version=34 -Dandroid-stub=true -Dllvm=disabled \
+       -Dmesa-clc=system -Dprecomp-compiler=system -Dgallium-drivers=zink \
+       -Dvulkan-drivers=imagination -Degl=enabled -Dgles2=enabled -Dgbm=enabled \
+       -Dallow-fallback-for=libdrm ...
+     meson configure build -Dc_args/-Dcpp_args = -I<libdrm subproject> -I<...>/include/drm
+       (the imagination targets do not get the fallback libdrm's include path)
+     ninja -k 0      (only the libdrm man pages fail: no docutils)
+3. Results in out-android/: libvulkan_powervr_mesa.so (-> vendor/lib64/hw/vulkan.powervr.so),
+   libgallium_dri.so, libEGL.so (-> egl/libEGL_mesa.so), libGLESv2.so (-> egl/libGLESv2_mesa.so),
+   libgbm_mesa.so, dri_gbm.so.
+
+4. Source changes, pvr-android.patch (2026-11-23), all in src/imagination/vulkan:
+   a. VK_KHR_external_semaphore and _fd offered regardless of window-system platform
+      (PVR_USE_WSI_PLATFORM is false in the Android build). zink calls
+      vkImportSemaphoreFdKHR for every dma-buf it is handed (all gralloc buffers)
+      without checking for the extension: a jump through a null pointer in
+      zink_screen_export_dmabuf_semaphore, SurfaceFlinger dies in its first frame.
+   b. pvr_spm.c: a cached scratch buffer serves any request it is large enough for.
+      With the exact-size match, a window and an offscreen target of another size
+      drawn in turn freed and allocated a framebuffer-sized buffer (12 MB zeroed,
+      flushed and mapped by the kernel) at every vkCmdBeginRendering.
+   c. pvr_rt_dataset.c: render target datasets are shared between the render states
+      that match them in size, samples and layers (a table of 8 per device), the way
+      a VkFramebuffer's dataset is used by every render to it. Dynamic rendering
+      built and destroyed one per render pass.
+   d. pvr_usc.c: generated end-of-tile shaders are kept (48, by their inputs) instead
+      of being compiled for every render pass and every job.
+   e. pvr_arch_queue.c, OFF by default since 2026-11-24 (PVR_ASYNC_SUBMIT /
+      mesa.pvr.async.submit turns it on). It was switched off as the suspect for a
+      SurfaceFlinger hung in Fence::waitForever with the GPU idle; the cause was the
+      display controller (mipad3-dts README, "A compositor waiting for ever"), and
+      this change is not involved. Opt-in until soaked by itself. With it on,
+      vkQueueSubmit does not wait for the previous submission to
+      finish on the GPU. The order it enforced is handed to the kernel as a
+      dependency: one sync merged from everything pending, which the first job of
+      each type in the new submission waits for.
+   f. PVR_DEBUG_RENDERPASS (Android: mesa.pvr.debug.renderpass): one log line per
+      render pass with its area, attachments and load/store ops.
+   Not done, and next in the profile: the load-op shader is still generated for every
+   render pass (pvr_uscgen_loadop), and render state BOs are allocated per pass.
+5. At run time the driver needs PVR_I_WANT_A_BROKEN_VULKAN_DRIVER (not conformant on the
+   GX6250); on Android the property mesa.pvr.i.want.a.broken.vulkan.driver=1. Without it
+   vkEnumeratePhysicalDevices returns zero devices and no message in a release build.
+   mesa.zink.debug=rp turns on zink's render-pass tracking, which it has on by default
+   for the tilers on its list (the open PowerVR driver is not on it).

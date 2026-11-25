@@ -12,8 +12,12 @@ usage: spike-shell.py [--wait SEC] [--save DIR] [--timeout SEC] [--upload FILE T
   what reads back; both must match the file. Exit status 3 if they do not.
   A CMD given with a leading "!" (or one of the plain reboot commands) is sent without
   waiting for output: use it for commands that restart the tablet.
+  A CMD that does not finish within --timeout is killed on the spike (Ctrl-C byte).
+  Keep commands simple: toybox sh expands globs unsorted and can deadlock a pipeline
+  whose middle stage exits early.
 """
 import argparse
+import fcntl
 import glob
 import os
 import re
@@ -82,7 +86,11 @@ def run(fd, cmd, timeout):
                 # drop the echoed command line, if the remote tty echoes
                 first, _, rest = out.partition('\n')
                 return (rest if a in first else out).replace('\r', '')
-    raise TimeoutError('no end marker for %r within %ds' % (cmd, timeout))
+    # Do not leave it running: the spike's shell takes one command at a time, and one
+    # that never ends would block it for good. Ctrl-C makes the helper kill it.
+    os.write(fd, b'\x03')
+    drain(fd, 1.0)
+    raise TimeoutError('no end marker for %r within %ds (sent Ctrl-C)' % (cmd, timeout))
 
 
 def upload(fd, path, target):
@@ -94,7 +102,12 @@ def upload(fd, path, target):
         r, _, _ = select.select([fd], [], [], 0.5)
         if r:
             buf += os.read(fd, 4096)
-        if b'recv:' in buf or b'not found' in buf or time.time() > end:
+        if b'READY\n' in buf:
+            break
+        # a refusal is a reply line that starts with "recv:"; the kernel log echoes
+        # the helper's own "cappu-helper[1]: recv: ..." on this console as well
+        refused = re.search(rb'(?m)^recv: ', buf) or b'not found' in buf
+        if refused or time.time() > end:
             raise RuntimeError('spike did not accept the upload: %r' % buf[-200:])
     t0 = time.time()
     off = 0
@@ -125,15 +138,21 @@ def main():
     ap.add_argument('--timeout', type=int, default=60, help='seconds per command')
     ap.add_argument('--save', help='directory for per-command output files')
     ap.add_argument('--upload', nargs=2, metavar=('FILE', 'TARGET'))
+    ap.add_argument('--quiet', action='store_true', help='no message when the tablet is not there')
     ap.add_argument('cmds', nargs='*')
     args = ap.parse_args()
 
     dev = find_tty(args.wait)
     if not dev:
-        print('no 0525 gadget tty within %ds' % args.wait, file=sys.stderr)
+        if not args.quiet:
+            print('no 0525 gadget tty within %ds' % args.wait, file=sys.stderr)
         return 2
+    # one session at a time: the host's keepalive (android-host.sh) shares this channel
+    lock = open('/run/lock/cappu-spike-shell.lock', 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
     fd = open_raw(dev)
-    os.write(fd, b'\n')
+    # Ctrl-C first: clears a command left running by an earlier session
+    os.write(fd, b'\x03\n')
     drain(fd, 1.0)
     if args.save:
         os.makedirs(args.save, exist_ok=True)

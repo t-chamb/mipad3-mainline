@@ -3,11 +3,13 @@
 # `fastboot boot` (RAM only, nothing is written to the device). Header fields copy the
 # stock boot.img: base 0x40000000, kernel +0x80000, ramdisk +0x9000000, tags +0xe000000.
 set -e
-S=/mnt/aosp/mainline/src/linux
-O=/mnt/aosp/mainline/build-cappu
+# S, O, DTS and OUT can be overridden from the environment (bisecting, device tree variants)
+S=${S:-/mnt/aosp/mainline/src/linux}
+O=${O:-/mnt/aosp/mainline/build-cappu}
 D=/mnt/aosp/mainline/mipad3-dts
 T=/mnt/aosp/tmp/work/toybox-build/toybox
-OUT=$D/spike
+DTS=${DTS:-$D/mt8176-xiaomi-cappu.dts}
+OUT=${OUT:-$D/spike}
 # override with CMDLINE=... ; the default is the stage 1 command line
 : "${CMDLINE:=bootopt=64S3,32N2,64N2}"  # the real one is built in (CONFIG_CMDLINE): LK keeps only 99 characters
 mkdir -p $OUT/initramfs-src
@@ -15,7 +17,7 @@ mkdir -p $OUT/initramfs-src
 # DTB from the board file
 cpp -nostdinc -I $S/arch/arm64/boot/dts/mediatek -I $S/arch/arm64/boot/dts -I $S/include \
     -I $S/scripts/dtc/include-prefixes -undef -D__DTS__ -x assembler-with-cpp -P \
-    $D/mt8176-xiaomi-cappu.dts -o $OUT/cappu.pp.dts
+    $DTS -o $OUT/cappu.pp.dts
 dtc -q -I dts -O dtb -o $OUT/mt8176-xiaomi-cappu.dtb $OUT/cappu.pp.dts
 
 cat $O/arch/arm64/boot/Image.gz $OUT/mt8176-xiaomi-cappu.dtb > $OUT/Image.gz-dtb

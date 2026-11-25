@@ -1,0 +1,6 @@
+/dev/dri/card0            0666   system     graphics
+/dev/dri/card1            0666   system     graphics
+/dev/dri/renderD128       0666   system     graphics
+/dev/dma_heap/system      0444   system     system
+/dev/block/nbd*           0660   root       system
+/dev/ttyGS*               0660   root       system

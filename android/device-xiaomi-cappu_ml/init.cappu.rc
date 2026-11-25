@@ -1,0 +1,79 @@
+# Mi Pad 3 on a mainline kernel
+
+on early-fs
+    start vold
+
+on fs
+    mount_all /vendor/etc/fstab.${ro.hardware} --early
+    swapon_all /vendor/etc/fstab.${ro.hardware}
+
+on late-fs
+    mount_all /vendor/etc/fstab.${ro.hardware} --late
+
+on init
+    write /sys/block/zram0/comp_algorithm lz4
+
+on early-boot
+    mount debugfs debugfs /sys/kernel/debug
+    chmod 755 /sys/kernel/debug
+
+on property:sys.boot_completed=1
+    # The app in front on the two A72 cores, and those not below two thirds of their
+    # top frequency while it has something to do. Left to itself the scheduler runs
+    # an app's UI and render threads on the A53 cores half of the time and lets both
+    # clusters fall back to 0.5 GHz between frames: scrolling a list, 24 ms from
+    # vsync to a finished frame, against 12 ms with this (cpu capacities here: A53
+    # 598, A72 1024, so anything above 58% only fits the big cores).
+    write /dev/cpuctl/top-app/cpu.uclamp.min 65
+
+on post-fs-data
+    # wpa_supplicant keeps its configuration and control sockets here, and neither it
+    # nor the framework creates the directories: without them the interface cannot
+    # be added ("Conf file does not exist") and Wi-Fi stays off.
+    mkdir /data/vendor/wifi 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+
+on post-fs
+    # The USB gadget (a serial port and the network link that carries the block
+    # devices) is set up before init runs and has to stay as it is: nothing here may
+    # touch the UDC, so the generic configfs handling stays off and adb listens on
+    # TCP (service.adb.tcp.port in the vendor properties) instead of FunctionFS.
+    # init.usb.rc then starts adbd when sys.usb.config becomes "adb", the default of
+    # a debuggable build.
+    setprop sys.usb.configfs 0
+
+# Rendering stack (see graphics-render.mk): both are installed, the GPU is the default,
+# and "setprop persist.vendor.cappu.gfx sw" with a reboot goes to software rendering
+# (ANGLE on SwiftShader: OpenGL ES 3.1 where the GPU path has 2.0, at about half the
+# speed). persist properties are loaded between post-fs-data and zygote-start, and
+# nothing that draws starts before "boot". A read-only property can be set once: the
+# second block only takes effect where the first did not run.
+on zygote-start && property:persist.vendor.cappu.gfx=sw
+    setprop ro.hardware.egl angle
+    setprop ro.hardware.vulkan pastel
+    setprop ro.opengles.version 196608
+    setprop ro.vendor.cappu.gfx sw
+
+on early-boot
+    setprop ro.hardware.egl mesa
+    setprop ro.hardware.vulkan powervr
+    setprop ro.opengles.version 131072
+    setprop ro.vendor.cappu.gfx gpu
+    # There is no Gallium driver for the PowerVR: GLES is zink on the Vulkan driver, and
+    # Mesa has to be told. What is an environment variable elsewhere, Mesa on Android
+    # also reads from a property: the name in lower case with dots, under "mesa."
+    # (a "debug." or "vendor." prefix in front is tried first).
+    setprop mesa.loader.driver.override zink
+    # The Vulkan driver reports no device at all for a GPU it is not conformant on
+    # (every Rogue so far) unless PVR_I_WANT_A_BROKEN_VULKAN_DRIVER is set: without
+    # this, zink finds nothing to run on and SurfaceFlinger aborts with "no suitable
+    # EGLConfig".
+    setprop mesa.pvr.i.want.a.broken.vulkan.driver 1
+    # zink keeps a render pass open across texture uploads and the like only for the
+    # tile-based drivers it knows by name, and the open PowerVR driver is not on its
+    # list yet. Without this a window is drawn in two passes per frame, the second
+    # one starting with a reload of the whole surface.
+    setprop mesa.zink.debug rp
+    setprop debug.hwui.renderer skiagl
+    setprop debug.renderengine.backend skiaglthreaded

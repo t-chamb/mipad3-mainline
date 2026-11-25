@@ -25,7 +25,23 @@
  * Every failure is logged with its errno to /dev/kmsg, which reaches ramoops, so a
  * broken console or reboot path shows up in the next log.
  */
+#include <signal.h>
+#include <poll.h>
+#include <arpa/inet.h>
 #include <dirent.h>
+#include <linux/dm-ioctl.h>
+#include <linux/fib_rules.h>
+#include <linux/falloc.h>
+#include <linux/fs.h>
+#include <linux/loop.h>
+#include <linux/nbd.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/watchdog.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <errno.h>
 #include <drm/drm.h>
 #include <fcntl.h>
@@ -42,6 +58,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -132,6 +149,166 @@ static int deadman(int seconds, const char *flag)
 	return restart();
 }
 
+/* Android handover (see android_boot() below) */
+#define ANDROID_INIT	"/init.real"
+#define ANDROID_CONF	"/android-boot.conf"
+#define HELPER_PROC	"/helper-proc"
+
+/*
+ * Host-silence watchdog. Every way of losing the tablet so far (a gadget switch that
+ * did not come back, a shell command that never ended, a PHY register that made the
+ * receiver deaf on 2026-11-23) ended with somebody holding the Power key, because
+ * nothing on the tablet noticed that the host could no longer reach it. So: a child
+ * that restarts the tablet (into fastboot, where it can always be reached) when no
+ * command has arrived on the serial channel for LIMIT seconds. The host keeps a
+ * session alive with any command; "@watchdog SECONDS" changes the limit, 0 stops it.
+ * The same child holds the SoC's hardware watchdog, so a kernel that hangs is reset
+ * as well.
+ */
+#define HOST_SILENCE_LIMIT	600
+
+static void write_file(const char *path, const char *val);
+
+static struct host_seen {
+	volatile int64_t last;		/* CLOCK_MONOTONIC seconds of the last command */
+	volatile int64_t limit;		/* seconds of silence allowed, 0 = no limit */
+} *host_seen;
+
+static int64_t mono_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec;
+}
+
+static void host_was_here(void)
+{
+	if (host_seen)
+		host_seen->last = mono_now();
+}
+
+static int watchdog_loop(void)
+{
+	int wd = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
+	int64_t warned = 0;
+
+	if (wd >= 0) {
+		int t = 30;
+
+		if (ioctl(wd, WDIOC_SETTIMEOUT, &t) < 0)
+			klog("watchdog: WDIOC_SETTIMEOUT: %s", strerror(errno));
+		klog("watchdog: hardware watchdog armed, %d s", t);
+	} else {
+		klog("watchdog: /dev/watchdog: %s (host-silence check only)", strerror(errno));
+	}
+	for (;;) {
+		int64_t limit = host_seen->limit, quiet = mono_now() - host_seen->last;
+
+		if (wd >= 0)
+			ioctl(wd, WDIOC_KEEPALIVE, 0);
+		if (limit && quiet > limit) {
+			klog("watchdog: no host command for %lld s (limit %lld), restarting",
+			     (long long)quiet, (long long)limit);
+			/*
+			 * Not restart(): its sync() never returns when a block device
+			 * has lost its server, which is one of the cases this is for.
+			 * A sync that may hang goes to a child; and if reboot(2) hangs
+			 * as well (it runs the drivers' shutdown hooks), this process
+			 * no longer feeds the hardware watchdog, which then does it.
+			 */
+			if (fork() == 0) {
+				sync();
+				_exit(0);
+			}
+			sleep(3);
+			reboot(RB_AUTOBOOT);
+			write_file("/proc/sysrq-trigger", "b");
+			write_file(HELPER_PROC "/sysrq-trigger", "b");
+			for (;;)
+				pause();
+		} else if (limit && quiet > limit - 60 && warned != host_seen->last) {
+			klog("watchdog: no host command for %lld s, restart in under a minute",
+			     (long long)quiet);
+			warned = host_seen->last;
+		}
+		sleep(5);
+	}
+	return 0;
+}
+
+static void watchdog_start(void)
+{
+	pid_t pid;
+
+	host_seen = mmap(NULL, sizeof(*host_seen), PROT_READ | PROT_WRITE,
+			 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (host_seen == MAP_FAILED) {
+		host_seen = NULL;
+		klog("watchdog: mmap: %s", strerror(errno));
+		return;
+	}
+	host_seen->last = mono_now();
+	host_seen->limit = HOST_SILENCE_LIMIT;
+	pid = fork();
+	if (pid == 0) {
+		setsid();
+		_exit(watchdog_loop());
+	}
+}
+
+static int android_mode;	/* the shell child: run commands in init's root */
+static pid_t deadman_pid;	/* stood down once the host serves the block devices */
+static time_t android_handover;	/* when init was started */
+
+/*
+ * The shell child reaches init's root through a mount of proc that is private to it.
+ * That mount must not exist while init switches root: init moves every mount of the
+ * old root into the new one and aborts on one that has no directory there ("Unable
+ * to move mount at '/helper-proc'", the second boot attempt). So it is made late,
+ * well after the switch, in the old root that only this process still sees.
+ */
+static int helper_proc(void)
+{
+	if (access(HELPER_PROC "/1/root", F_OK) == 0)
+		return 1;
+	if (time(NULL) - android_handover < 15)
+		return 0;
+	mkdir(HELPER_PROC, 0555);
+	return mount("proc", HELPER_PROC, "proc", 0, NULL) == 0;
+}
+
+/*
+ * Bytes that arrived on the command channel while a command was running: the start of
+ * the next line.
+ */
+static char pending[8192];
+static size_t pending_len, pending_pos;
+
+static ssize_t tty_getc(int fd, char *c)
+{
+	if (pending_pos < pending_len) {
+		*c = pending[pending_pos++];
+		if (pending_pos == pending_len)
+			pending_pos = pending_len = 0;
+		return 1;
+	}
+	for (;;) {
+		ssize_t n = read(fd, c, 1);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		return n;
+	}
+}
+
+/*
+ * Run one command line and wait for it. The wait watches the command channel: a Ctrl-C
+ * byte (0x03) from the host kills the command's whole process group. Without that a
+ * command that never ends takes the shell with it, and only the Power key gets the
+ * tablet back: toybox sh deadlocks a pipeline whose middle stage exits early, because
+ * it leaks the read end of a pipe into the stage that writes to it (2026-11-22).
+ */
 static void run_line(int tty, char *line)
 {
 	pid_t pid = fork();
@@ -144,6 +321,14 @@ static void run_line(int tty, char *line)
 	if (pid == 0) {
 		int nul = open("/dev/null", O_RDONLY);
 
+		setpgid(0, 0);
+		if (android_mode && helper_proc() && chroot(HELPER_PROC "/1/root") == 0 && chdir("/") == 0 &&
+		    access("/system/bin/sh", X_OK) == 0) {
+			dup2(nul, 0);
+			dup2(tty, 1);
+			dup2(tty, 2);
+			execl("/system/bin/sh", "sh", "-c", line, (char *)NULL);
+		}
 		dup2(nul, 0);
 		dup2(tty, 1);
 		dup2(tty, 2);
@@ -155,7 +340,29 @@ static void run_line(int tty, char *line)
 		klog("serve: exec /bin/sh: %s", strerror(errno));
 		_exit(127);
 	}
-	waitpid(pid, &status, 0);
+	setpgid(pid, pid);
+	for (;;) {
+		struct pollfd p = { .fd = tty, .events = POLLIN };
+		pid_t r = waitpid(pid, &status, WNOHANG);
+		char c;
+
+		if (r == pid || (r < 0 && errno != EINTR))
+			break;
+		if (poll(&p, 1, 20) <= 0)
+			continue;
+		if (!(p.revents & POLLIN)) {
+			usleep(20000);	/* hung up: the outer loop reopens it after the command */
+			continue;
+		}
+		if (read(tty, &c, 1) != 1)
+			continue;
+		if (c == 3) {
+			klog("serve: Ctrl-C from the host, killing: %.80s", line);
+			kill(-pid, SIGKILL);
+		} else if (pending_len < sizeof(pending)) {
+			pending[pending_len++] = c;
+		}
+	}
 	while (waitpid(-1, NULL, WNOHANG) > 0)
 		;
 }
@@ -188,28 +395,37 @@ static uint32_t crc32_update(uint32_t crc, const unsigned char *p, size_t n)
 	return ~crc;
 }
 
-static int partition_by_name(const char *name, char *dev, size_t len)
+/*
+ * ROOT is "" while the helper is the whole system, and init's root (reached through the
+ * helper's private proc mount) once Android runs: the helper's own /sys and /dev are
+ * unmounted at the handover, and Android keeps block device nodes in /dev/block.
+ */
+static int partition_by_name(const char *root, const char *name, char *dev, size_t len)
 {
-	DIR *d = opendir("/sys/class/block");
+	char sys[128];
+	DIR *d;
 	struct dirent *e;
 	int found = 0;
 
+	snprintf(sys, sizeof(sys), "%s/sys/class/block", root);
+	d = opendir(sys);
 	if (!d)
 		return 0;
 	while (!found && (e = readdir(d))) {
-		char path[300], line[128], want[80];
+		char path[400], line[128], want[80];
 		FILE *f;
 
 		if (strncmp(e->d_name, "mmcblk0p", 8))
 			continue;
-		snprintf(path, sizeof(path), "/sys/class/block/%s/uevent", e->d_name);
+		snprintf(path, sizeof(path), "%s/%s/uevent", sys, e->d_name);
 		snprintf(want, sizeof(want), "PARTNAME=%s\n", name);
 		f = fopen(path, "r");
 		if (!f)
 			continue;
 		while (fgets(line, sizeof(line), f))
 			if (!strcmp(line, want)) {
-				snprintf(dev, len, "/dev/%s", e->d_name);
+				snprintf(dev, len, "%s/dev/%s%s", root, *root ? "block/" : "",
+					 e->d_name);
 				found = 1;
 			}
 		fclose(f);
@@ -226,12 +442,14 @@ static void recv_file(int tty, const char *args)
 	uint32_t crc = 0, crc_back = 0;
 	int out;
 
-	if (sscanf(args, "%lu %63s", &size, target) != 2 || !size || size > (64ul << 20)) {
-		dprintf(tty, "recv: usage: @recv SIZE recovery|/tmp/FILE (at most 64 MiB)\n");
+	if (sscanf(args, "%lu %63s", &size, target) != 2 || !size || size > (768ul << 20)) {
+		dprintf(tty, "recv: usage: @recv SIZE recovery|/tmp/FILE (at most 768 MiB)\n");
 		return;
 	}
 	if (!strcmp(target, "recovery")) {
-		if (!partition_by_name("recovery", dev, sizeof(dev))) {
+		const char *root = android_mode && helper_proc() ? HELPER_PROC "/1/root" : "";
+
+		if (!partition_by_name(root, "recovery", dev, sizeof(dev))) {
 			dprintf(tty, "recv: no partition named recovery\n");
 			return;
 		}
@@ -296,6 +514,8 @@ static void recv_file(int tty, const char *args)
 		crc_back);
 }
 
+static int gadget_net_test(void);
+
 static int serve(const char *tty)
 {
 	static char line[8192];
@@ -306,6 +526,28 @@ static int serve(const char *tty)
 		unsigned long lines = 0;
 		int fd = open(tty, O_RDWR | O_NOCTTY);
 
+		if (fd < 0 && android_mode) {
+			/* our /dev is gone; the node is in init's /dev, or made here */
+			char alt[96];
+
+			helper_proc();
+			snprintf(alt, sizeof(alt), HELPER_PROC "/1/root%s", tty);
+			fd = open(alt, O_RDWR | O_NOCTTY);
+			if (fd < 0) {
+				unsigned int maj = 0, min = 0;
+				FILE *f = fopen("/sys/class/tty/ttyGS0/dev", "r");
+
+				if (!f)
+					f = fopen(HELPER_PROC "/1/root/sys/class/tty/ttyGS0/dev", "r");
+				if (f) {
+					if (fscanf(f, "%u:%u", &maj, &min) == 2) {
+						mknod("/ttyGS0-helper", S_IFCHR | 0600, makedev(maj, min));
+						fd = open("/ttyGS0-helper", O_RDWR | O_NOCTTY);
+					}
+					fclose(f);
+				}
+			}
+		}
 		if (fd < 0) {
 			klog("serve: open %s: %s", tty, strerror(errno));
 			sleep(1);
@@ -323,10 +565,8 @@ static int serve(const char *tty)
 		klog("serve: %s open, waiting for commands", tty);
 		for (;;) {
 			char c;
-			ssize_t n = read(fd, &c, 1);
+			ssize_t n = tty_getc(fd, &c);
 
-			if (n < 0 && errno == EINTR)
-				continue;
 			if (n <= 0) {
 				klog("serve: read %s: %s (after %lu commands)", tty,
 				     n < 0 ? strerror(errno) : "end of file", lines);
@@ -334,6 +574,10 @@ static int serve(const char *tty)
 			}
 			if (c == '\r')
 				continue;
+			if (c == 3) {		/* Ctrl-C with nothing running: drop the line */
+				len = 0;
+				continue;
+			}
 			if (c != '\n') {
 				if (len < sizeof(line) - 1)
 					line[len++] = c;
@@ -345,12 +589,33 @@ static int serve(const char *tty)
 				continue;
 			if (!lines++)
 				klog("serve: first command received");
-			if (!strncmp(line, "@recv ", 6))
+			host_was_here();
+			if (!strncmp(line, "@watchdog ", 10)) {
+				if (host_seen) {
+					host_seen->limit = atoll(line + 10);
+					dprintf(fd, "watchdog: host-silence limit %lld s\n",
+						(long long)host_seen->limit);
+				} else {
+					dprintf(fd, "watchdog: not running\n");
+				}
+			} else if (!strncmp(line, "@recv ", 6)) {
 				recv_file(fd, line + 6);
-			else
+			} else if (!strcmp(line, "@gadget-net")) {
+				/*
+				 * The serial gadget cannot be unbound while its tty is open
+				 * (gserial_free_line() waits for the last close), and this
+				 * process is the one that has it open.
+				 */
+				close(fd);
+				fd = -1;
+				gadget_net_test();
+				break;		/* reopen the tty of whichever gadget is there now */
+			} else {
 				run_line(fd, line);
+			}
 		}
-		close(fd);
+		if (fd >= 0)
+			close(fd);
 		sleep(1);
 	}
 	return 0;
@@ -920,6 +1185,806 @@ static int dsirestart(int flags, int delay_us)
 	return 0;
 }
 
+/*
+ * Android handover.
+ *
+ * With /init.real in the ramdisk (Android's first-stage init, renamed by the boot image
+ * packer) this program does not serve a shell but prepares what Android's init cannot:
+ * the system, vendor and data images are not on the eMMC, they are network block
+ * devices served by the host over a USB network link. So: put up a USB gadget with a
+ * serial port and an NCM network function, configure the link, attach the NBD devices
+ * named in /android-boot.conf, and exec /init.real as PID 1.
+ *
+ * A child process stays behind with the serial shell: it runs its commands inside
+ * init's root (through a private mount of proc), which is the Android system once init
+ * has switched to it.
+ */
+
+static int write_str(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY), ret = -1;
+
+	if (fd < 0) {
+		klog("android: open %s: %s", path, strerror(errno));
+		return -1;
+	}
+	if (write(fd, val, strlen(val)) == (ssize_t)strlen(val))
+		ret = 0;
+	else
+		klog("android: write %s to %s: %s", val, path, strerror(errno));
+	close(fd);
+	return ret;
+}
+
+/*
+ * The USB gadget is the only way into the tablet, so every change to it must be able
+ * to undo itself: on 2026-11-22 a switch to the composite gadget that did not
+ * enumerate left the tablet running with no USB function, and only the Power key got
+ * it back. gadget_revert() puts the built-in serial gadget back.
+ */
+static char gadget_unbound[64];	/* the gadget device taken from g_serial */
+
+/* has a host configured whatever gadget is bound? */
+static int udc_configured(void)
+{
+	char path[320], state[32] = "";
+	struct dirent *e;
+	DIR *d = opendir("/sys/class/udc");
+	int ok = 0;
+
+	while (d && (e = readdir(d))) {
+		FILE *f;
+
+		if (e->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "/sys/class/udc/%.200s/state", e->d_name);
+		f = fopen(path, "r");
+		if (f) {
+			if (fgets(state, sizeof(state), f) && !strncmp(state, "configured", 10))
+				ok = 1;
+			fclose(f);
+		}
+	}
+	if (d)
+		closedir(d);
+	return ok;
+}
+
+static void gadget_revert(const char *why)
+{
+	int i;
+
+	klog("gadget: %s: back to the serial gadget", why);
+	write_str("/sys/kernel/config/usb_gadget/cappu/UDC", "\n");
+	if (gadget_unbound[0])
+		write_str("/sys/bus/gadget/drivers/g_serial/bind", gadget_unbound);
+	/* and if not even that comes back, a restart does (it lands in fastboot) */
+	for (i = 0; i < 200; i++) {
+		if (udc_configured())
+			return;
+		usleep(100000);
+	}
+	klog("gadget: no host on the serial gadget either, restarting");
+	restart();
+}
+
+/* release the UDC from the built-in legacy serial gadget, then build ACM + NCM in configfs */
+static int gadget_setup(const char *dev_mac, const char *host_mac)
+{
+	static const char *g = "/sys/kernel/config/usb_gadget/cappu";
+	char path[256], udc[256] = "";
+	struct dirent *e;
+	DIR *d;
+
+	d = opendir("/sys/bus/gadget/drivers/g_serial");
+	while (d && (e = readdir(d)))
+		if (!strncmp(e->d_name, "gadget", 6)) {
+			klog("android: unbinding %s from g_serial", e->d_name);
+			snprintf(gadget_unbound, sizeof(gadget_unbound), "%.60s", e->d_name);
+			write_str("/sys/bus/gadget/drivers/g_serial/unbind", e->d_name);
+		}
+	if (d)
+		closedir(d);
+
+	mkdir("/sys/kernel/config", 0755);
+	if (mount("none", "/sys/kernel/config", "configfs", 0, NULL) < 0 && errno != EBUSY)
+		klog("android: mount configfs: %s", strerror(errno));
+	if (mkdir(g, 0755) < 0 && errno != EEXIST) {
+		klog("android: mkdir %s: %s", g, strerror(errno));
+		gadget_revert("no configfs gadget");
+		return -1;
+	}
+#define G(sub) (snprintf(path, sizeof(path), "%s/%s", g, sub), path)
+	write_str(G("idVendor"), "0x0525");	/* the host tools look for this vendor */
+	write_str(G("idProduct"), "0xa4aa");	/* CDC composite: Ethernet and ACM */
+	mkdir(G("strings/0x409"), 0755);
+	write_str(G("strings/0x409/manufacturer"), "Linux mainline");
+	write_str(G("strings/0x409/product"), "Mi Pad 3 serial and network");
+	mkdir(G("functions/acm.GS0"), 0755);
+	mkdir(G("functions/ncm.usb0"), 0755);
+	write_str(G("functions/ncm.usb0/dev_addr"), dev_mac);
+	write_str(G("functions/ncm.usb0/host_addr"), host_mac);
+	mkdir(G("configs/c.1"), 0755);
+	mkdir(G("configs/c.1/strings/0x409"), 0755);
+	write_str(G("configs/c.1/strings/0x409/configuration"), "serial and network");
+	if (symlink("/sys/kernel/config/usb_gadget/cappu/functions/acm.GS0", G("configs/c.1/acm.GS0")) < 0 &&
+	    errno != EEXIST)
+		klog("android: link acm: %s", strerror(errno));
+	if (symlink("/sys/kernel/config/usb_gadget/cappu/functions/ncm.usb0", G("configs/c.1/ncm.usb0")) < 0 &&
+	    errno != EEXIST)
+		klog("android: link ncm: %s", strerror(errno));
+
+	d = opendir("/sys/class/udc");
+	while (d && (e = readdir(d)))
+		if (e->d_name[0] != '.')
+			snprintf(udc, sizeof(udc), "%s", e->d_name);
+	if (d)
+		closedir(d);
+	if (!udc[0]) {
+		gadget_revert("no UDC");
+		return -1;
+	}
+	if (write_str(G("UDC"), udc) < 0) {
+		gadget_revert("binding the composite gadget failed");
+		return -1;
+	}
+#undef G
+	klog("android: gadget bound to %s (ACM on ttyGS0, NCM on usb0)", udc);
+	return 0;
+}
+
+static int if_config(const char *ifname, const char *addr, const char *mask)
+{
+	struct ifreq ifr = { 0 };
+	struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+	int s = socket(AF_INET, SOCK_DGRAM, 0), ret = -1;
+
+	if (s < 0)
+		return -1;
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+	sin->sin_family = AF_INET;
+	if (inet_pton(AF_INET, addr, &sin->sin_addr) != 1 || ioctl(s, SIOCSIFADDR, &ifr) < 0)
+		goto out;
+	if (inet_pton(AF_INET, mask, &sin->sin_addr) != 1 || ioctl(s, SIOCSIFNETMASK, &ifr) < 0)
+		goto out;
+	if (ioctl(s, SIOCGIFFLAGS, &ifr) < 0)
+		goto out;
+	ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+	if (ioctl(s, SIOCSIFFLAGS, &ifr) < 0)
+		goto out;
+	ret = 0;
+out:
+	if (ret)
+		klog("android: configuring %s: %s", ifname, strerror(errno));
+	close(s);
+	return ret;
+}
+
+/*
+ * Keep the link's subnet routed once Android's netd runs. netd deletes every routing
+ * policy rule except those at priority 0 and ends its own list with "from all
+ * unreachable", so the main table, where the kernel put usb0's connected route, is no
+ * longer looked at: replies to the host stop, and with them the block devices that
+ * /system is mounted from (2026-11-23: init, zygote and netd itself all stuck in
+ * __wait_on_buffer from the second netd started). A rule at priority 0 survives.
+ */
+static int rule_subnet_to_main(const char *addr, const char *mask)
+{
+	struct {
+		struct nlmsghdr nh;
+		struct fib_rule_hdr frh;
+		char attrs[64];
+	} req = { 0 };
+	struct {
+		struct nlmsghdr nh;
+		struct nlmsgerr err;
+		char pad[64];
+	} ack = { 0 };
+	struct sockaddr_nl nl = { .nl_family = AF_NETLINK };
+	struct in_addr a, m;
+	struct rtattr *rta;
+	uint32_t prio = 0, net;
+	int s, ret = -1;
+
+	if (inet_pton(AF_INET, addr, &a) != 1 || inet_pton(AF_INET, mask, &m) != 1)
+		return -1;
+	net = a.s_addr & m.s_addr;
+
+	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.frh));
+	req.nh.nlmsg_type = RTM_NEWRULE;
+	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
+	req.frh.family = AF_INET;
+	req.frh.dst_len = __builtin_popcount(m.s_addr);
+	req.frh.table = RT_TABLE_MAIN;
+	req.frh.action = FR_ACT_TO_TBL;
+
+	rta = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+	rta->rta_type = FRA_DST;
+	rta->rta_len = RTA_LENGTH(sizeof(net));
+	memcpy(RTA_DATA(rta), &net, sizeof(net));
+	req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+
+	rta = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+	rta->rta_type = FRA_PRIORITY;
+	rta->rta_len = RTA_LENGTH(sizeof(prio));
+	memcpy(RTA_DATA(rta), &prio, sizeof(prio));
+	req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+
+	s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (s < 0)
+		goto out;
+	if (sendto(s, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&nl, sizeof(nl)) < 0)
+		goto out;
+	if (recv(s, &ack, sizeof(ack), 0) < (ssize_t)NLMSG_LENGTH(sizeof(struct nlmsgerr)) ||
+	    ack.nh.nlmsg_type != NLMSG_ERROR) {
+		errno = EPROTO;
+		goto out;
+	}
+	if (ack.err.error && ack.err.error != -EEXIST) {
+		errno = -ack.err.error;
+		goto out;
+	}
+	ret = 0;
+out:
+	if (ret)
+		klog("android: policy rule for %s/%d: %s", addr, req.frh.dst_len, strerror(errno));
+	if (s >= 0)
+		close(s);
+	return ret;
+}
+
+/* has the host enumerated the composite gadget? (usb0 has carrier once NCM is configured) */
+static int gadget_wait_host(int seconds)
+{
+	int i;
+
+	for (i = 0; i < seconds * 10; i++) {
+		if (read_int_file("/sys/class/net/usb0/carrier") == 1)
+			return 0;
+		usleep(100000);
+	}
+	return -1;
+}
+
+static int read_full(int fd, void *buf, size_t n)
+{
+	size_t got = 0;
+
+	while (got < n) {
+		ssize_t r = read(fd, (char *)buf + got, n - got);
+
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			return -1;
+		got += r;
+	}
+	return 0;
+}
+
+static uint64_t be64(const unsigned char *p)
+{
+	uint64_t v = 0;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		v = v << 8 | p[i];
+	return v;
+}
+
+/*
+ * NBD "fixed newstyle" negotiation for the default export, as far as the kernel needs
+ * it: returns the connected socket, the export size and the transmission flags.
+ */
+static int nbd_negotiate(const char *host, int port, uint64_t *size, unsigned int *flags)
+{
+	static const unsigned char opt_export_name[] = {
+		'I', 'H', 'A', 'V', 'E', 'O', 'P', 'T', 0, 0, 0, 1, 0, 0, 0, 0 };
+	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(port) };
+	unsigned char buf[152], cflags[4] = { 0, 0, 0, 1 };	/* fixed newstyle */
+	struct timeval tmo = { .tv_sec = 4 }, none = { 0 };
+	unsigned int hflags;
+	int s, one = 1;
+
+	if (inet_pton(AF_INET, host, &sa.sin_addr) != 1)
+		return -1;
+	s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s < 0)
+		return -1;
+	/*
+	 * Nothing here may wait for ever: once an attach sat in this function until the
+	 * dead-man timer fired, with the first device already attached.
+	 */
+	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tmo, sizeof(tmo));
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof(tmo));
+	if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0)
+		goto fail;
+	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	if (read_full(s, buf, 18) || memcmp(buf, "NBDMAGICIHAVEOPT", 16)) {
+		errno = EPROTO;
+		goto fail;
+	}
+	hflags = buf[16] << 8 | buf[17];
+	if (hflags & 2)
+		cflags[3] |= 2;				/* no zeroes after the export data */
+	if (write(s, cflags, 4) != 4 ||
+	    write(s, opt_export_name, sizeof(opt_export_name)) != sizeof(opt_export_name))
+		goto fail;
+	if (read_full(s, buf, 10) || (!(hflags & 2) && read_full(s, buf + 10, 124))) {
+		errno = EPROTO;
+		goto fail;
+	}
+	*size = be64(buf);
+	*flags = buf[8] << 8 | buf[9];
+	/* the kernel's NBD client has timeouts of its own */
+	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none));
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
+	return s;
+fail:
+	close(s);
+	return -1;
+}
+
+/* attach one export to /dev/nbdN; a child process stays in NBD_DO_IT for its lifetime */
+static int nbd_attach(const char *dev, const char *host, int port)
+{
+	unsigned int flags;
+	uint64_t size;
+	int s, fd;
+	pid_t pid;
+
+	s = nbd_negotiate(host, port, &size, &flags);
+	if (s < 0)
+		return -1;
+	fd = open(dev, O_RDWR);
+	if (fd < 0) {
+		klog("android: open %s: %s", dev, strerror(errno));
+		close(s);
+		return -1;
+	}
+	if (ioctl(fd, NBD_SET_BLKSIZE, 4096UL) < 0 ||
+	    ioctl(fd, NBD_SET_SIZE_BLOCKS, (unsigned long)(size / 4096)) < 0 ||
+	    ioctl(fd, NBD_CLEAR_SOCK) < 0 ||
+	    ioctl(fd, NBD_SET_FLAGS, (unsigned long)flags) < 0 ||
+	    ioctl(fd, NBD_SET_SOCK, s) < 0) {
+		klog("android: setting up %s: %s", dev, strerror(errno));
+		close(fd);
+		close(s);
+		return -1;
+	}
+	pid = fork();
+	if (pid == 0) {
+		int nul = open("/dev/null", O_RDWR);
+
+		/*
+		 * This process is the connection for as long as it lives. Its own session and
+		 * no file of the caller's: a shell that started it must not wait for it, and
+		 * a Ctrl-C for the shell's command must not take the block device away.
+		 */
+		setsid();
+		if (nul >= 0) {
+			dup2(nul, 0);
+			dup2(nul, 1);
+			dup2(nul, 2);
+			if (nul > 2)
+				close(nul);
+		}
+		close(s);
+		ioctl(fd, NBD_DO_IT);
+		klog("android: %s: connection to %s:%d ended: %s", dev, host, port, strerror(errno));
+		_exit(1);
+	}
+	klog("android: %s is %s:%d, %llu MiB, flags %#x%s", dev, host, port,
+	     (unsigned long long)(size >> 20), flags, flags & 2 ? " (read-only)" : "");
+	close(fd);
+	close(s);
+	return pid < 0 ? -1 : 0;
+}
+
+/* the gadget switch of the Android handover on its own, for testing */
+/*
+ * A dm-crypt device on top of a network block device, so that what crosses the USB
+ * link is ciphertext. Not for secrecy (the key is in the boot image): the tablet's
+ * high-speed receiver cannot take certain bit patterns. One 1448-byte segment of the
+ * system image, three quarters of it 0xCC (ARM code padding), was never received, in
+ * any number of retransmissions, and stopped the fourth LineageOS boot for good
+ * (2026-11-23). TCP retransmits the same bytes; dm-crypt makes sure they are never
+ * such a pattern, in either direction. AES-XTS, 4096-byte sectors, the sector number
+ * as tweak: the host encrypts the read-only images the same way (nbd-encrypt.py).
+ */
+static int dm_crypt(const char *name, const char *backing, const char *cipher, const char *key)
+{
+	union {
+		struct dm_ioctl io;
+		char raw[1024];
+	} b;
+	struct dm_target_spec *spec;
+	uint64_t bytes = 0;
+	int ctl, fd, n, ret = -1;
+
+	fd = open(backing, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || ioctl(fd, BLKGETSIZE64, &bytes) < 0 || bytes < 4096) {
+		klog("android: size of %s: %s", backing, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	close(fd);
+	ctl = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
+	if (ctl < 0) {
+		klog("android: /dev/mapper/control: %s", strerror(errno));
+		return -1;
+	}
+
+#define DM_INIT()							\
+	do {								\
+		memset(&b, 0, sizeof(b));				\
+		b.io.version[0] = 4;					\
+		b.io.data_size = sizeof(b);				\
+		b.io.data_start = sizeof(struct dm_ioctl);		\
+		snprintf(b.io.name, sizeof(b.io.name), "%s", name);	\
+	} while (0)
+
+	DM_INIT();
+	if (ioctl(ctl, DM_DEV_CREATE, &b.io) < 0) {
+		klog("android: dm create %s: %s", name, strerror(errno));
+		goto out;
+	}
+	DM_INIT();
+	b.io.target_count = 1;
+	spec = (struct dm_target_spec *)(b.raw + b.io.data_start);
+	spec->sector_start = 0;
+	spec->length = (bytes / 4096) * 8;
+	if (cipher && cipher[0]) {
+		snprintf(spec->target_type, sizeof(spec->target_type), "crypt");
+		n = snprintf((char *)(spec + 1), sizeof(b) - b.io.data_start - sizeof(*spec),
+			     "%s %s 0 %s 0 2 sector_size:4096 iv_large_sectors", cipher, key,
+			     backing);
+	} else {
+		/* no cipher: the same device name and number over a plain image */
+		cipher = "linear";
+		snprintf(spec->target_type, sizeof(spec->target_type), "linear");
+		n = snprintf((char *)(spec + 1), sizeof(b) - b.io.data_start - sizeof(*spec),
+			     "%s 0", backing);
+	}
+	spec->next = (sizeof(*spec) + n + 1 + 7) & ~7u;
+	if (ioctl(ctl, DM_TABLE_LOAD, &b.io) < 0) {
+		klog("android: dm table for %s: %s", name, strerror(errno));
+		goto remove;
+	}
+	DM_INIT();
+	if (ioctl(ctl, DM_DEV_SUSPEND, &b.io) < 0) {	/* without the suspend flag: resume */
+		klog("android: dm resume %s: %s", name, strerror(errno));
+		goto remove;
+	}
+	klog("android: %s is %s on %s, %llu MiB", name, cipher, backing,
+	     (unsigned long long)(bytes >> 20));
+	ret = 0;
+	goto out;
+remove:
+	DM_INIT();
+	ioctl(ctl, DM_DEV_REMOVE, &b.io);
+#undef DM_INIT
+out:
+	close(ctl);
+	return ret;
+}
+
+/*
+ * A loop device over an image file, with 4096-byte blocks and direct I/O, so that the
+ * file's pages are not cached twice. Returns the device's name in dev.
+ */
+static int loop_attach(const char *path, int ro, char *dev, size_t devlen)
+{
+	struct loop_config cfg;
+	int ctl, fd, lfd, n;
+
+	fd = open(path, (ro ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+	if (fd < 0) {
+		klog("android: %s: %s", path, strerror(errno));
+		return -1;
+	}
+	ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+	n = ctl >= 0 ? ioctl(ctl, LOOP_CTL_GET_FREE) : -1;
+	if (ctl >= 0)
+		close(ctl);
+	if (n < 0) {
+		klog("android: no free loop device: %s", strerror(errno));
+		close(fd);
+		return -1;
+	}
+	snprintf(dev, devlen, "/dev/loop%d", n);
+	lfd = open(dev, O_RDWR | O_CLOEXEC);
+	if (lfd < 0) {
+		klog("android: %s: %s", dev, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.fd = fd;
+	cfg.block_size = 4096;
+	cfg.info.lo_flags = LO_FLAGS_DIRECT_IO | (ro ? LO_FLAGS_READ_ONLY : 0);
+	snprintf((char *)cfg.info.lo_file_name, sizeof(cfg.info.lo_file_name), "%.63s", path);
+	if (ioctl(lfd, LOOP_CONFIGURE, &cfg) < 0) {
+		/* without direct I/O, if the file system under it will not have it */
+		cfg.info.lo_flags &= ~LO_FLAGS_DIRECT_IO;
+		if (ioctl(lfd, LOOP_CONFIGURE, &cfg) < 0) {
+			klog("android: LOOP_CONFIGURE %s on %s: %s", path, dev, strerror(errno));
+			close(lfd);
+			close(fd);
+			return -1;
+		}
+	}
+	close(lfd);
+	close(fd);
+	return 0;
+}
+
+/*
+ * Android from image files on a partition of the tablet itself, no host needed: mount
+ * the partition, put a loop device on each image, and let go of the mount point again
+ * (the loop devices keep the file system; Android's init would stop at a mount it
+ * cannot move into its new root). A missing image with a size is created empty and
+ * sparse, which is how the data and metadata images start: Android formats a device
+ * whose first block reads as zeros.
+ */
+static const char *local_mnt = "/host";
+struct local_image { char name[64]; long mb; int ro; };
+
+static int local_images(const char *part, const char *dir, const struct local_image *img,
+			int count, const char *cipher, const char *key)
+{
+	char path[320], dev[32], name[32];
+	int i, tries;
+
+	mkdir(local_mnt, 0700);
+	/* the eMMC is probed in the background */
+	for (tries = 0; tries < 100 && access(part, F_OK) < 0; tries++)
+		usleep(100000);
+	if (mount(part, local_mnt, "ext4", MS_NOATIME, NULL) < 0) {
+		klog("android: mount %s: %s", part, strerror(errno));
+		return -1;
+	}
+	for (i = 0; i < count; i++) {
+		snprintf(path, sizeof(path), "%s/%.63s/%.63s", local_mnt, dir, img[i].name);
+		if (access(path, F_OK) < 0 && img[i].mb > 0) {
+			int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+			if (fd < 0 || ftruncate(fd, (off_t)img[i].mb << 20) < 0) {
+				klog("android: create %s: %s", path, strerror(errno));
+				if (fd >= 0)
+					close(fd);
+				goto fail;
+			}
+			close(fd);
+			klog("android: created %s, %ld MiB, empty", path, img[i].mb);
+		}
+		if (loop_attach(path, img[i].ro, dev, sizeof(dev)) < 0)
+			goto fail;
+		snprintf(name, sizeof(name), "cappu-crypt%d", i);
+		if (dm_crypt(name, dev, cipher, key) < 0)
+			goto fail;
+	}
+	umount2(local_mnt, MNT_DETACH);
+	return 0;
+fail:
+	umount2(local_mnt, MNT_DETACH);
+	return -1;
+}
+
+/*
+ * Give the blocks of a file that hold only zeros back to the file system (the image
+ * tools on Android write them out). The file reads the same afterwards.
+ */
+static int dig_holes(const char *path)
+{
+	static char buf[1 << 20], zero[1 << 20];
+	long long off = 0, freed = 0;
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+	while ((n = pread(fd, buf, sizeof(buf), off)) > 0) {
+		if (n == sizeof(buf) && !memcmp(buf, zero, sizeof(buf))) {
+			if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, n) < 0) {
+				perror("fallocate");
+				close(fd);
+				return 1;
+			}
+			freed += n;
+		}
+		off += n;
+	}
+	fsync(fd);
+	close(fd);
+	printf("%s: %lld MiB of zeros released\n", path, freed >> 20);
+	return n < 0;
+}
+
+static int gadget_net_test(void)
+{
+	int tries;
+
+	if (gadget_setup("02:77:00:00:00:02", "02:77:00:00:00:01") < 0)
+		return 1;
+	for (tries = 0; tries < 50 && if_config("usb0", "10.77.0.2", "255.255.255.0") < 0; tries++)
+		usleep(100000);
+	if (tries == 50 || gadget_wait_host(30) < 0) {
+		gadget_revert("the host did not take up the network link");
+		return 1;
+	}
+	klog("gadget: the host is on the network link");
+	return 0;
+}
+
+static int nbdprobe(const char *host, int port)
+{
+	unsigned int flags;
+	uint64_t size;
+	int s = nbd_negotiate(host, port, &size, &flags);
+
+	if (s < 0) {
+		printf("nbdprobe: %s:%d: %s\n", host, port, strerror(errno));
+		return 1;
+	}
+	printf("nbdprobe: %s:%d: %llu bytes, flags %#x\n", host, port, (unsigned long long)size, flags);
+	close(s);
+	return 0;
+}
+
+/*
+ * /android-boot.conf, one setting per line:
+ *   ip TABLET_ADDR NETMASK HOST_ADDR
+ *   mac TABLET_MAC HOST_MAC
+ *   nbd /dev/nbdN PORT
+ *   crypt CIPHER HEXKEY	(dm-crypt on every nbd device, in their order: dm-0, dm-1, ...)
+ */
+static int android_boot(void)
+{
+	char ip[32] = "10.77.0.2", mask[32] = "255.255.255.0", host[32] = "10.77.0.1";
+	char dev_mac[32] = "02:77:00:00:00:02", host_mac[32] = "02:77:00:00:00:01";
+	static char line[400], cipher[48], key[260], local_part[64], local_dir[64];
+	static struct local_image img[8];
+	struct { char dev[32]; int port; } nbd[8];
+	int n_nbd = 0, n_img = 0, i, tries;
+	FILE *f = fopen(ANDROID_CONF, "r");
+	pid_t pid;
+
+	while (f && fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "ip %31s %31s %31s", ip, mask, host) == 3 ||
+		    sscanf(line, "mac %31s %31s", dev_mac, host_mac) == 2 ||
+		    sscanf(line, "crypt %47s %259s", cipher, key) == 2 ||
+		    sscanf(line, "local %63s %63s", local_part, local_dir) == 2)
+			continue;
+		if (n_img < 8 && !strncmp(line, "image ", 6)) {
+			char mode[16] = "";
+
+			img[n_img].mb = 0;
+			if (sscanf(line, "image %63s %15s", img[n_img].name, mode) >= 1) {
+				img[n_img].ro = !strcmp(mode, "ro");
+				if (!img[n_img].ro)
+					img[n_img].mb = atol(mode);
+				n_img++;
+			}
+			continue;
+		}
+		if (n_nbd < 8 && sscanf(line, "nbd %31s %d", nbd[n_nbd].dev, &nbd[n_nbd].port) == 2)
+			n_nbd++;
+	}
+	if (f)
+		fclose(f);
+
+	if (local_part[0]) {
+		/*
+		 * Standing alone. The gadget and its address are there for a host that
+		 * may be plugged in (adb on the network link, the serial shell), and
+		 * nothing waits for one: no restart when the host stays silent.
+		 */
+		if (gadget_setup(dev_mac, host_mac) == 0) {
+			for (tries = 0; tries < 50 && if_config("usb0", ip, mask) < 0; tries++)
+				usleep(100000);
+			rule_subnet_to_main(ip, mask);
+		}
+		if (local_images(local_part, local_dir, img, n_img, cipher, key) < 0)
+			return -1;
+		if (host_seen)
+			host_seen->limit = 0;
+		/*
+		 * The fastboot flag stays set (cappu_spike.fastboot would take it
+		 * back): a reset from this kernel straight into the stock one ends in
+		 * a restart loop every 16 s, seen twice. So every exit from here goes
+		 * to LK's fastboot, and from there "fastboot reboot" or a long press
+		 * of the power key starts the regular system.
+		 */
+		klog("android: %d images from %s on %s", n_img, local_dir, local_part);
+		goto handover;
+	}
+
+	if (gadget_setup(dev_mac, host_mac) < 0)
+		return -1;
+	/* usb0 exists once the function is bound; the host needs a moment to enumerate */
+	for (tries = 0; tries < 50 && if_config("usb0", ip, mask) < 0; tries++)
+		usleep(100000);
+	if (tries == 50 || gadget_wait_host(30) < 0) {
+		gadget_revert("the host did not take up the network link");
+		return -1;
+	}
+	if (rule_subnet_to_main(ip, mask) < 0) {
+		gadget_revert("no routing policy rule for the link");
+		return -1;
+	}
+	klog("android: usb0 is %s, host %s, %d block devices to attach", ip, host, n_nbd);
+
+	for (i = 0; i < n_nbd; i++) {
+		/* the host brings its side up and starts serving when it sees the link */
+		for (tries = 0; tries < 300 && nbd_attach(nbd[i].dev, host, nbd[i].port) < 0; tries++)
+			usleep(200000);
+		if (tries == 300) {
+			klog("android: no answer from %s:%d for %s", host, nbd[i].port, nbd[i].dev);
+			gadget_revert("no block device server on the host");
+			return -1;
+		}
+	}
+
+	for (i = 0; cipher[0] && i < n_nbd; i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "cappu-crypt%d", i);
+		if (dm_crypt(name, nbd[i].dev, cipher, key) < 0) {
+			gadget_revert("no dm-crypt device");
+			return -1;
+		}
+	}
+
+handover:
+	/*
+	 * Android suspends when nothing holds a wakelock, and a suspended tablet drops
+	 * the link its root filesystem comes over. (Kept for the standalone boot too:
+	 * suspend and resume have not been tried on this kernel.)
+	 */
+	write_file("/sys/power/wake_lock", "cappu-bringup");
+
+	/* the host is there, and /tmp with the flag file is about to go */
+	if (deadman_pid > 0) {
+		kill(deadman_pid, SIGKILL);
+		waitpid(deadman_pid, NULL, 0);
+	}
+
+	/* the shell stays, in a child, and enters init's root for each command */
+	android_handover = time(NULL);
+	pid = fork();
+	if (pid == 0) {
+		android_mode = 1;
+		_exit(serve("/dev/ttyGS0"));
+	}
+
+	/*
+	 * Errors and worse only on the consoles from here on. In permissive mode every
+	 * SELinux denial is a kernel log line (thousands during a boot), and at the
+	 * spike's loglevel 8 each one is drawn on the framebuffer console and sent down
+	 * the serial gadget, in between the replies to the host's shell commands. A
+	 * console line is also written with interrupts off, and a repeating driver
+	 * warning was a steady source of late interrupts under Android. Everything is
+	 * still in dmesg.
+	 */
+	write_file("/proc/sys/kernel/printk", "4");
+
+	/* Android's init mounts these itself and takes a second mount of proc or sysfs as an error */
+	sync();
+	umount2("/tmp", MNT_DETACH);
+	umount2("/sys/kernel/config", MNT_DETACH);
+	umount2("/sys/kernel/debug", MNT_DETACH);
+	umount2("/sys/fs/pstore", MNT_DETACH);
+	umount2("/sys", MNT_DETACH);
+	umount2("/proc", MNT_DETACH);
+	umount2("/dev", MNT_DETACH);
+	execl(ANDROID_INIT, "init", (char *)NULL);
+	return -1;
+}
+
 static int init_main(void)
 {
 	static const struct { const char *src, *dir, *type; } fs[] = {
@@ -936,15 +2001,24 @@ static int init_main(void)
 	setenv("PATH", "/bin:/usr/bin", 1);
 	write_file("/proc/sys/kernel/sysrq", "1");
 
+	watchdog_start();
+
 	/* restart, into fastboot, unless a host session touches the flag file in time */
 	pid = fork();
 	if (pid == 0)
 		_exit(deadman(120, "/tmp/host-attached"));
+	deadman_pid = pid;
 
 	charger_setup(usbc_sink());
 	pid = fork();
 	if (pid == 0)
 		_exit(charge_guard());
+	if (access(ANDROID_INIT, X_OK) == 0) {
+		klog("init: %s present, handing over to Android", ANDROID_INIT);
+		android_boot();
+		/* only reached on failure, with the serial gadget back: serve the shell */
+		klog("init: Android handover failed, serving the shell instead");
+	}
 	klog("init: userspace up, serving /dev/ttyGS0");
 	return serve("/dev/ttyGS0");
 }
@@ -974,6 +2048,36 @@ int main(int argc, char **argv)
 	}
 	if (argc == 2 && !strcmp(argv[1], "restart"))
 		return restart();
+	if (argc == 4 && !strcmp(argv[1], "nbdprobe"))
+		return nbdprobe(argv[2], atoi(argv[3]));
+	/* the pieces of the Android handover one by one, for testing them from the shell */
+	if (argc == 6 && !strcmp(argv[1], "dmcrypt"))
+		return dm_crypt(argv[2], argv[3], argv[4], argv[5]) < 0;
+	if (argc == 4 && !strcmp(argv[1], "rule"))
+		return rule_subnet_to_main(argv[2], argv[3]) < 0;
+	if (argc == 3 && !strcmp(argv[1], "digholes"))
+		return dig_holes(argv[2]);
+	/* localimages MOUNTPOINT PARTITION DIR NAME[:ro|:MiB]...  (no cipher) */
+	if (argc >= 6 && !strcmp(argv[1], "localimages")) {
+		static struct local_image img[8];
+		int n;
+
+		local_mnt = argv[2];
+		for (n = 0; n < 8 && n + 5 < argc; n++) {
+			char *mode = strchr(argv[n + 5], ':');
+
+			if (mode)
+				*mode++ = 0;
+			snprintf(img[n].name, sizeof(img[n].name), "%s", argv[n + 5]);
+			img[n].ro = mode && !strcmp(mode, "ro");
+			img[n].mb = mode && !img[n].ro ? atol(mode) : 0;
+		}
+		return local_images(argv[3], argv[4], img, n, NULL, NULL) < 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "gadget-net"))
+		return gadget_net_test();	/* only works if nobody has ttyGS0 open */
+	if (argc == 5 && !strcmp(argv[1], "nbdattach"))
+		return nbd_attach(argv[2], argv[3], atoi(argv[4])) < 0;
 	if (argc == 3 && !strcmp(argv[1], "serve"))
 		return serve(argv[2]);
 	if (argc >= 4 && !strcmp(argv[1], "console"))

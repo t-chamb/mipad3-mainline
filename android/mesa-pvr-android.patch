@@ -1,0 +1,829 @@
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 2628ef0f..514293c0 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -62,6 +62,8 @@
+ #include "pvr_types.h"
+ #include "pvr_usc.h"
+ #include "pvr_winsys.h"
++#include "util/os_misc.h"
++#include "util/log.h"
+ #include "util/bitscan.h"
+ #include "util/bitset.h"
+ #include "util/compiler.h"
+@@ -582,8 +584,9 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
+          props.msaa_samples = 1;
+    }
+ 
+-   eot =
+-      pvr_usc_eot(device->pdevice->pco_ctx, &props, &device->pdevice->dev_info);
++   eot = pvr_usc_eot_get(device->pdevice->pco_ctx,
++                         &props,
++                         &device->pdevice->dev_info);
+    usc_temp_count = pco_shader_data(eot)->common.temps;
+ 
+    result = pvr_cmd_buffer_upload_usc(cmd_buffer,
+@@ -592,7 +595,7 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
+                                       4,
+                                       &usc_eot_program);
+ 
+-   ralloc_free(eot);
++   pvr_usc_eot_put(eot);
+ 
+    if (result != VK_SUCCESS)
+       return result;
+@@ -3220,16 +3223,25 @@ static inline VkResult pvr_render_targets_datasets_create(
+       if (render_target->valid_mask & BITFIELD_BIT(view_idx))
+          continue;
+ 
+-      result = pvr_arch_render_target_dataset_create(device,
+-                                                     rstate->width,
+-                                                     rstate->height,
+-                                                     hw_render->sample_count,
+-                                                     layers,
+-                                                     &rt_dataset);
+-      if (result != VK_SUCCESS) {
+-         pvr_render_targets_datasets_destroy(render_target);
+-         pthread_mutex_unlock(&render_target->mutex);
+-         return result;
++      rt_dataset = pvr_rt_dataset_cache_take(device,
++                                             rstate->width,
++                                             rstate->height,
++                                             hw_render->sample_count,
++                                             layers);
++      if (!rt_dataset) {
++         result = pvr_arch_render_target_dataset_create(device,
++                                                        rstate->width,
++                                                        rstate->height,
++                                                        hw_render->sample_count,
++                                                        layers,
++                                                        &rt_dataset);
++         if (result != VK_SUCCESS) {
++            pvr_render_targets_datasets_destroy(render_target);
++            pthread_mutex_unlock(&render_target->mutex);
++            return result;
++         }
++
++         pvr_rt_dataset_cache_add(device, rt_dataset);
+       }
+ 
+       render_target->valid_mask |= BITFIELD_BIT(view_idx);
+@@ -4753,6 +4765,70 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+ 
+    /* TODO: Check not in renderpess? */
+ 
++   /* Bring-up aid: one line per render pass (area, attachments, load and
++    * store ops) when PVR_DEBUG_RENDERPASS is set; on Android the property
++    * mesa.pvr.debug.renderpass. Shows what a GL client's frame turns into.
++    */
++   {
++      static int rp_log = -1;
++
++      if (rp_log < 0)
++         rp_log = os_get_option("PVR_DEBUG_RENDERPASS") != NULL;
++
++      if (rp_log) {
++         char buf[256];
++         int n = 0;
++
++         for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
++            const VkRenderingAttachmentInfo *a =
++               &pRenderingInfo->pColorAttachments[i];
++            struct pvr_image_view *iv =
++               pvr_image_view_from_handle(a->imageView);
++
++            if (!iv)
++               continue;
++
++            n += snprintf(buf + n,
++                          sizeof(buf) - n,
++                          " c%u %ux%u fmt %d s%u load %d store %d%s",
++                          i,
++                          iv->vk.extent.width,
++                          iv->vk.extent.height,
++                          iv->vk.format,
++                          iv->vk.image->samples,
++                          a->loadOp,
++                          a->storeOp,
++                          a->resolveMode ? " resolve" : "");
++         }
++
++         if (pRenderingInfo->pDepthAttachment &&
++             pRenderingInfo->pDepthAttachment->imageView) {
++            n += snprintf(buf + n,
++                          sizeof(buf) - n,
++                          " d load %d store %d",
++                          pRenderingInfo->pDepthAttachment->loadOp,
++                          pRenderingInfo->pDepthAttachment->storeOp);
++         }
++
++         if (pRenderingInfo->pStencilAttachment &&
++             pRenderingInfo->pStencilAttachment->imageView) {
++            n += snprintf(buf + n,
++                          sizeof(buf) - n,
++                          " st load %d store %d",
++                          pRenderingInfo->pStencilAttachment->loadOp,
++                          pRenderingInfo->pStencilAttachment->storeOp);
++         }
++
++         mesa_logi("renderpass area %d,%d %ux%u flags %#x:%s",
++                   pRenderingInfo->renderArea.offset.x,
++                   pRenderingInfo->renderArea.offset.y,
++                   pRenderingInfo->renderArea.extent.width,
++                   pRenderingInfo->renderArea.extent.height,
++                   pRenderingInfo->flags,
++                   n ? buf : " no colour");
++      }
++   }
++
+    suspend = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT_KHR;
+    resume = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT_KHR;
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index 64b0e324..1df28696 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -25,6 +25,7 @@
+ #include "pvr_free_list.h"
+ #include "pvr_instance.h"
+ #include "pvr_job_render.h"
++#include "pvr_rt_dataset.h"
+ #include "pvr_macros.h"
+ #include "pvr_physical_device.h"
+ #include "pvr_query.h"
+@@ -851,6 +852,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
+ 
+    simple_mtx_init(&device->rs_mtx, mtx_plain);
+    list_inithead(&device->render_states);
++   simple_mtx_init(&device->rt_dataset_cache_mtx, mtx_plain);
++   memset(device->rt_dataset_cache, 0, sizeof(device->rt_dataset_cache));
+ 
+    *pDevice = pvr_device_to_handle(device);
+ 
+@@ -937,6 +940,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
+    simple_mtx_unlock(&device->rs_mtx);
+    simple_mtx_destroy(&device->rs_mtx);
+ 
++   pvr_rt_dataset_cache_flush(device);
++   simple_mtx_destroy(&device->rt_dataset_cache_mtx);
++
+    pvr_arch_border_color_table_finish(device);
+    pvr_robustness_buffer_finish(device);
+    pvr_spm_finish_scratch_buffer_store(device);
+diff --git a/src/imagination/vulkan/pvr_arch_queue.c b/src/imagination/vulkan/pvr_arch_queue.c
+index 90a1408d..9b0ca465 100644
+--- a/src/imagination/vulkan/pvr_arch_queue.c
++++ b/src/imagination/vulkan/pvr_arch_queue.c
+@@ -29,6 +29,7 @@
+  * This file implements VkQueue, VkFence, and VkSemaphore
+  */
+ 
++#include "util/os_misc.h"
+ #include "pvr_queue.h"
+ 
+ #include <assert.h>
+@@ -917,6 +918,121 @@ static VkResult pvr_clear_last_submits_syncs(struct pvr_queue *queue)
+    return VK_SUCCESS;
+ }
+ 
++/* What a new submission has to come after: every job of the one before, of
++ * whatever type, because submissions to a queue take effect in order and the
++ * hardware runs the job types side by side.
++ *
++ * pvr_clear_last_submits_syncs() gets that by waiting, in vkQueueSubmit(), until
++ * the previous submission has finished on the GPU. An application that draws a
++ * frame while the last one renders then stops here for the length of a render,
++ * every frame. This hands the kernel the same order as a dependency instead:
++ * all that was pending becomes one sync that the first job of each type in the
++ * new submission waits for, and that the new submission's own signals wait for
++ * when it has no job of a type.
++ */
++static VkResult pvr_chain_last_submits_syncs(struct pvr_queue *queue)
++{
++   struct vk_sync *chained[PVR_JOB_TYPE_MAX * 2] = { NULL };
++   struct vk_sync_wait waits[PVR_JOB_TYPE_MAX * 2];
++   struct pvr_device *device = queue->device;
++   struct vk_sync_signal signal;
++   struct vk_sync_wait merged_wait;
++   struct vk_sync *merged = NULL;
++   uint32_t wait_count = 0;
++   VkResult result;
++
++   for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
++      if (queue->next_job_wait_sync[i]) {
++         waits[wait_count++] = (struct vk_sync_wait){
++            .sync = queue->next_job_wait_sync[i],
++            .stage_mask = ~(VkPipelineStageFlags2)0,
++            .wait_value = 0,
++         };
++      }
++
++      if (queue->last_job_signal_sync[i]) {
++         waits[wait_count++] = (struct vk_sync_wait){
++            .sync = queue->last_job_signal_sync[i],
++            .stage_mask = ~(VkPipelineStageFlags2)0,
++            .wait_value = 0,
++         };
++      }
++   }
++
++   if (!wait_count)
++      return VK_SUCCESS;
++
++   result = vk_sync_create(&device->vk,
++                           &device->pdevice->ws->syncobj_type,
++                           0U,
++                           0UL,
++                           &merged);
++   if (result != VK_SUCCESS)
++      goto err_wait_instead;
++
++   signal = (struct vk_sync_signal){
++      .sync = merged,
++      .stage_mask = ~(VkPipelineStageFlags2)0,
++      .signal_value = 0,
++   };
++
++   result = device->ws->ops->null_job_submit(device->ws,
++                                             waits,
++                                             wait_count,
++                                             &signal);
++   if (result != VK_SUCCESS)
++      goto err_wait_instead;
++
++   merged_wait = (struct vk_sync_wait){
++      .sync = merged,
++      .stage_mask = ~(VkPipelineStageFlags2)0,
++      .wait_value = 0,
++   };
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(chained); i++) {
++      result = vk_sync_create(&device->vk,
++                              &device->pdevice->ws->syncobj_type,
++                              0U,
++                              0UL,
++                              &chained[i]);
++      if (result != VK_SUCCESS)
++         goto err_wait_instead;
++
++      signal.sync = chained[i];
++
++      result =
++         device->ws->ops->null_job_submit(device->ws, &merged_wait, 1, &signal);
++      if (result != VK_SUCCESS)
++         goto err_wait_instead;
++   }
++
++   vk_sync_destroy(&device->vk, merged);
++
++   for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
++      if (queue->next_job_wait_sync[i])
++         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[i]);
++
++      if (queue->last_job_signal_sync[i])
++         vk_sync_destroy(&device->vk, queue->last_job_signal_sync[i]);
++
++      queue->next_job_wait_sync[i] = chained[i];
++      queue->last_job_signal_sync[i] = chained[PVR_JOB_TYPE_MAX + i];
++   }
++
++   return VK_SUCCESS;
++
++err_wait_instead:
++   for (uint32_t i = 0; i < ARRAY_SIZE(chained); i++) {
++      if (chained[i])
++         vk_sync_destroy(&device->vk, chained[i]);
++   }
++
++   if (merged)
++      vk_sync_destroy(&device->vk, merged);
++
++   return pvr_clear_last_submits_syncs(queue);
++}
++
+ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
+                                           struct vk_sync_signal *signals,
+                                           uint32_t signal_count)
+@@ -966,12 +1082,13 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
+    struct pvr_device *device = queue->device;
+    VkResult result;
+ 
+-   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count);
++   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count + 1);
+    if (!stage_waits)
+       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
+       struct vk_sync_signal next_job_wait_signal_sync;
++      struct vk_sync *next_job_wait_sync;
+       uint32_t stage_wait_count = 0;
+ 
+       for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
+@@ -990,16 +1107,25 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
+       if (!stage_wait_count)
+          continue;
+ 
++      /* The stage may be waiting for the previous submission already. */
++      if (queue->next_job_wait_sync[i]) {
++         stage_waits[stage_wait_count++] = (struct vk_sync_wait){
++            .sync = queue->next_job_wait_sync[i],
++            .stage_mask = ~(VkPipelineStageFlags2)0,
++            .wait_value = 0,
++         };
++      }
++
+       result = vk_sync_create(&device->vk,
+                               &device->pdevice->ws->syncobj_type,
+                               0U,
+                               0UL,
+-                              &queue->next_job_wait_sync[i]);
++                              &next_job_wait_sync);
+       if (result != VK_SUCCESS)
+          goto err_free_waits;
+ 
+       next_job_wait_signal_sync = (struct vk_sync_signal){
+-         .sync = queue->next_job_wait_sync[i],
++         .sync = next_job_wait_sync,
+          .stage_mask = ~(VkPipelineStageFlags2)0,
+          .signal_value = 0,
+       };
+@@ -1008,8 +1134,15 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
+                                                 stage_waits,
+                                                 stage_wait_count,
+                                                 &next_job_wait_signal_sync);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         vk_sync_destroy(&device->vk, next_job_wait_sync);
+          goto err_free_waits;
++      }
++
++      if (queue->next_job_wait_sync[i])
++         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[i]);
++
++      queue->next_job_wait_sync[i] = next_job_wait_sync;
+    }
+ 
+    STACK_ARRAY_FINISH(stage_waits);
+@@ -1029,7 +1162,21 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
+    struct pvr_device *device = driver_queue->device;
+    VkResult result;
+ 
+-   result = pvr_clear_last_submits_syncs(driver_queue);
++   /* Off unless asked for (PVR_ASYNC_SUBMIT, on Android the property
++    * mesa.pvr.async.submit), so that by default a submission waits for the one
++    * before it, as upstream. It was switched off as the suspect for a compositor
++    * left waiting on a fence with the GPU idle; that turned out to be the display
++    * controller, not this. It stays opt-in until it has been soaked by itself.
++    */
++   static int async_submit = -1;
++
++   if (async_submit < 0)
++      async_submit = os_get_option("PVR_ASYNC_SUBMIT") != NULL;
++
++   if (async_submit)
++      result = pvr_chain_last_submits_syncs(driver_queue);
++   else
++      result = pvr_clear_last_submits_syncs(driver_queue);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_spm.c b/src/imagination/vulkan/pvr_arch_spm.c
+index 5d1bcd95..08f74dc2 100644
+--- a/src/imagination/vulkan/pvr_arch_spm.c
++++ b/src/imagination/vulkan/pvr_arch_spm.c
+@@ -590,7 +590,7 @@ VkResult pvr_arch_spm_init_eot_state(
+ 
+    memcpy(props.tile_buffer_addrs, tile_buffer_addrs, sizeof(tile_buffer_addrs));
+ 
+-   eot = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
++   eot = pvr_usc_eot_get(device->pdevice->pco_ctx, &props, dev_info);
+    usc_temp_count = pco_shader_data(eot)->common.temps;
+ 
+    /* TODO: Create a #define in the compiler code to replace the 16. */
+@@ -600,7 +600,7 @@ VkResult pvr_arch_spm_init_eot_state(
+                                16,
+                                &spm_eot_state->usc_eot_program);
+ 
+-   ralloc_free(eot);
++   pvr_usc_eot_put(eot);
+ 
+    if (result != VK_SUCCESS)
+       return result;
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 75177a1e..26363379 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -51,6 +51,11 @@ struct pvr_compute_query_shader {
+    struct pvr_pds_upload pds_sec_code;
+ };
+ 
++/* Render target datasets a device keeps for its render states to share: one
++ * per size, sample count and layer count in use.
++ */
++#define PVR_RT_DATASET_CACHE_SIZE 8
++
+ struct pvr_device {
+    struct vk_device vk;
+    struct pvr_instance *instance;
+@@ -146,6 +151,12 @@ struct pvr_device {
+ 
+    simple_mtx_t rs_mtx;
+    struct list_head render_states;
++
++   /* Render target datasets, shared between the render states that match
++    * them: see pvr_rt_dataset_cache_take().
++    */
++   simple_mtx_t rt_dataset_cache_mtx;
++   struct pvr_rt_dataset *rt_dataset_cache[PVR_RT_DATASET_CACHE_SIZE];
+ };
+ 
+ struct pvr_device_memory {
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index f0192175..c0c1898e 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -32,6 +32,7 @@
+ #include "pvr_entrypoints.h"
+ #include "pvr_instance.h"
+ #include "pvr_macros.h"
++#include "pvr_usc.h"
+ #include "pvr_winsys.h"
+ #include "pvr_wsi.h"
+ 
+@@ -87,6 +88,7 @@ void pvr_physical_device_destroy(struct vk_physical_device *vk_pdevice)
+     * before freeing or that the freeing functions accept NULL pointers.
+     */
+ 
++   pvr_usc_eot_cache_flush(pdevice->pco_ctx);
+    ralloc_free(pdevice->pco_ctx);
+ 
+    pvr_wsi_finish(pdevice);
+@@ -136,8 +138,8 @@ static void pvr_physical_device_get_supported_extensions(
+       .KHR_external_fence_fd = true,
+       .KHR_external_memory = true,
+       .KHR_external_memory_fd = true,
+-      .KHR_external_semaphore = PVR_USE_WSI_PLATFORM,
+-      .KHR_external_semaphore_fd = PVR_USE_WSI_PLATFORM,
++      .KHR_external_semaphore = true,
++      .KHR_external_semaphore_fd = true,
+       .KHR_format_feature_flags2 = false,
+       .KHR_get_memory_requirements2 = true,
+       .KHR_incremental_present = PVR_USE_WSI_PLATFORM,
+@@ -1175,6 +1177,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
+    return VK_SUCCESS;
+ 
+ err_free_pco_ctx:
++   pvr_usc_eot_cache_flush(pdevice->pco_ctx);
+    ralloc_free(pdevice->pco_ctx);
+ 
+ err_free_pipeline_cache:
+diff --git a/src/imagination/vulkan/pvr_rt_dataset.c b/src/imagination/vulkan/pvr_rt_dataset.c
+index 8f110ce7..eaf7b492 100644
+--- a/src/imagination/vulkan/pvr_rt_dataset.c
++++ b/src/imagination/vulkan/pvr_rt_dataset.c
+@@ -60,6 +60,110 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset)
+    rt_dataset->vheap_rtc_bo = NULL;
+ }
+ 
++/* Creating a dataset costs a free list, four buffer objects and a kernel object,
++ * and destroying it as much again. With dynamic rendering every
++ * vkCmdBeginRendering() gets a render state of its own, so without this a
++ * dataset was built and torn down for every render pass of every frame.
++ *
++ * A dataset holds what the tiler needs for a render of a given size, nothing of
++ * the attachments. A framebuffer has one that every render to it uses, one
++ * after the other, also while earlier ones are still on the hardware (that is
++ * what the two sets of render target data in it are for). Render states of the
++ * same size share one in the same way.
++ */
++struct pvr_rt_dataset *pvr_rt_dataset_cache_take(struct pvr_device *device,
++                                                 uint32_t width,
++                                                 uint32_t height,
++                                                 uint32_t samples,
++                                                 uint32_t layers)
++{
++   struct pvr_rt_dataset *rt_dataset = NULL;
++
++   simple_mtx_lock(&device->rt_dataset_cache_mtx);
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(device->rt_dataset_cache); i++) {
++      struct pvr_rt_dataset *entry = device->rt_dataset_cache[i];
++
++      if (!entry || entry->width != width || entry->height != height ||
++          entry->samples != samples || entry->layers != layers)
++         continue;
++
++      entry->ref_count++;
++      rt_dataset = entry;
++      break;
++   }
++
++   simple_mtx_unlock(&device->rt_dataset_cache_mtx);
++
++   return rt_dataset;
++}
++
++/* For a dataset just created: its creator holds the first reference. It goes
++ * into the table if there is room, or an entry nobody uses to make room.
++ */
++void pvr_rt_dataset_cache_add(struct pvr_device *device,
++                              struct pvr_rt_dataset *rt_dataset)
++{
++   struct pvr_rt_dataset *evicted = NULL;
++   uint32_t slot = ARRAY_SIZE(device->rt_dataset_cache);
++
++   rt_dataset->ref_count = 1;
++   rt_dataset->cached = false;
++
++   simple_mtx_lock(&device->rt_dataset_cache_mtx);
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(device->rt_dataset_cache); i++) {
++      if (!device->rt_dataset_cache[i]) {
++         slot = i;
++         break;
++      }
++   }
++
++   if (slot == ARRAY_SIZE(device->rt_dataset_cache)) {
++      for (uint32_t i = 0; i < ARRAY_SIZE(device->rt_dataset_cache); i++) {
++         if (!device->rt_dataset_cache[i]->ref_count) {
++            evicted = device->rt_dataset_cache[i];
++            slot = i;
++            break;
++         }
++      }
++   }
++
++   if (slot < ARRAY_SIZE(device->rt_dataset_cache)) {
++      device->rt_dataset_cache[slot] = rt_dataset;
++      rt_dataset->cached = true;
++   }
++
++   simple_mtx_unlock(&device->rt_dataset_cache_mtx);
++
++   if (evicted)
++      pvr_render_target_dataset_destroy(evicted);
++}
++
++void pvr_render_target_dataset_release(struct pvr_rt_dataset *rt_dataset)
++{
++   struct pvr_device *device = rt_dataset->device;
++   bool destroy;
++
++   simple_mtx_lock(&device->rt_dataset_cache_mtx);
++   assert(rt_dataset->ref_count);
++   destroy = !--rt_dataset->ref_count && !rt_dataset->cached;
++   simple_mtx_unlock(&device->rt_dataset_cache_mtx);
++
++   if (destroy)
++      pvr_render_target_dataset_destroy(rt_dataset);
++}
++
++void pvr_rt_dataset_cache_flush(struct pvr_device *device)
++{
++   for (uint32_t i = 0; i < ARRAY_SIZE(device->rt_dataset_cache); i++) {
++      if (device->rt_dataset_cache[i])
++         pvr_render_target_dataset_destroy(device->rt_dataset_cache[i]);
++
++      device->rt_dataset_cache[i] = NULL;
++   }
++}
++
+ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
+ {
+    struct pvr_device *device = rt_dataset->device;
+diff --git a/src/imagination/vulkan/pvr_rt_dataset.h b/src/imagination/vulkan/pvr_rt_dataset.h
+index c0e56aaf..5995cc01 100644
+--- a/src/imagination/vulkan/pvr_rt_dataset.h
++++ b/src/imagination/vulkan/pvr_rt_dataset.h
+@@ -54,6 +54,12 @@ struct pvr_rt_dataset {
+ 
+    uint8_t rt_data_idx;
+ 
++   /* Render states using this dataset, and whether the device's table of
++    * datasets has it (pvr_rt_dataset_cache_take()).
++    */
++   uint32_t ref_count;
++   bool cached;
++
+    struct {
+       pvr_dev_addr_t mta_dev_addr;
+       pvr_dev_addr_t mlist_dev_addr;
+@@ -70,6 +76,17 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset);
+ 
+ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset);
+ 
++/* The device's table of datasets, shared between render states. */
++struct pvr_rt_dataset *pvr_rt_dataset_cache_take(struct pvr_device *device,
++                                                 uint32_t width,
++                                                 uint32_t height,
++                                                 uint32_t samples,
++                                                 uint32_t layers);
++void pvr_rt_dataset_cache_add(struct pvr_device *device,
++                              struct pvr_rt_dataset *rt_dataset);
++void pvr_render_target_dataset_release(struct pvr_rt_dataset *rt_dataset);
++void pvr_rt_dataset_cache_flush(struct pvr_device *device);
++
+ static inline void
+ pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
+ {
+@@ -77,7 +94,7 @@ pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
+       struct pvr_rt_dataset *rt_dataset = render_target->rt_dataset[valid_idx];
+ 
+       if (rt_dataset && render_target->valid_mask & BITFIELD_BIT(valid_idx))
+-         pvr_render_target_dataset_destroy(rt_dataset);
++         pvr_render_target_dataset_release(rt_dataset);
+ 
+       render_target->rt_dataset[valid_idx] = NULL;
+       render_target->valid_mask &= ~BITFIELD_BIT(valid_idx);
+diff --git a/src/imagination/vulkan/pvr_spm.c b/src/imagination/vulkan/pvr_spm.c
+index 5e66a692..c224ee85 100644
+--- a/src/imagination/vulkan/pvr_spm.c
++++ b/src/imagination/vulkan/pvr_spm.c
+@@ -184,7 +184,13 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
+     * framebuffers as the scratch buffer is only used during PRs and only one PR
+     * can ever be executed at any one time.
+     */
+-   if (store->head_ref && store->head_ref->size == size) {
++   /* A larger buffer serves a smaller framebuffer just as well: its users only
++    * take its address and lay their attachments out from there. Asking for an
++    * exact match made two render targets of different sizes used in turn, a
++    * window and an offscreen layer in every frame of a UI, free and allocate
++    * a framebuffer-sized buffer at each vkCmdBeginRendering().
++    */
++   if (store->head_ref && store->head_ref->size >= size) {
+       buffer = store->head_ref;
+    } else {
+       VkResult result;
+diff --git a/src/imagination/vulkan/pvr_usc.c b/src/imagination/vulkan/pvr_usc.c
+index 28e2e369..ad02620b 100644
+--- a/src/imagination/vulkan/pvr_usc.c
++++ b/src/imagination/vulkan/pvr_usc.c
+@@ -27,6 +27,7 @@
+ #include "pvr_sampler.h"
+ #include "pvr_usc.h"
+ #include "util/macros.h"
++#include "util/simple_mtx.h"
+ 
+ #define PVR_MAX_SAMPLE_COUNT 8
+ 
+@@ -180,6 +181,139 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
+    return build_shader(ctx, b.shader, &data);
+ }
+ 
++/* End-of-tile shaders are generated for every render pass that is begun and
++ * again for every job, and compiling one costs more than everything else a
++ * render pass needs set up. What goes into one is small: the emit count, two
++ * state words per emit (or the shared registers they are in) and the tile
++ * buffers. A render target that is drawn to again asks for the shader it had
++ * the time before, so a few dozen kept ones answer nearly every request.
++ */
++#define PVR_USC_EOT_CACHE_SIZE 48
++
++struct pvr_usc_eot_key {
++   pco_ctx *ctx;
++   unsigned emit_count;
++   unsigned shared_words;
++   unsigned msaa_samples;
++   unsigned num_output_regs;
++   uint32_t state[PVR_MAX_COLOR_ATTACHMENTS * ROGUE_NUM_PBESTATE_STATE_WORDS];
++   uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
++};
++
++static struct pvr_usc_eot_cache_entry {
++   struct pvr_usc_eot_key key;
++   pco_shader *shader;
++   unsigned users;
++} pvr_usc_eot_cache[PVR_USC_EOT_CACHE_SIZE];
++static unsigned pvr_usc_eot_cache_next;
++static simple_mtx_t pvr_usc_eot_cache_mtx = SIMPLE_MTX_INITIALIZER;
++
++pco_shader *pvr_usc_eot_get(pco_ctx *ctx,
++                            struct pvr_eot_props *props,
++                            const struct pvr_device_info *dev_info)
++{
++   struct pvr_usc_eot_key key;
++   pco_shader *shader;
++
++   if (props->emit_count > PVR_MAX_COLOR_ATTACHMENTS)
++      return pvr_usc_eot(ctx, props, dev_info);
++
++   /* All of it, padding included: the keys are compared as memory. */
++   memset(&key, 0, sizeof(key));
++   key.ctx = ctx;
++   key.emit_count = props->emit_count;
++   key.shared_words = props->shared_words;
++   key.msaa_samples = props->msaa_samples;
++   key.num_output_regs = props->num_output_regs;
++   for (unsigned u = 0; u < props->emit_count; ++u) {
++      if (props->shared_words) {
++         key.state[u] = props->state_regs[u];
++      } else {
++         key.state[u * ROGUE_NUM_PBESTATE_STATE_WORDS] =
++            props->state_words[u * ROGUE_NUM_PBESTATE_STATE_WORDS];
++         key.state[u * ROGUE_NUM_PBESTATE_STATE_WORDS + 1] =
++            props->state_words[u * ROGUE_NUM_PBESTATE_STATE_WORDS + 1];
++      }
++      key.tile_buffer_addrs[u] = props->tile_buffer_addrs[u];
++   }
++
++   simple_mtx_lock(&pvr_usc_eot_cache_mtx);
++   for (unsigned u = 0; u < PVR_USC_EOT_CACHE_SIZE; ++u) {
++      struct pvr_usc_eot_cache_entry *entry = &pvr_usc_eot_cache[u];
++
++      if (entry->shader && !memcmp(&entry->key, &key, sizeof(key))) {
++         entry->users++;
++         shader = entry->shader;
++         simple_mtx_unlock(&pvr_usc_eot_cache_mtx);
++         return shader;
++      }
++   }
++   simple_mtx_unlock(&pvr_usc_eot_cache_mtx);
++
++   shader = pvr_usc_eot(ctx, props, dev_info);
++
++   /* Keep it in place of the next entry in turn that nobody is using. If all
++    * are in use it stays out of the cache, and the put frees it.
++    */
++   simple_mtx_lock(&pvr_usc_eot_cache_mtx);
++   for (unsigned u = 0; u < PVR_USC_EOT_CACHE_SIZE; ++u) {
++      struct pvr_usc_eot_cache_entry *entry =
++         &pvr_usc_eot_cache[(pvr_usc_eot_cache_next + u) %
++                            PVR_USC_EOT_CACHE_SIZE];
++
++      if (entry->users)
++         continue;
++
++      if (entry->shader)
++         ralloc_free(entry->shader);
++
++      entry->key = key;
++      entry->shader = shader;
++      entry->users = 1;
++      pvr_usc_eot_cache_next =
++         (pvr_usc_eot_cache_next + u + 1) % PVR_USC_EOT_CACHE_SIZE;
++      break;
++   }
++   simple_mtx_unlock(&pvr_usc_eot_cache_mtx);
++
++   return shader;
++}
++
++void pvr_usc_eot_put(pco_shader *shader)
++{
++   simple_mtx_lock(&pvr_usc_eot_cache_mtx);
++   for (unsigned u = 0; u < PVR_USC_EOT_CACHE_SIZE; ++u) {
++      struct pvr_usc_eot_cache_entry *entry = &pvr_usc_eot_cache[u];
++
++      if (entry->shader == shader) {
++         assert(entry->users);
++         entry->users--;
++         simple_mtx_unlock(&pvr_usc_eot_cache_mtx);
++         return;
++      }
++   }
++   simple_mtx_unlock(&pvr_usc_eot_cache_mtx);
++
++   ralloc_free(shader);
++}
++
++/* For when a compiler context goes away: its shaders go with it. */
++void pvr_usc_eot_cache_flush(pco_ctx *ctx)
++{
++   simple_mtx_lock(&pvr_usc_eot_cache_mtx);
++   for (unsigned u = 0; u < PVR_USC_EOT_CACHE_SIZE; ++u) {
++      struct pvr_usc_eot_cache_entry *entry = &pvr_usc_eot_cache[u];
++
++      if (!entry->shader || entry->key.ctx != ctx)
++         continue;
++
++      assert(!entry->users);
++      ralloc_free(entry->shader);
++      memset(entry, 0, sizeof(*entry));
++   }
++   simple_mtx_unlock(&pvr_usc_eot_cache_mtx);
++}
++
+ /**
+  * Generate a transfer queue shader.
+  *
+diff --git a/src/imagination/vulkan/pvr_usc.h b/src/imagination/vulkan/pvr_usc.h
+index 67b3ccda..139893f1 100644
+--- a/src/imagination/vulkan/pvr_usc.h
++++ b/src/imagination/vulkan/pvr_usc.h
+@@ -43,6 +43,15 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
+                         struct pvr_eot_props *props,
+                         const struct pvr_device_info *dev_info);
+ 
++/* The same shader from a cache: to be given back with pvr_usc_eot_put(), not
++ * freed.
++ */
++pco_shader *pvr_usc_eot_get(pco_ctx *ctx,
++                            struct pvr_eot_props *props,
++                            const struct pvr_device_info *dev_info);
++void pvr_usc_eot_put(pco_shader *shader);
++void pvr_usc_eot_cache_flush(pco_ctx *ctx);
++
+ /* Transfer queue shader generation. */
+ struct pvr_tq_props {};
+ 

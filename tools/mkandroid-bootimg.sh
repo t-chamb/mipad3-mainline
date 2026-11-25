@@ -1,0 +1,67 @@
+#!/bin/bash
+# Pack a boot image that starts Android on the Mi Pad 3 from images served by the host:
+# the spike kernel and device tree, and Android's first-stage ramdisk with cappu-helper
+# put in front of init. The helper brings up the USB network link and the network block
+# devices, then runs Android's init (kept as /init.real). Never flashes.
+# usage: [CONF=FILE] [IMG=NAME] mkandroid-bootimg.sh [RAMDISK]
+#   RAMDISK: default, the ramdisk.img of the cappu_ml build
+#   CONF: what the helper is to do (default android-boot.conf: block devices from the
+#         host; android-boot-local.conf: image files on the tablet's own storage)
+#   IMG: name of the result under spike/ (default boot-android.img)
+set -e
+W=/mnt/aosp/tmp/work
+D=/mnt/aosp/mainline/mipad3-dts
+S=/mnt/aosp/mainline/src/linux
+T=$W/toybox-build/toybox
+OUT=$D/spike
+RD=${1:-/mnt/aosp/lineage-24.0/out/target/product/cappu_ml/ramdisk.img}
+[ -s "$RD" ] || { echo "no ramdisk at $RD" >&2; exit 1; }
+
+# kernel + DTB (and the checks against LK's rules) come from the spike packer
+$W/mkspike-bootimg.sh > $OUT/mkspike.log 2>&1 || { grep FAIL $OUT/mkspike.log; exit 1; }
+
+R=$OUT/android-ramdisk
+rm -rf $R && mkdir -p $R
+case "$(head -c 4 "$RD" | od -An -tx1 | tr -d ' ')" in
+  02214c18) lz4 -dc "$RD" ;;
+  1f8b*)    gzip -dc "$RD" ;;
+  *)        cat "$RD" ;;
+esac | (cd $R && cpio -idm --no-absolute-filenames --quiet 2>/dev/null) || true
+[ -f $R/init ] || { echo "no /init in $RD" >&2; exit 1; }
+
+{
+  # Android's ramdisk as it is, all owned by root, with init renamed
+  (cd $R && find . -mindepth 1 | sort) | while read -r p; do
+    p=${p#./}; f=$R/$p
+    if [ -L "$f" ]; then echo "slink /$p $(readlink "$f") 0777 0 0"
+    elif [ -d "$f" ]; then echo "dir /$p $(stat -c %a "$f") 0 0"
+    elif [ "$p" = init ]; then echo "file /init.real $f 0750 0 0"
+    else echo "file /$p $f $(stat -c %a "$f") 0 0"; fi
+  done
+  echo "file /init $W/cappu-init/cappu-helper 0750 0 0"
+  echo "file /android-boot.conf ${CONF:-$W/android-boot.conf} 0644 0 0"
+  echo "nod /dev/console 0600 0 0 c 5 1"
+  # a shell for the time before init has a /system
+  echo "dir /bin 0755 0 0"
+  echo "file /bin/toybox $T 0755 0 0"
+  for a in sh ls cat dmesg mount umount ps; do echo "slink /bin/$a toybox 0777 0 0"; done
+  echo "file /bin/cappu-helper $W/cappu-init/cappu-helper 0755 0 0"
+  for d in tmp mnt lib lib/firmware lib/firmware/brcm lib/firmware/powervr; do echo "dir /$d 0755 0 0"; done
+  # firmware for the drivers that probe before /vendor is there
+  FW=/mnt/aosp/lineage-19.1/vendor/xiaomi/cappu/proprietary/etc/firmware
+  echo "file /lib/firmware/powervr/rogue_4.40.2.51_v1.fw /mnt/aosp/mainline/firmware/rogue_4.40.2.51_v1.fw 0644 0 0"
+  echo "file /lib/firmware/brcm/brcmfmac4356-sdio.bin $FW/fw_bcmdhd.bin 0644 0 0"
+  echo "file /lib/firmware/brcm/brcmfmac4356-sdio.txt $FW/bcm94356wlsagbl_gpio_hwoob.txt 0644 0 0"
+  echo "file /lib/firmware/brcm/brcmfmac4356-sdio.xiaomi,cappu.txt $FW/bcm94356wlsagbl_gpio_hwoob.txt 0644 0 0"
+} | awk '!seen[$2]++' > $OUT/android-ramdisk.list
+grep -c . $OUT/android-ramdisk.list | sed 's/$/ entries in the ramdisk/'
+$OUT/gen_init_cpio $OUT/android-ramdisk.list | gzip -9 > $OUT/android-ramdisk.cpio.gz
+
+python3 /mnt/aosp/lineage-19.1/system/tools/mkbootimg/mkbootimg.py \
+  --header_version 0 --pagesize 2048 --board 1479347649 \
+  --base 0x40000000 --kernel_offset 0x00080000 --ramdisk_offset 0x09000000 \
+  --tags_offset 0x0e000000 \
+  --kernel $OUT/Image.gz-dtb --ramdisk $OUT/android-ramdisk.cpio.gz \
+  --cmdline "bootopt=64S3,32N2,64N2" \
+  -o $OUT/${IMG:-boot-android.img}
+ls -l $OUT/${IMG:-boot-android.img}

@@ -24,5 +24,5 @@ canary/*.o
 # reference trees that have their own homes (vendor kernel source, Fire HD 10 port)
 downstream-xiaomi8176_tb_c9_n.dts
 ref-mt8173-amazon-suez.dts
-# not run on the tablet yet
-userspace/tests/vk_disp.c
+# Mesa libraries built for Android: binaries, rebuilt from the recipe in BUILD-NOTES
+android/mesa-prebuilt/lib64/

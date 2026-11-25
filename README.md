@@ -4,27 +4,33 @@ Bring-up notes and tools for running mainline Linux on the Mi Pad 3 (MediaTek MT
 MT8173 family) from its stock bootloader. The kernel changes are in
 `github.com/t-chamb/linux`, branch `cappu-mainline` (v7.4-rc3 plus 16 commits).
 
-## Status (2026-11-22)
+## Status (2026-11-23)
 
 | Area | State |
 |------|-------|
 | Boot | From the stock LK and BL31 as an Android boot image in the recovery partition |
-| CPUs | All six (4x A53, 2x A72); no cpufreq or cpuidle yet |
+| CPUs | All six (4x A53, 2x A72); cpufreq (A53 0.5 to 1.7 GHz, A72 0.5 to 2.1 GHz) with thermal throttling; no cpuidle yet |
 | Storage | eMMC, HS400 |
 | Console | LK's framebuffer until the display driver binds; USB serial gadget; pstore |
-| Display | mediatek-drm, dual-link DSI, 1536x2048 at 60.3 Hz, panel power and backlight |
-| GPU | PowerVR GX6250 with drm/imagination and Mesa's Vulkan driver, offscreen only so far |
+| Display | mediatek-drm, dual-link DSI, 1536x2048 at 59.97 Hz, panel power (reset, bias at 5.6 V) and backlight; survives blanking and Android's display sleep |
+| GPU | PowerVR GX6250 with drm/imagination and Mesa's Vulkan driver; presents to the panel through VK_KHR_display at 60.3 frames per second. OpenGL ES 2.0 through zink: kmscube at 60 fps, glmark2 score 59 at 1536x2048 |
 | Power | bq24297 charger and bq27520 gauge; charges at about 1.4 A from a 3 A USB-C port |
-| Wi-Fi | BCM4356 probes over SDIO; scan and connect not tried |
-| Touch | driver probes; events not checked |
-| Not yet | IOMMU for the display (needed to present GPU buffers), Bluetooth, audio, cameras, USB role switching |
+| Wi-Fi | BCM4356 over SDIO (brcmfmac). Under Android: on, scans both bands through wificond and wpa_supplicant; connecting not tried yet |
+| Touch | FT5426 multi-touch works under Android (taps, swipes); the three keys below the panel are mapped (Recents, Home, Back) and lit, not yet confirmed by hand |
+| IOMMU | M4U with all six larbs; the display runs behind it from the first modeset |
+| Android | LineageOS 24 (Android 17), built from an own device tree, runs standalone from image files on the eMMC next to LineageOS 19.1 (or from images served over USB): home screen in about 100 s, usable by hand, all 4 GB of RAM, Google apps built in. Rendering on the GPU by default (zink on the PowerVR Vulkan driver, OpenGL ES 2.0), or on ANGLE over SwiftShader (OpenGL ES 3.1, about half the speed) with `persist.vendor.cappu.gfx=sw` |
+| USB | serial and network gadget; the high-speed receive side cannot take long runs of 0xCC (see "a packet the tablet cannot receive"): a PHY termination setting and dm-crypt on the block devices keep it out of the way, cause open |
+| Not yet | Bluetooth, audio, cameras, USB role switching |
 
 ## Layout
 
 | Path | What |
 |------|------|
 | `mt8176-xiaomi-cappu.dts` | working copy of the board device tree (ahead of the kernel branch) |
-| `cappu-spike.config` | kernel config fragment on top of the arm64 defconfig |
+| `cappu-spike.config` | kernel config fragment on top of the arm64 defconfig: the board and the bring-up aids |
+| `cappu-trim.config` | takes out what a Mi Pad 3 cannot use (other SoC families, PCI, SCSI, ...), to stay under LK's 28 MB |
+| `cappu-android.config` | what Android needs: Rust binder, dma-heaps, f2fs, zram, the netfilter set of AOSP's base fragment, userfaultfd, tracepoints for BPF |
+| `android/` | the LineageOS 24 device tree (`device/xiaomi/cappu_ml`), the minigbm patch, and the recipe for Mesa on Android |
 | `panel-nt35523-sharp.md` | the panel, as the vendor driver describes it |
 | `lk-display-registers.txt`, `los-display-registers.txt` | display registers as LK hands them over, and under the stock kernel |
 | `i2c-devices.txt` | I2C devices bound under the stock kernel (bus-address, name, driver) |
@@ -461,15 +467,10 @@ holds what has been verified on the tablet; the working tree is ahead of it.
 
 Still open:
 
-- The IOMMU for the display path, which Vulkan needs to scan out GPU buffers. With the
-  IOMMU, SMI common and all larbs enabled the M4U registers and mediatek-drm binds, but
-  the first modeset times out waiting for a vblank (no frame leaves the overlay); the
-  kernel then stalls in the fbcon takeover and the hung-task detector reboots it. With
-  only larb0 enabled the IOMMU driver refuses to register at all (-EINVAL: every node
-  with an `iommus` property needs its larb).
 - The touchscreen driver probes ("generic ft5x06 (01)") with VGP6/VGP4 as supplies;
   events not checked yet.
-- OD and AAL are left as mainline configures them (dither on, AAL enabled); CMDQ unused.
+- OD and AAL are left as mainline configures them (dither on, AAL enabled). CMDQ was unused
+  until 2026-11-24, see "A compositor waiting for ever".
 
 ### Test loop without fastboot downloads
 
@@ -482,3 +483,867 @@ partition itself; from LineageOS it is pushed over adb and written with `dd`, th
 verified by SHA-256. fastboot is only used for commands (`oem reboot-recovery`,
 `reboot`). `tools/fastboot-unstick.py` (in /mnt/aosp/tmp/work) confirms a hang: it
 tries to feed the stalled download and reports that the bootloader is not reading.
+
+## Display behind the IOMMU, and Vulkan on the panel (2026-11-22)
+
+Presenting GPU buffers needs the display behind the M4U: the Vulkan swapchain's buffers
+are not contiguous. Three things stood in the way.
+
+1. **Every larb has to be enabled.** With only larb0 the IOMMU driver refuses to
+   register (-EINVAL): each node with an `iommus` property needs its larb. The DTS now
+   enables the IOMMU, SMI common and all six larbs.
+
+2. **The overlay is still reading LK's framebuffer when the IOMMU comes up, and the
+   drivers stop its clocks under it.** LK hands over with OVL0 scanning out
+   0xfcf00000. Two separate things go wrong.
+
+   *Translation faults.* As soon as the larb turns translation on for that port the
+   reads fault (`fault type=0x5 iova=0xfd... larb=0 port=0`). The fix is the one the
+   device tree binding has for this case, and what the vendor kernel does with a fixed
+   MVA: keep the bootloader's framebuffer mapped 1:1 for the overlay.
+
+       lk_framebuffer: lk-framebuffer@fcf00000 {
+               reg = <0 0xfcf00000 0 0x2b00000>;
+               no-map;
+               iommu-addresses = <&ovl0 0 0xfcf00000 0 0x2b00000>;
+       };
+       &ovl0 { memory-region = <&lk_framebuffer>; };
+
+   mtk_iommu did not look at such regions at all, and needed three changes:
+
+   - `mtk_iommu_get_resv_regions()` calls `iommu_dma_get_resv_regions()`.
+   - A domain has no page table until its first device is attached, and the core
+     creates the direct mappings before that. `mtk_iommu_iova_to_phys()` dereferenced
+     the missing table (NULL pointer at 0.49 s, the first attempt); it now returns 0,
+     and `mtk_iommu_map()` returns -ENODEV, on which the core tries again after the
+     attach. It says so once: "IOMMU driver was not able to establish FW requested
+     direct mapping". Harmless here, since the larb applies the port's translation
+     enable only when it is next resumed.
+   - All multimedia devices of an MT8173 share one domain, and
+     `iommu_dma_init_domain()` keeps only the regions of the first device out of the
+     IOVA allocator. The overlay is not the first, so the allocator handed out
+     0xfe000000 for the new framebuffer, inside the mapped range: `__arm_v7s_map`
+     warned and fbdev setup failed with -ENOMEM. The DMA layer now reserves the regions
+     of every device that joins an initialised domain.
+
+   *Clocks stopped under a running overlay.* With the faults gone the first modeset
+   still hung on most boots: "vblank wait timed out", then the fbcon takeover stalls
+   and the hung-task detector reboots. A soak of the image with only the mapping:
+   0 good boots of 6 (8 of 9 hung counting earlier ones; the single good boot had been
+   taken for a fix). A tracer in the bring-up file (`cappu_ovl_state()`: is OVL0's
+   position counter moving, what does its SMI request line say) showed the moment:
+
+       iommu suspend, before:    ALIVE  rdma0 10000001 (greq 0)  INFRA_PDN 000000c0
+       iommu suspend, clock off: still  rdma0 90000001 (greq 1)  INFRA_PDN 000001c0
+       the overlay stands still after probe of ...
+       iommu resume, done:       ALIVE  ...
+
+   Runtime PM treats the IOMMU as idle once it has attached its devices and gates
+   `infra_m4u`. Every multimedia master reaches memory through the M4U, translated or
+   not, so the overlay's next request is simply not granted any more. It usually
+   resumes when the clock returns; when it does not, the overlay sits in "processing"
+   for good, the soft reset of the takeover never finishes (flow control state
+   `s_w_rst`), and no frame ever completes. The larb's clock is stopped the same way:
+   the driver core resumes a device's suppliers only for the duration of its probe,
+   so after the overlay's probe the larb is suspended under it (MMSYS CG0 bit 1 set
+   while DSI is still in video mode).
+
+   Two changes, each keeping a block powered for as long as the bootloader's use of
+   it lasts:
+
+   - mtk_iommu takes a runtime PM reference at probe and drops it in `sync_state()`,
+     that is when all of its consumers have been probed. (With consumers that have
+     no driver that never happens and the M4U clock stays on; `fw_devlink.sync_state=
+     timeout` would bound it.)
+   - mtk_disp_ovl checks at probe whether the overlay is enabled, and if so holds
+     its own runtime PM reference (and with it larb0, SMI common and the IOMMU) until
+     the first `clk_enable`, where it stops the engine as the vendor driver does:
+     engine and layers off, reset, wait for the idle or wait-for-SOF state.
+
+   Soak results (boots with a working display / boots):
+
+   | Image | Good |
+   |-------|------|
+   | identity mapping only | 0 / 6 |
+   | plus the overlay holding larb0 | 3 / 7 |
+   | plus the IOMMU held until sync_state | 13 / 13 |
+
+   `tools/spike-soak.sh N` boots the image in the recovery partition N times and
+   records each result; it only sends fastboot commands.
+
+   Result: no IOMMU fault at all (interrupt count 0), the overlay alive right up to
+   the DSI stop and in wait-for-SOF at the takeover,
+   `/sys/kernel/iommu_groups/0/reserved_regions` shows
+   `0xfcf00000 0xff9fffff direct`, framebuffers at 0xfc000000 and below, 60.33 Hz,
+   blank and unblank fine.
+
+   What this still depends on: the overlay is the first user of larb0 to be probed
+   (device tree order). A larb0 user probed before it would let the larb's clock stop
+   once, before the overlay holds it.
+
+3. A panel status read with the screen blanked ran into the powered-down host (seven
+   500 ms timeouts). `dsi_status` now reports `off` in that state.
+
+Vulkan on the panel: `userspace/tests/vk_disp.c` takes the display with
+VK_KHR_display, creates a FIFO swapchain (three 1536x2048 XRGB images) and draws the
+triangle of `vk_tri` in a moving viewport.
+
+    display "?": 1536x2048 px, 406x542 mm      (Mesa makes the size up from 96 dpi)
+    mode: 1536x2048 at 60.233 Hz
+    swapchain: 3 images, 1536x2048, format 44
+    PASS 300 frames, 60.33 frames per second, longest frame 16.9 ms
+
+During a run plane 0 scans out a buffer allocated by `vk_disp` (through the IOMMU at
+0xfb000000), RDMA0 reports no underrun, and the process uses about 10 % of one core, so
+no frame is copied by the CPU. Runs before and after a blank/unblank cycle both pass.
+
+These kernel changes (mtk_iommu, dma-iommu, mtk_disp_ovl, the `off` state of
+`dsi_status`, 8 bits per colour in the panel driver) and the DTS changes are in the
+working tree only, not yet in the kernel branch.
+
+Still open: touch events (the driver probes and the interrupt is registered, nobody has
+touched the screen while it ran), Bluetooth, audio and cpuidle.
+
+## OpenGL ES through zink, glmark2, Wi-Fi scan (2026-11-22)
+
+The PowerVR driver in Mesa is Vulkan only, so GLES has to come from zink on top of it.
+That is what an Android build would use as well (or ANGLE, on the same Vulkan driver).
+
+The GL stack does not fit in the boot image (libgallium needs LLVM: 229 MB unpacked).
+`userspace/mk-payload.py` packs it as a plain tar without the files the boot image
+already holds, `spike-shell.py --upload` sends it to `/tmp` over the serial shell
+(8.5 s), and `tar xf /tmp/gl.tar -C /` unpacks it over the RAM disk root.
+
+- **Thread stacks.** Everything crashed with SIGSEGV right after the first GL calls.
+  musl gives new threads 128 KiB unless the program's PT_GNU_STACK header says
+  otherwise, and Mesa overflows that in a worker thread with zink on this driver. Link
+  with `-Wl,-z,stack-size=8388608`, or patch a packaged binary with
+  `userspace/set-stack-size.py`.
+- **`userspace/tests/gles_tri.c`**: EGL on the surfaceless platform or on a GBM device,
+  a 256x256 framebuffer object, one triangle, five pixels read back and compared.
+  Passes exactly on surfaceless, on `/dev/dri/card1` (mediatek-drm) and on the render
+  node. Mesa picks zink by itself in all three cases; no driver override is needed.
+
+      GL_RENDERER zink Vulkan 1.2(PowerVR Rogue GX6250 (IMAGINATION_OPEN_SOURCE_MESA))
+      GL_VERSION  OpenGL ES 2.0 Mesa 26.1.6
+
+  ES 3 contexts are refused (EGL_BAD_MATCH).
+- **kmscube** (Alpine package, stack size patched) on the panel through GBM and KMS
+  page flips: 600 frames at 60.33 per second. It takes a readable stdin as "user
+  interrupted", so give it one that stays quiet (`sleep 14 | kmscube -D /dev/dri/card1`).
+- **glmark2-es2-drm** 2023.01 (Alpine edge package), fullscreen at 1536x2048: all 33
+  scenes run, score **59**. Full table in `glmark2-zink-gx6250.txt`. Simple scenes run
+  at 60 to 155 fps; the ones that render to textures at full size or have heavy
+  fragment shaders are slow (effect2d 4 to 12, terrain 2, shadow and refract 6). No
+  GPU error or reset in the kernel log; battery temperature rose from 26.5 to 30.3 C.
+- The Vulkan driver reports what a compositor stack needs for buffer sharing:
+  `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`,
+  `VK_KHR_external_fence_fd` and `_semaphore_fd`, `VK_KHR_sampler_ycbcr_conversion`,
+  `VK_KHR_timeline_semaphore`, `VK_KHR_swapchain` (92 extensions in all).
+
+Wi-Fi: `iw dev wlan0 scan` returns 23 networks on 2.4 GHz and 5 GHz, the strongest at
+-44 dBm. The interface comes up with Broadcom's default MAC address (the tablet's own
+is not in the NVRAM file used here), and without `regulatory.db` in the boot image the
+regulatory domain stays at the world default.
+
+With this the goals of the spike are met: mainline boots on all cores from the stock
+bootloader, the display, charger, eMMC, Wi-Fi radio and GPU work, and Vulkan and GLES
+both draw to the panel.
+
+## CPU frequency scaling and thermal (2026-11-22)
+
+LK hands over with the A53s at 1105 MHz and the A72s at 851.5 MHz, and until now they
+stayed there. `CONFIG_ARM_MEDIATEK_CPUFREQ=y` with the OPP tables of mt8173.dtsi:
+
+| | A53 (cpu0,1,4,5) | A72 (cpu2,3) |
+|---|---|---|
+| Frequencies | 507 to 1703 MHz, 8 steps | 507 to 2106 MHz, 8 steps |
+| Supply | MT6397 VCA15 (`vpca15`) | DA9212 buck A, SRAM on `vsramca7` 100 mV above |
+| At the top step | 1.125 V | 1.130 V, SRAM 1.150 V |
+| sha256 of 24 MB, bottom / top step | 2.19 s / 0.66 s | 1.14 s / 0.29 s |
+
+The tables were checked against the vendor's (`mt_cpufreq.c`): the A72 table is the
+vendor's 2.1 GHz speed-bin table, the A53 table has the vendor's frequencies with 12 to
+65 mV more. The supplies are the ones the vendor driver names (VPROC_CA53 is the
+MT6397's VCA15 buck, the A72s are on the DA9212 with VSRAM_CA57 tracking).
+
+Thermal: `mtk-thermal` (thermal controller behind the AUXADC, calibrated from the
+efuse) gives a `cpu-thermal` zone with the trips of mt8173.dtsi (68 and 85 C passive,
+115 C critical) and the two cpufreq cooling devices. All six cores hashing for 100 s:
+
+| Governor | Temperature | Throttling |
+|---|---|---|
+| step_wise (default) | 78 C after 2 s, 96 C and rising at 90 s | never past step 2 of 7 |
+| power_allocator | flat at 74 C | A72s held at 1.0 GHz, A53s at full speed |
+
+step_wise takes a step back whenever a reading is lower than the one before, so it
+never gets hold of a load like this. The config fragment makes power_allocator the
+default. Hashes computed during and after the runs are correct.
+
+Not done: CPU idle states (needs PSCI CPU_SUSPEND through the stock BL31, untested),
+SVS, and the MT8176's own compatible in the device tree.
+
+## A kernel configuration for Android (2026-11-22)
+
+- **Binder is Rust only.** `drivers/android/` in 7.4 has no C driver left:
+  `CONFIG_ANDROID_BINDER_IPC_RUST` (with binderfs built in) depends on `CONFIG_RUST`.
+  The build host needs rustc (1.85 or later; 1.100 here), `rust-src`, libclang and
+  `bindgen` (0.71.1 or later; `cargo install bindgen-cli` gave 0.73.2).
+  `make ARCH=arm64 rustavailable` says what is missing. The kernel itself is still
+  built with GCC.
+- **Size.** LK refuses a kernel that unpacks to more than 0x1c00000 bytes, and the
+  defconfig kernel with the bring-up options was at 27.77 MB. `cappu-trim.config`
+  switches off 172 options (other MediaTek SoCs' pin controllers and clocks, PCI,
+  SCSI/ATA/MTD, Ethernet, the USB controllers of other SoCs, KVM, SVE/SME, kexec,
+  KALLSYMS_ALL, ...). With the Android options added the Image is 22.48 MB.
+- **Android options.** `cappu-android.config` takes the base fragment of AOSP's
+  `kernel/configs` (android-6.12; the 6.18 files of the android-17.0.0_r1 tree are
+  empty) less what mainline does not have (ASHMEM, DM_DEFAULT_KEY, CPU_FREQ_TIMES,
+  UID_SYS_STATS, XT_MATCH_QUOTA2). netd's legacy iptables interface now sits behind
+  `NETFILTER_XTABLES_LEGACY`. /dev/mem stays on while bring-up needs it.
+
+`tools/build-cappu.sh` merges the three fragments in that order. The result boots in
+the spike: binderfs mounts with `binder`, `hwbinder` and `vndbinder`; f2fs, fuse,
+overlayfs, zram and the system and CMA dma-heaps are there; display, Vulkan, Wi-Fi,
+charger, cpufreq and thermal as before; 8 good boots of 8 in the soak.
+
+## Android userspace: first steps (2026-11-22, in progress)
+
+Target: LineageOS 24 (android-17.0.0_r1) from `/mnt/aosp/lineage-24.0`, with a new
+device tree `device/xiaomi/cappu_ml` (copy in `android/device-xiaomi-cappu_ml`),
+modelled on AOSP's `device/linaro/dragonboard`, the reference device for Android on a
+mainline kernel. First product: `cappu_ml_mini`, the "mini" Android of that tree (no
+zygote, no framework: init, service managers, logd, adbd, vold, a shell), to get the
+boot path right before anything with a screen.
+
+Build system, as found:
+
+- **Siso.** Android 17 runs Siso in place of ninja, and Siso takes its configuration
+  directory relative to the source tree: with `OUT_DIR` outside the tree it fails with
+  "failed to load @config//main.star". The output is on the SSD pool behind a symlink
+  `out` instead.
+- **Products that are not `lineage_*`** need two things that LineageOS's own products
+  get from `vendor/lineage`: `PRODUCT_SOURCE_ROOT_DIRS += -prebuilts/misc/protobuf_vendorcompat`
+  (else a duplicate module with `hardware/lineage/compat`), and `LINEAGE_BUILD` in the
+  environment after `lunch` (else `vendor/lineage/build/soong` misses its variables:
+  "unknown variable $(KERNEL_BUILD_OUT_PREFIX)").
+- `init.usb.rc`, `init.usb.configfs.rc` and `hosts` are modules now; the
+  `PRODUCT_COPY_FILES` lines of the old minimal product lists collide with them.
+- `tools/los24-build.sh` runs the build niced inside a systemd scope with a memory
+  limit: the build host runs other services.
+- With `LINEAGE_BUILD` set, a product that has the framework must be a LineageOS
+  product: the dexpreopt check wants `org.lineageos.platform` among the system server
+  jars. So the full product is `lineage_cappu_ml` and inherits
+  `vendor/lineage/config/common_full_tablet_wifionly.mk`; only the mini product stays
+  plain AOSP.
+
+State on 2026-11-22, 23:10: `cappu_ml_mini` builds (40 minutes, 54,000 steps; system
+153 MB sparse, vendor 2 MB, ramdisk 1.6 MB; kept in
+`/ssd/projects/aosp-out/cappu_ml-mini-images`) and `spike/boot-android.img` is packed
+from it. It has not run on the tablet yet. `lineage_cappu_ml` (software rendering:
+ANGLE on SwiftShader, minigbm with its generic dumb-buffer backend, drm_hwcomposer,
+the generic software HALs of hardware/interfaces) passed configuration and is building
+(160,000 steps).
+
+Boot path for bring-up, chosen so that nothing is written to the tablet's eMMC apart
+from the recovery partition the spike already uses:
+
+    LK -> kernel + ramdisk (recovery partition, Android boot image v0)
+       -> /init = cappu-helper: USB gadget ACM + NCM, 10.77.0.2 on usb0,
+          /dev/nbd0..2 = system, vendor, userdata served by the host (qemu-nbd)
+       -> exec /init.real = Android's first-stage init, fstab.cappu on /dev/block/nbd*
+       -> adb over TCP on the same link; the helper's serial shell stays, in a child
+          that enters init's root for each command
+
+- `tools/mkandroid-bootimg.sh` puts the helper in front of Android's ramdisk;
+  `tools/android-host.sh` exports the images, bound to the link's own address, and
+  configures the host side of the link when it appears.
+- The kernel command line (built in, LK passes only 99 characters) now carries
+  `androidboot.hardware=cappu androidboot.selinux=permissive`.
+- The helper's NBD negotiation (fixed newstyle, default export) is tested against
+  qemu-nbd on the host.
+
+Mesa for Android: the tree's `external/mesa3d` (26.1.0-devel) is generated for
+gfxstream only. Upstream 26.1.6, the release tested in the spike, configures against
+NDK r26 with `-Dplatforms=android -Dandroid-stub=true`, but the PowerVR driver compiles
+an OpenCL C library at build time: a cross build needs `mesa_clc` and `vtn_bindgen2`
+built for the host first (libclang, SPIRV-LLVM-Translator, libclc), then
+`-Dmesa-clc=system`. Not done yet. The UI can come up before that on ANGLE over
+SwiftShader, as the DragonBoard tree's software-rendering product does.
+
+### First Android boots (2026-11-22 23:20 to 2026-11-23 00:30)
+
+The minimal product, eleven boot attempts, each ending at the next missing piece. The
+console of each attempt comes back through LineageOS's pstore (`pull-crashlog.sh`).
+
+| # | How far | What was missing | Fix |
+|---|---------|------------------|-----|
+| 1 | helper: gadget, usb0, three NBD devices attached in 2.7 s; Android's first-stage init starts | `mount selinuxfs: Invalid argument` | SELinux was not among the active LSMs: `CONFIG_LSM="...,selinux,bpf"` (the defconfig's string does not name it) |
+| 2 | init mounts /system from nbd0, switches root | "Unable to move mount at '/helper-proc'" | the helper's private proc mount must not exist during the switch; it is made 15 s later, in the old root |
+| 3 | /vendor mounted, policy loaded, second stage, rc files parsed | `cgroup: Unknown subsys name 'cpuset'`, no process group, no service | `CONFIG_CPUSETS_V1=y` (and `MEMCG_V1`): Android mounts cpuset as a v1 hierarchy |
+| 4 | ueventd and apexd-bootstrap run, APEXes mounted, then stuck in `wait_for_coldboot_done` | every property set refused, "SELinux permission check failed", in a permissive system | see "PID 1 and nullfs" below |
+| 5-7, 10 | logd, servicemanager, vold, keystore2 start | "Using /dev/binder failed: unable to mmap transaction memory" in all of them | see "bindgen and the empty aligned struct" below |
+| 8, 9 | helper stuck attaching the block devices | qemu-nbd had reached its client limit: a tablet that resets leaves its connections half-open | `android-host.sh` starts fresh servers for every boot; the helper's negotiation has timeouts |
+| 11 | binder works; vold talks to servicemanager, /data (blank image) is formatted with mke2fs over NBD | keystore2 aborts (the minimal product has no KeyMint HAL), vold waits for it, init gives up after 20 s | product content, not kernel: the LineageOS product has the HALs |
+
+Also on the way: the helper's dead-man timer has to be stood down at the handover (it
+restarted two boots after 120 s), and `adb root` restarts adbd a few seconds after it
+returns, so a push right behind it fails (`boot-recovery-image.sh` waits for uid 0).
+
+**PID 1 and nullfs.** fs/fs_struct.c in 7.4 has `validate_fs_switch()`: when PID 1
+stops sharing its fs_struct ("VFS: Pid 1 stopped sharing filesystem state"), the old
+one gets nullfs as its root, on the grounds that no sane init does this. Android's
+init does: it starts the property service thread and then calls
+`unshare(CLONE_NEWNS)` from the main thread. The property thread stays on the old
+fs_struct, and from then on cannot open anything:
+
+    140   openat(AT_FDCWD, "/sys/fs/selinux/access", O_RDWR|O_CLOEXEC) = -1 ENOENT
+
+(strace on init, from the helper's shell). libselinux reports that as a denial, so
+every `setprop` fails, ueventd cannot set `ro.cold_boot_done`, and init waits for it
+for ever. The kernel itself says the policy allows the set (written to
+`/sys/fs/selinux/access` by hand: `1 ffffffff 0 ffffffff 1 0`). The working tree keeps
+the old behaviour for kernels built with the binder driver (a bring-up patch, not for
+upstream as it stands; this will hit every Android on 7.4).
+
+**bindgen and the empty aligned struct.** Without `CONFIG_SCHEDSTATS`,
+`struct sched_statistics` is `{} ____cacheline_aligned`. bindgen emits it as a plain
+empty struct, without the alignment, so in the Rust view every member of `task_struct`
+after `stats` is 24 bytes early (C: `mm` at 1136, `pid` at 1264; Rust: 1112 and
+1240). The Rust binder driver reads `current->mm`, `->group_leader` and `->pid`
+through those offsets, takes the mapping for another process's and returns EINVAL
+from every mmap. Found by printing both sides' offsets from the built image
+(`x/40dw &cappu_layout_c` and `&CAPPU_LAYOUT_RUST` in gdb on vmlinux; they agree up to
+`uclamp_req` and differ from `stats` on). `CONFIG_SCHEDSTATS=y` makes the struct
+non-empty, and all 40 compared members agree. Worth a report upstream: any Rust code
+that touches a task is affected on such a config, whatever the compiler.
+
+### LineageOS 24 with the framework (2026-11-23, from 01:20)
+
+`lineage_cappu_ml` (software rendering) built: system 1.8 GB sparse, vendor 142 MB.
+Same boot path, the images of the full product served instead of the mini one.
+
+| # | How far | What was missing | Fix |
+|---|---------|------------------|-----|
+| 1 | init through `post-fs-data` and `zygote-start`, then every process in D state (`__wait_on_buffer`), host cannot ping the tablet | netd, on start, deletes all routing policy rules except those at priority 0 and ends its own list with "from all unreachable": the main table, where usb0's connected route lives, is never looked at again, and the block devices under /system stop | the helper adds `0: from all to 10.77.0.0/24 lookup main` by netlink before the handover (`rule_subnet_to_main()`); netd keeps priority 0 |
+| 2 | 77 s to surfaceflinger, the composer HAL and the boot animation; zygote restarts every 11 s | three separate things, below | |
+
+What attempt 2 showed, all read from one logcat pulled over the link
+(`logcat -d | nc 10.77.0.1 9999`, with `nc -l` on the host):
+
+- **ashmem.** system_server dies in `ApplicationSharedMemory.create`: "Failed to
+  create ashmem: No such file or directory". Mainline dropped ashmem in 5.18.
+  libcutils of Android 17 moves to memfd by itself only with the `memfd_class`
+  SELinux capability, vendor API level 202604 and target SDK 37; otherwise it wants
+  `sys.use_memfd=true`. Set as a vendor property (`use_memfd_prop` is settable by
+  vendor_init). Set by hand on the running system, system_server got through
+  WindowManager, InputManager and Bluetooth before the next stop.
+- **/metadata.** That stop: "Invalid feature flag:
+  android.security.aapm_feature_disable_insecure_wifi_autojoin" from
+  AdvancedProtectionService. No flag lookup works, because aconfigd failed in
+  early-init: "failed to copy file from /system/etc/aconfig/package.map to
+  /metadata/aconfig/maps/system.package.new". Android 17 needs a metadata partition,
+  mounted in the first stage. Added: `BOARD_USES_METADATA_PARTITION`, a fourth block
+  device (`nbd3`, a 64 MiB ext4 image that `android-host.sh` formats, since the first
+  stage has no mkfs), fstab and file_contexts entries.
+- **userfaultfd.** "Error reading named image component header for
+  /system/framework/boot.art, error: ValidateOatFile found read barrier state mismatch
+  (oat file: false, runtime: true)", then a dex2oat run in every zygote. The boot image
+  is compiled for ART's userfaultfd collector; without `CONFIG_USERFAULTFD` the
+  runtime falls back to the read-barrier collector and rejects it.
+  android-base.config does not ask for the option; the GKI kernels have it. Compared
+  the GKI 6.18 configuration (from the prebuilt's IKCONFIG) against this kernel and
+  took what userspace relies on: `USERFAULTFD`, `ANON_VMA_NAME`, `LRU_GEN`, a few
+  netfilter matches and qdiscs for netd (in `cappu-android.config`). Image 22.76 MB.
+- **DRM master.** The boot animation was being drawn, but on a 1024x768 display:
+  drm_hwcomposer's headless fallback (screenshot through `screencap`). In
+  `/sys/kernel/debug/dri/1/clients` the master of the display controller's card node
+  is the gralloc allocator service. minigbm has no backend for the GPU's render node,
+  falls through to the card nodes, and the first opener of a card node that has no
+  master becomes its master and keeps it; the composer, started 7 PIDs later, is
+  refused. Patched `external/minigbm` (`cros_gralloc_driver.cc`): drop master right
+  after the open. The reference devices never see this because their GPU and display
+  are one DRM device with a render node.
+- **adb.** LineageOS makes userdebug builds non-debuggable and adb authenticated
+  (`ro.adb.secure=1`, `persist.sys.usb.config=none`), so init.usb.rc stops adbd the
+  moment it starts. `WITH_ADB_INSECURE := true` in the product, for as long as there
+  is no way to answer the authorisation dialog.
+- First boot only: apexd took 125 s, unpacking 27 compressed APEXes to /data over the
+  link. `PRODUCT_COMPRESSED_APEX := false`.
+- The helper now lowers the console loglevel to 5 at the handover: in permissive mode
+  every denial is a kernel log line, drawn on the framebuffer console and sent down
+  the serial gadget in between the shell's replies.
+
+**Attempt 3 (02:00), with all of the above: the panel shows LineageOS.** 51 s after
+the kernel starts, zygote, surfaceflinger and system_server are up; the composer is
+DRM master (`clients`: allocator `n`, composer `y`), plane 0 carries an AB24
+1536x2048 framebuffer "allocated by" the composer, `wm size` says 1536x2048, and a
+screenshot shows the boot animation at panel resolution. `adb connect 10.77.0.2:5555`
+works (root after `setprop service.adb.root 1; setprop ctl.restart adbd` from the
+serial shell: LineageOS gates `adb root` behind a developer setting). The kernel sees
+all the hardware it saw in the spike: `wlan0`, the ft5x06 touch controller, three
+key devices, battery gauge and charger, thermal zones, both cpufreq policies; zram
+swap is on. Two more stops:
+
+- **Audio policy.** system_server sat in `StartAudioService` until its watchdog:
+  audioserver was waiting for `android.hardware.audio.core.IModule/default`. The
+  generic HAL registers exactly the modules that `audio_policy_configuration.xml`
+  names, and there was no such file; audioserver opens every module instance the
+  HAL's APEX declares (default, r_submix, bluetooth) and waits for ever for one that
+  is missing. The device tree now ships a policy that names those three (primary and
+  r_submix from frameworks/av, `bluetooth_with_le_audio_policy_configuration_7_0.xml`),
+  the set Cuttlefish uses with the same HAL. Tried first on the running system with an
+  overlayfs over /vendor/etc: boot animation ends, SystemUI and Launcher3 start.
+  (Two traps in that test: files copied into an overlay's upper directory behind its
+  back are not seen, and servicemanager restarts a stopped HAL by itself as soon as a
+  client asks for its interface, before the new files are in place.)
+- **Tracepoints for BPF.** Half a minute later system_server aborts, every time:
+  `abort` in `android::bpf::BpfMapRO::abortOnMismatch`, from
+  `meminfo::ReadProcessGpuUsageKb`, from `AppProfiler.reportMemUsage`. The map
+  `/sys/fs/bpf/map_gpuMem_gpu_mem_total_map` does not exist: none of the platform's BPF
+  programs loaded, because they are tracepoint programs and the kernel had no
+  `CONFIG_BPF_EVENTS` (tracing was off to keep the image small). The framework takes
+  the maps for granted. Enabled `FTRACE`, `KPROBE_EVENTS`, `UPROBE_EVENTS`,
+  `BPF_EVENTS` as the GKI kernels have them.
+- com.android.bluetooth aborts in a loop without an HCI HAL
+  ("HidlHci: assert failed: hci_ != nullptr"): the feature is declared unavailable
+  (`unavailable_features.xml`) until there is one.
+
+Harmless so far, left alone: netd's NETLINK_NFLOG quota socket (xt_quota2 is an
+Android-only module).
+
+**Attempt 4 (02:40): a packet the tablet cannot receive.** Kernel with tracing, vendor
+image with the audio policy. 75 s in, every process that touches /system is in D
+state again, but this time the tablet answers ping. The host's TCP connection for
+nbd0 has 1.4 MB unacknowledged, RTO at its 120 s maximum, and retransmits one segment
+(sequence 3919355341, 1448 bytes) over and over; the tablet never acknowledges it.
+The gadget's log has, at every retransmission:
+
+    configfs-gadget.cappu gadget.0: Bad block length: 0X6A4
+    configfs-gadget.cappu gadget.0: Wrong NTH SIGN, skblen 236        (0.9 s later)
+    HEAD: cc cc cc cc 39 29 9a e5 3d ba fe ea cc cc cc cc cc cc cc cc ...
+    configfs-gadget.cappu gadget.0: Wrong NTH SIGN, skblen 164
+    HEAD: cc cc cc cc 79 29 9a e5 bd b9 fe ea cc cc cc cc cc cc cc cc ...
+
+0x6A4 = 1700 bytes is the NTB of one lone full-size frame as the host's cdc_ncm packs
+it (the frame starts at offset 186), sent as three 512-byte packets and one of 164.
+The gadget gets it in pieces: 1024 bytes that only complete, as a request, when the
+next transfer arrives (adb's keepalive a second later, hence a length like 1276 and
+the "bad block length"), then the rest of the third packet and the 164-byte tail.
+
+The bytes of the two dumps occur once in the system image, which gives the segment:
+`system.img.raw` at 1450424088, 1448 bytes, **three quarters of them 0xCC** (a table of
+ARM branch stubs, 8 bytes of code and 24 of 0xCC padding per entry). Replayed as a
+lone UDP datagram with the payload at the same frame offset
+(`tools/ncm-replay.py IMG 1450424088 1448`), it fails every time, in Android and in the
+bare spike; the 1448 bytes before it pass every time; `ping -s 1472` (same NTB size)
+passes; random bursts of the same sizes pass. So it is the content: on the wire 0xCC
+is a one-bit pulse every four bit times, the worst case for inter-symbol
+interference, and a long run of it is more than this link's receive side manages. The
+third 512-byte packet of the transfer never gets through, in any number of retries,
+and TCP retransmits the same bytes for ever.
+
+- Not understood yet: which end is marginal (cable, host port, the tablet's
+  receiver). The squelch threshold of the T-PHY (`USBPHYACR6[3:0]`, 2 as mainline
+  sets it) makes no difference from 0 to 9. LK's fastboot downloads that "hang for
+  good in the middle of a transfer" and the adb pushes that failed under LineageOS 19.1
+  may well be the same thing: three different software stacks on the tablet, one
+  cable and one host port.
+- Milder form, seen in every boot: under load an NTB now and then arrives misframed
+  ("Bad block length: 0X4000"), TCP retransmits, and nothing is lost.
+- Way around it for the bring-up: **dm-crypt on top of every network block device**
+  (`cappu-helper` sets up `aes-xts-plain64`, 4096-byte sectors, from a key in
+  `android-boot.conf`; `tools/nbd-encrypt.py` encrypts the read-only images the same
+  way, checked against the host kernel's dm-crypt). Ciphertext has no such runs, and
+  it differs from sector to sector, in both directions. fstab now names
+  `/dev/block/dm-0..3`.
+
+**Fourth lockout, and the end of that kind (03:35).** Sweeping the squelch threshold
+from the spike's shell, the value 15 made the high-speed receiver deaf: the host sees
+the tablet chirp, and then no answer to anything. Nothing on the tablet reverts a
+register, the dead-man timer had long stood down, and a port reset does not help.
+Power key again. The helper now has what all four lockouts lacked, a watchdog on the
+host's silence: a child process restarts the tablet (into fastboot) when no command
+has arrived on the serial channel for ten minutes (`@watchdog SECONDS` changes that),
+and holds the SoC's hardware watchdog so that a hung kernel is reset as well.
+`android-host.sh` sends a no-op command every minute while it serves, and
+`spike-shell.py` takes a lock so that the two do not talk over each other. The helper
+also takes a wakelock before the handover (Android suspending would drop the link
+under its own root filesystem).
+
+**Attempt 5 (afternoon): up and stable over dm-crypt.** With every block device
+encrypted the boot runs through: `sys.boot_completed=1` after 75 to 100 s, no misframed
+NTB in the whole run, system_server, SystemUI, launcher and the setup wizard stay up.
+Two things on the way:
+
+- fs_mgr formats /data only when the first block of the device reads as zeros. Through
+  dm-crypt a blank image reads as noise, so `android-host.sh` writes the *ciphertext*
+  of 4 MiB of zeros to the start of a fresh userdata image.
+- The receive problem itself got smaller as well. Its signature at the host is a bulk
+  transfer that completes with status 0 but takes 0.7 to 1 s (`tools/killer-measure.py`
+  reads that from usbmon). Lowering the T-PHY's termination reference
+  (`USBPHYACR1[10:8]`, 4 at a cold boot) to 1 brings the same transfer down to 15 ms; the
+  board file now has `mediatek,eye-term = <1>`. The PHY registers survive a warm reset,
+  and the vendor kernel leaves a different value behind than a cold boot does, which
+  explains why the failure rate used to depend on what had run before. Which end of
+  the link is marginal is still open; another cable or host port has not been tried.
+
+### A black panel that everything reported as on (2026-11-23)
+
+The screenshots of the launcher were real, and the panel was dark. It had been since
+2026-11-22, when the panel's reset lines and regulators went into the device tree:
+from then on the driver reset and re-initialised the panel at the first modeset, the
+picture went away, and nothing in the kernel or in Android could tell. DRM had the
+pipeline enabled, the panel answered its power mode as 0x9c (the vendor's ESD check
+value), SurfaceFlinger composed frames and `screencap` returned them. Only the backlight
+was visibly lit.
+
+Ruled out, each by a test on the tablet: LP8556 control mode, overlay alpha, the bias
+voltage (TPS65132 at 5.0 V instead of the vendor's 5.6 V: real, see below, but not the
+cause), overdrive in or out of the path, the IOMMU (an overlay scanning raw memory),
+the OVL's input (a solid background colour), dither, a cold start (a warm reboot from
+LineageOS 19.1 is dark too), and the lanes being at LP-00 instead of LP-11 when reset is
+released. Without reset and supplies in the device tree the picture is there, which
+narrowed it to "whatever the panel needs after a reset that LK's host gives it and
+mtk_dsi does not". LK's `lcm_init`, disassembled, sends the same table as the driver.
+
+What made it tractable was a way to ask the panel instead of a person. The driver has
+a bring-up attribute, `dcs`, for single DCS writes and reads, and two registers turned
+out to tell the two states apart (`tools/panel-x.sh rd`, `tools/panel-rd-android.sh`):
+
+| | picture | black |
+|---|---|---|
+| page 0, register 0xB7 | 0x00 | 0x40 |
+| 0x52 (brightness readout, CABC) | follows the content (0x95 black fill, 0x99 test pattern, 0xb3 launcher) | 0xf3, whatever is shown |
+
+**Cause: the clock lanes.** mtk_dsi runs the clock lane continuously in HS unless the
+panel asks for `MIPI_DSI_CLOCK_NON_CONTINUOUS`; the vendor's host gates it between
+bursts. On the running panel, with video flowing:
+
+| step | 0xB7 | 0x52 |
+|---|---|---|
+| clock gated (`HSTX_CKLP_EN` set on both hosts), reset pulse + init sequence | 0x00 | 0x99 |
+| clock made continuous, no reset | 0x00 | 0x99 |
+| reset pulse + init sequence with the continuous clock | 0x40 | 0xf3 |
+| clock gated again, no reset | 0x00 | 0x99 |
+
+A panel that comes out of reset while the clock lane free-runs never takes the video;
+it needs to see the lane enter HS. One flag in the panel driver. LK's picture survived
+only as long as nobody reset the panel.
+
+**TPS65132.** With both enable inputs low the chip is in shutdown: it does not answer
+on I2C, and when it wakes its two voltage registers are back at 0x0a (5.0 V). While
+either enable is high they hold. The mainline regulator driver programs the voltage
+once, so every panel power cycle after the first ran at 5.0 V. It now writes the
+voltage again after raising an enable (`patches/linux-uncommitted.diff`). The chip
+does not acknowledge straight after the edge, less so the longer it was off: a write
+with no delay worked after 0.5 s of blanking in the spike and failed with -ENXIO after
+5 s under Android, which took the panel down with it. The write is retried for up to
+40 ms; it succeeds at the first or second try.
+
+**60.23 Hz is 30 frames per second.** The vendor's timings make a 60.23 Hz mode.
+Android's default policy allows render rates up to 60.00 Hz, and a render rate is the
+refresh rate divided by a whole number, so SurfaceFlinger ran the whole UI at 30.12 Hz
+("renderRate=30.12 Hz" in `dumpsys SurfaceFlinger`). The mode now has 23 lines of
+vertical front porch instead of 14: 59.97 Hz at the same lane rate and line time.
+
+### The GPU under Android (2026-11-23)
+
+`setprop persist.vendor.cappu.gfx gpu` and a reboot switch SurfaceFlinger and HWUI from
+ANGLE on SwiftShader to Mesa: zink on the PowerVR Vulkan driver, OpenGL ES 2.0
+("zink Vulkan 1.2(PowerVR Rogue GX6250 (IMAGINATION_OPEN_SOURCE_MESA))"). Any other
+value goes back. Two things stood between the prebuilt libraries and a first frame:
+
+- The Vulkan driver enumerates no device for a GPU it is not conformant on unless
+  `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER` is set, and in a release build it says nothing
+  about it. zink then reports "failed to choose pdev" and SurfaceFlinger aborts with
+  "no suitable EGLConfig found". Mesa on Android reads such options from properties as
+  well: `mesa.pvr.i.want.a.broken.vulkan.driver=1`, set next to
+  `mesa.loader.driver.override=zink` in `init.cappu.rc`. (The names are not cut to 31
+  characters in this build, whatever the size of the buffer in `os_misc.c` suggests:
+  the cut names were tried and are not read.)
+- The driver offers `VK_KHR_external_semaphore_fd` only when it is built with a
+  desktop window-system platform. zink imports a sync file into a semaphore for every
+  dma-buf it is handed, which under Android is every buffer, and does not check for
+  the extension: a call through a null pointer in
+  `zink_screen_export_dmabuf_semaphore`, in SurfaceFlinger's first frame. The
+  extension comes from Mesa's common runtime and works on the driver's sync objects;
+  `android/mesa-pvr-external-semaphore-fd.patch` enables it.
+
+`userspace/tests/android/vk_enum.c` lists what the system's Vulkan loader hands out and
+was enough to find the first; the second came from the tombstone.
+
+Scrolling the setup wizard's language list with injected swipes
+(`tools/android-scroll-bench.sh`, stages from `tools/android-framestats.py`), median
+per frame in ms:
+
+| | software, 60.23 Hz | software, 59.97 Hz | GPU, 60.23 Hz | GPU, 59.97 Hz |
+|---|---|---|---|---|
+| frame, vsync to completed | 110 to 137 | 110 to 150 | 129 to 150 | 48 to 74 |
+| render thread draw + swap | 38 | 36 | | 20 to 28 |
+| completed to on the display | 57 | 24 | | 24 |
+| between frames | 66 | 33 to 50 | | 33 |
+
+The GPU's own time per frame is about 22 ms, so it holds every second refresh at this
+resolution; SwiftShader is bound by the CPU. Display sleep and wake, the setup wizard
+from the first screen to the launcher, and two cold boots ran without a crash. zink
+warns once per process that the device lacks `EXT_attachment_feedback_loop_layout`;
+nothing drawn so far shows it. Software rendering is still the default: it offers OpenGL ES 3.1, the GPU path 2.0.
+
+### "A bit sluggish": where the time went (2026-11-23 evening)
+
+First use by hand: touch works (the FT5426 interrupts, Android's pointer follows the
+finger), and the UI is slow. Measured, in the order of what it cost:
+
+**Memory.** The built-in command line still had `mem=2G` from the first spike. With
+SystemUI, the launcher and Settings up, half of a 1 GB zram was in use. The stock
+kernel uses all of 0x40000000-0xfcefffff and 0x100000000-0x13fffffff, the board file
+reserves what it reserves, LK has the SoC's 4 GB mode on (`INFRA_MISC` bit 13, which is
+all mtk_iommu looks at), and from the running 2 GB system the upper half could be
+tested over /dev/mem: nine distinct values written from 0xc0000000 to 0x13fff0000 read
+back, so it is real memory and not an alias of the lower half. Without `mem=`:
+MemTotal 3.97 GB, nothing swapped, USB's 32-bit DMA goes through swiotlb (64 MB, a few
+dozen slots in use). Reading /system over the link runs at 29 to 32 MiB/s either way,
+which is USB 2.0 and what every cold start of an app waits for; that goes away with a
+system on the eMMC, not before.
+
+**The driver's side of a render pass.** `tools/android-perf.sh` (simpleperf on a
+scrolling app): 79% of the app's CPU time was in the kernel, and none of it drawing.
+
+    RenderThread   18.6%  __pi_dcache_clean_poc_nosync      16.3%  __pi_memset_generic
+    zfq0 (submit)  28.6%  _raw_spin_unlock_irq              16.9%  __pi_dcache_inval_poc_nosync
+    inclusive      72%  pvr_rogue_CmdBeginRendering -> pvr_spm_scratch_buffer_get_buffer
+                        -> pvr_bo_alloc -> pvr_ioctl_create_bo
+
+zink renders with `vkCmdBeginRendering`, and the PowerVR driver has no cache behind
+dynamic rendering yet (its own FIXME in `pvr_arch_cmd_buffer.c`): every render pass
+builds the state a `VkFramebuffer` would have kept, and the command buffer's reset
+tears it down on zink's submit thread. Four changes, `android/mesa-pvr-android.patch`:
+
+| what was rebuilt per render pass | change | render thread, draw |
+|---|---|---|
+| the SPM scratch buffer: 12 MB allocated, zeroed, flushed and mapped, because the cache wanted an exact size and a window and an offscreen target alternate | a larger cached buffer serves a smaller request | 25 ms to 16 ms |
+| the render target dataset (free list, four buffers, a kernel object) | datasets shared between render states of the same size, as a framebuffer's is between its renders | gone from the profile |
+| the end-of-tile shader, compiled twice | kept, 48 of them, by their inputs | gone from the profile |
+| nothing, but `vkQueueSubmit` waited for the previous submission to finish on the GPU | the same order as a kernel-side dependency (one merged sync that the first job of each type waits for) | swap 25 ms to 5 ms: the wait was 49% of the submit thread's time, and the render thread waited for the submit thread |
+
+With these the kernel's share of the app's CPU time is 42%. Still there: the load-op
+shader is generated for every pass (17% of the render thread), and a few buffer objects
+per frame come and go.
+
+**What the GPU does with a frame.** `tools/android-gpu-jobs.sh` traces the DRM
+scheduler (`gpu_scheduler` events). Each render is three jobs, geometry, a
+partial-render fragment job that finishes at once, and the fragment job, and the
+fragment job's time is the frame's GPU time:
+
+| frame | fragment jobs |
+|---|---|
+| Settings list scrolling, 558x2048 | 9.1 ms |
+| the same page pulled past its end (overscroll stretch), 978x2048 | 6.1 ms for the layer + 43.6 ms for one quad with the stretch shader |
+| the same with `ro.config.avoid_gfx_accel=true` (HWUI scales instead) | 6.2 ms + 11.0 ms |
+| SurfaceFlinger composing a screenshot, three passes at 1536x2048 | 10.5, 19.2, 19.8 ms |
+
+So ordinary scrolling fits a refresh, and what did not was an effect meant for faster
+GPUs: the property is now in the vendor image. `mesa.zink.debug=rp` is set as well:
+zink tracks render passes only for the tilers on its list, and without it drew a window
+in two passes per frame, the second beginning with a reload of the whole surface. The
+GPU's clock is what the clock tree says while it runs (MMPLL enabled, 600 MHz, checked
+in the registers; `gpu-clock-registers-mainline.txt`); what the stock kernel sets has
+not been compared yet.
+
+After all of it, on the list (`tools/android-scroll-bench.sh`, `SWX=280`): frame time
+vsync to completed 24 to 34 ms median and 61 to 101 ms at the 90th percentile, against
+32 to 42 ms and 111 to 151 ms with the driver as it was at 19:00. A thousand random
+events over four apps (`monkey`) and the screenshots are clean with the changed driver.
+
+### Standalone: LineageOS 24 from the tablet's own storage (2026-11-23 night)
+
+No host any more. LineageOS 19.1's data partition is plain ext4 without encryption and
+had 48 GiB free, so LineageOS 24 lives next to it as four files in `/data/los24`
+(`system.img` and `vendor.img` as built, a 16 GiB sparse `userdata.img`, a 64 MiB
+`metadata.img`), and the boot image in the recovery slot starts it from there.
+LineageOS 19.1 stays the regular boot, untouched except for that directory. A raw,
+verified copy of the partition was taken first
+(`tools/userdata-backup.sh`: 58 GB, 2.4 GB as zstd, SHA-256 equal to the tablet's own).
+
+- The helper has a second mode (`android-boot-local.conf`: `local PARTITION DIR` and
+  one `image NAME [ro|MiB]` per device): it mounts the partition, attaches a loop
+  device to each file (4096-byte blocks, direct I/O), puts a `linear` device-mapper
+  target on each so that the fstab's dm-0 to dm-3 hold for both modes, and lets go of
+  the mount point again, because Android's init stops at a mount it cannot move into
+  its new root. The loop devices keep the file system alive. No wait for a host and
+  no restart on its silence; the USB gadget is still set up for one that is plugged in.
+- `tools/android-install-local.sh` copies the images from a tablet that is up on the
+  mainline kernel. Three things about Android's tools on the way: `adb exec-in` runs
+  its command on a pty on this adbd and stalls at the first flow-control byte (the
+  images go by `adb push`); the bundled zstd fails with "Unsupported parameter" unless
+  told `--single-thread`, and writes zeros out instead of holes (`cappu-helper
+  digholes` gives them back: 6 GiB of system image, 1.9 GiB on disk); toybox
+  `dd conv=sparse` writes nothing at all.
+- /metadata has to arrive formatted. Tethered, the host made it with mkfs; an empty
+  file gave the "Invalid feature flag" loop of system_server again. The install
+  script now supplies one, and the fstab entry is `formattable` for the next build.
+- From LineageOS 19.1, "reboot to recovery" (`adb reboot recovery`, or the power menu
+  with advanced restart) starts LineageOS 24: 98 s to the setup wizard. Reading
+  /system runs at 250 MiB/s and writing /data at 91 MiB/s, against 30 MiB/s over USB.
+- **Leaving it is the open end.** A restart from the mainline kernel straight into the
+  stock kernel ends in a restart loop with a 16 s period (preloader, LK, and back;
+  nothing in the stock kernel's `last_kmsg`). It happened on 2026-11-22 and again
+  here, with the fastboot flag cleared (`cappu_spike.fastboot=0`, new). So the flag
+  stays set and every exit from LineageOS 24 lands in LK's fastboot, from where
+  `fastboot reboot` starts LineageOS 19.1 and `fastboot oem reboot-recovery`
+  LineageOS 24. Without a host, a long press of the power key in fastboot should do
+  the first; not tried yet, and neither is powering off.
+- The loop can be left without touching the tablet: the preloader is on USB for two
+  seconds at every start, sends "READY", and takes a boot mode in return
+  (`tools/preloader-mode.py FASTBOOT`, answered with "TOOBTSAF"). That ends the need
+  for someone to hold Volume-Down.
+- The stock kernel's GPU table tops out at 598 MHz and 0.975 V
+  (`gpu-clock-registers-stock.txt`): the mainline setup already runs the GPU at its
+  highest clock.
+
+### Keys, their light, and Wi-Fi under Android (2026-11-23, late)
+
+First report from use: the three keys below the screen stay dark, and Wi-Fi does not
+come on.
+
+- **The keys are touches.** The FT5426 reports a finger on one of them as a contact
+  outside the display, always at y = 2108 and x = 90, 270 or 450 (the stock driver
+  compares for exactly these values and sends MENU, HOME, BACK). The kernel has had a
+  generic description for this since 6.13, a `touch-overlay` node with one segment per
+  button, but edt-ft5x06 did not use it. It does now (`patches/linux-uncommitted.diff`):
+  contacts go through `touch_overlay_process_contact()` first, a lift-off in a slot
+  that is not a touch leaves the slot alone, and the driver counts frames, which is
+  how the overlay code tells a held button from a released one. The board file maps
+  the three to `KEY_APPSELECT`, `KEY_HOMEPAGE` and `KEY_BACK`.
+- **Their light** is one GPIO (11; stock `led_io` of the tps61158 node, driven as
+  "button-backlight"): a `gpio-leds` node, on from boot. Nothing switches it with the
+  display yet.
+- **Wi-Fi** needed three things in the image, none in the kernel (wlan0 was there):
+  `wpa_supplicant` and `hostapd` with the nl80211 settings and the
+  `android.hardware.wifi` feature file; *no* `android.hardware.wifi-service` (built
+  on the fallback library it registers, fails to start with "Can not initialize the
+  vendor function pointer table", and the framework gives up on a HAL that is declared
+  but does not start; with none declared it drives the chip through wificond and the
+  supplicant alone); and `/data/vendor/wifi/wpa/sockets` created by init, without
+  which the supplicant cannot add the interface ("Conf file does not exist"). With
+  those: Wi-Fi on, scan results from 2.4 and 5 GHz.
+
+### Google apps, the GPU as default, and which cores draw (2026-11-24)
+
+- **Google apps** are built in: MindTheGapps for Android 17, the buildable tree
+  (gitlab.com/MindTheGapps/vendor_gapps, branch `cinnamonbun`) cloned to `vendor/gapps`
+  and inherited by `lineage_cappu_ml.mk` when it is there (`WITH_GMS=false` builds
+  without). Play services come as an APEX in this release
+  (`com.google.android.gmssystem`), the Play Store and the setup wizard as privileged
+  apps. Installed with a fresh data image, the first boot (134 s) ends in Google's
+  setup wizard. Speech Services crashes twice during that boot ("Cannot access
+  credential-protected data from direct boot") and leaves a dialog to close; whether
+  it does so at every boot is not known yet.
+- **The GPU is the default** now; `persist.vendor.cappu.gfx=sw` selects software
+  rendering (OpenGL ES 3.1 instead of 2.0, about half the speed).
+- **The app in front goes to the A72 cores.** Sampled during a scroll, an app's render
+  thread sat on an A53 half of the time, and both clusters dropped to 0.5 GHz between
+  frames. `cpu.uclamp.min` of the top-app group, same benchmark (list in Settings):
+
+  | top-app uclamp.min | vsync to frame completed, median | render thread draw | swap |
+  |---|---|---|---|
+  | 0 (default) | 23 to 25 ms | 8.7 to 11.7 ms | 4.1 to 4.9 ms |
+  | 35 | 20 ms | 6.2 to 10.5 ms | 3.8 to 4.4 ms |
+  | 65 | 11.7 to 11.9 ms | 5.4 to 5.6 ms | 2.9 ms |
+
+  65% is above what an A53 can give (capacity 598 of 1024), so the group's threads only
+  fit the big cores, and those stay at two thirds of their clock or more while one of
+  them runs. Set from `init.cappu.rc` at boot. A power HAL that raises it on touch and
+  lets it fall again would be the finer tool.
+
+### A compositor waiting for ever (2026-11-24)
+
+After a day of use the UI was gone: SurfaceFlinger alive, the system server killed by
+its watchdog every 78 s for seven hours ("Blocked in handler on display thread"), and
+before that SystemUI's finalizer timing out on a `HardwareRenderer` it could not
+destroy. `debuggerd -b` on SurfaceFlinger: its completion thread and a layer capture
+both in `Fence::waitForever`, the main thread in a call to the composer. The GPU was
+runtime-suspended and the kernel log had nothing. Of the driver changes of the night
+before, the one that handles fences is the non-blocking `vkQueueSubmit`, so that one
+was switched off (`PVR_ASYNC_SUBMIT`, `mesa.pvr.async.submit`). It was the wrong
+suspect.
+
+**What it was: the overlay engine locks up when its registers are written late.**
+Reproduced the same evening after 36 minutes of scripted use (`android-ui-stress.sh`)
+with a trace running (`hangwatch.sh`, `gputrace-setup.sh lean`, `stallcap.sh`):
+
+- The display stops first. The last frame interrupt of OVL0 arrives, a page flip is
+  queued 3 ms later, and no frame interrupt ever comes again: every later non-blocking
+  commit gets `-EBUSY`, the next blocking one waits on its plane fences. GPU jobs that
+  wait for the release of the previous frame are never run, and the GPU idles. That is
+  the picture above, and the GPU side of it is a consequence.
+- Read from the hung tablet (`disp-regs.sh`): OVL0 enabled, frame interrupt enabled, no
+  interrupt pending, and `DISP_REG_OVL_FLOW_CTRL_DBG` frozen at `0x080d2c20` (neither
+  idle nor waiting for start of frame). DSI in video mode and busy, the panel answering
+  DCS reads. No IOMMU fault.
+- The last interrupt was serviced 243 us late with a plane update pending. Of the 8215
+  frames in the part of the trace that all CPUs cover it is the only one late by more
+  than 150 us with an update pending. The panel's vertical blanking is 33 lines, 264 us.
+
+The board file had dropped `mboxes` from mmsys in the first bring-up (the GCE driver did
+not probe then), and without a CMDQ channel mediatek-drm writes the plane registers from
+the frame interrupt handler. The MT8173 overlay has no shadow registers: written after
+the next frame has started, a layer change stops it for good.
+
+Shown with a test-only parameter that services the frame interrupt late (not kept):
+
+| register writes | interrupt late by | workload | result |
+|---|---|---|---|
+| CPU, in the interrupt | 0 to 600 us | scrolling (buffer addresses only) | alive, 2500 frames each |
+| CPU, in the interrupt | 400 us | apps opening and closing (layers come and go) | dead after 23 s, flow state `0x08072c20` |
+| GCE (CMDQ) | 400 us, then 1000 us | the same | alive, 4 minutes each |
+
+That run with the CPU path had the non-blocking submit off, so the GPU driver is not part
+of it. Fix: `mboxes` stays on mmsys (the GCE driver probes now), so the hardware applies
+the writes at end of frame whatever the CPU is doing. Two sources of late interrupts went
+with it: `bq24190_charger` warned about its deprecated battery class on every read by
+Android's health service (now once), and the helper leaves the consoles at errors only
+(`printk` 4, was 5) before it starts Android, as a console line is written with
+interrupts off. All interrupts of this board are on CPU 0.
+
+Not explained: one 2.4 s stall of a trivial GPU job at a screen-off with the old kernel
+(the panel was not switched off in that cycle either). 1274 off/on cycles with three job
+tests running did not show it again.
+
+### The control channel must survive its own changes (second lesson of 2026-11-22)
+
+Switching the gadget from the built-in serial gadget to ACM + NCM for the first time,
+nothing enumerated any more: another hold of the Power key. The cause, read from the
+retained console after the second attempt: `g_serial` cannot be unbound while its tty
+is open (`gserial_free_line()` waits for the last close, uninterruptibly), and the
+helper's own shell loop is what has it open. The write to `unbind` blocked until the
+hung-task detector panicked the kernel a minute later. The switch is now done by the
+shell loop itself after closing the port (`@gadget-net` built-in); in the Android
+handover nothing has the port open yet. `cappu-helper` now reverts any gadget change that
+the host does not take up within 30 s (unbind the composite gadget, bind `g_serial`
+again), and restarts into fastboot if not even that is configured by a host within
+20 s. The Android handover falls back to the plain serial shell the same way.
+
+### A shell that cannot be killed (lesson of 2026-11-22)
+
+The first attempt at unpacking used `cat /tmp/gl-part.* | tar xz 2>&1 | tail -3` and
+cost a 15 s hold of the Power key. toybox sh expands the glob unsorted, so `tar` saw a
+gzip stream that starts in the middle and exited; and toybox sh leaks the read end of
+the first pipe into `cat` itself, so `cat` did not get EPIPE but blocked for good on a
+full pipe that it holds open. The helper waited for the command without a timeout, and
+nothing else listens on the gadget. Reproduced on the host with the same toybox binary
+under qemu.
+
+- `cappu-helper` now keeps reading the command channel while a command runs: a Ctrl-C
+  byte (0x03) kills the command's process group, other bytes are kept for the next
+  line.
+- `spike-shell.py` sends Ctrl-C when a command runs into its timeout, and once when it
+  attaches.
+- Uploads are plain tar files up to 768 MiB, unpacked by one command without a pipe.
+
+More of the same shell, found the same evening: a `for` loop with a `case` in it never
+returned (killed by the new Ctrl-C), and a glob in the middle of a path
+(`/sys/class/regulator/regulator.*/name`) is passed on unexpanded. Session commands
+are best kept to plain commands on literal paths; `regulator_summary` and
+`clk_summary` in debugfs give in one file what a loop over sysfs would.

@@ -1,0 +1,22 @@
+# Mesa 26.1 needs a newer clang than NDK r26 has (constant struct initialisers in
+# src/imagination/common/device_info): the compiler is the Android tree's prebuilt
+# clang, the sysroot and C++ library are the NDK's.
+[constants]
+clang = '/mnt/aosp/lineage-24.0/prebuilts/clang/host/linux-x86/clang-r596125/bin'
+sysroot = '/ssd/projects/android-sdk/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/sysroot'
+common = ['--target=aarch64-linux-android34', '--sysroot=' + sysroot]
+
+[binaries]
+ar = clang / 'llvm-ar'
+c = [clang / 'clang'] + common
+cpp = [clang / 'clang++'] + common + ['-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+c_ld = 'lld'
+cpp_ld = 'lld'
+strip = clang / 'llvm-strip'
+pkg-config = ['env', 'PKG_CONFIG_LIBDIR=/nonexistent', '/usr/bin/pkg-config']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'

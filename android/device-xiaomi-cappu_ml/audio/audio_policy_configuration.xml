@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Audio policy for the bring-up build: the generic software HAL of
+  hardware/interfaces/audio/aidl/default, packaged as com.android.hardware.audio.
+  That APEX declares three module instances (default, r_submix, bluetooth). audioserver
+  opens every declared instance and waits for ever for one that never registers, and
+  the HAL registers exactly the modules this file names: so the three have to match.
+  The same set as Cuttlefish, which runs the same HAL.
+-->
+<audioPolicyConfiguration version="7.0" xmlns:xi="http://www.w3.org/2001/XInclude">
+    <globalConfiguration speaker_drc_enabled="false"/>
+
+    <modules>
+        <xi:include href="primary_audio_policy_configuration.xml"/>
+        <xi:include href="r_submix_audio_policy_configuration.xml"/>
+        <xi:include href="bluetooth_with_le_audio_policy_configuration_7_0.xml"/>
+    </modules>
+
+    <xi:include href="audio_policy_volumes.xml"/>
+    <xi:include href="default_volume_tables.xml"/>
+</audioPolicyConfiguration>

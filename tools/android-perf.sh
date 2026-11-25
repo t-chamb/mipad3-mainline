@@ -1,0 +1,8 @@
+#!/bin/bash
+# CPU profile of an Android app while its list scrolls: simpleperf on the Settings app
+# during injected swipes, then the busiest threads and, for the render thread and
+# zink's submit thread, the inclusive cost of the driver's entry points and the hottest
+# functions. Root adb over the USB network link.
+# usage: android-perf.sh [SECONDS]
+A="adb -s ${ADB_ADDR:-10.77.0.2:5555}"; D=${1:-8}
+timeout 200 $A shell 'input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am force-stop com.android.settings; am start -W -a android.settings.SETTINGS >/dev/null 2>&1; sleep 4; input swipe 760 1600 760 500 500; input swipe 760 500 760 1600 500; P=$(pidof com.android.settings); (for i in 1 2 3 4 5 6 7; do input swipe 760 1600 760 500 500; input swipe 760 500 760 1600 500; done) & sleep 1; simpleperf record -p $P -e cpu-clock -f 1000 --duration '$D' -g -o /data/local/tmp/perf.data >/dev/null 2>&1; wait; input keyevent KEYCODE_HOME; cd /data/local/tmp; echo "== threads (share of samples; '$D' s, 1000 samples/s = one core)"; simpleperf report -i perf.data --sort comm 2>/dev/null | grep -e "Samples:" -e "%" | head -6; for t in RenderThread com.andro:zfq0; do echo "== $t: inclusive"; simpleperf report -i perf.data --comms $t --children --sort dso,symbol 2>/dev/null | grep "%" | grep -e powervr -e gallium -e libhwui -e libEGL -e libgui -e "pvr_\|drm_ioctl \|dma_\|shmem_read\|sync_file\|dma_fence\|drm_syncobj" | grep -v -e "RenderThread::threadLoop\|DrawFrameTask\|__arm64\|el0" | head -24 | cut -c1-150; echo "== $t: self"; simpleperf report -i perf.data --comms $t --sort dso,symbol 2>/dev/null | grep "%" | head -10 | cut -c1-140; done'
