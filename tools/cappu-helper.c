@@ -1641,11 +1641,36 @@ static int dm_crypt(const char *name, const char *backing, const char *cipher, c
 			     "%s %s 0 %s 0 2 sector_size:4096 iv_large_sectors", cipher, key,
 			     backing);
 	} else {
-		/* no cipher: the same device name and number over a plain image */
+		/*
+		 * No cipher: the same device name and number over a plain image. Two
+		 * targets, not one, because device-mapper hands the ioctls of a
+		 * single-target table through to the device below, and toybox umount
+		 * sends LOOP_CLR_FD to the device of whatever it has just unmounted.
+		 * Through one linear target that reached the loop device with dm as
+		 * its only opener, which puts it in rundown: every read and write of
+		 * the image fails from then on, and ext4 panics. One umount of a bind
+		 * mount of a file on /data was enough.
+		 */
+		uint64_t half = (spec->length / 2) & ~7ull;
+		struct dm_target_spec *second;
+
 		cipher = "linear";
 		snprintf(spec->target_type, sizeof(spec->target_type), "linear");
 		n = snprintf((char *)(spec + 1), sizeof(b) - b.io.data_start - sizeof(*spec),
 			     "%s 0", backing);
+		if (half) {
+			spec->next = (sizeof(*spec) + n + 1 + 7) & ~7u;
+			second = (struct dm_target_spec *)((char *)spec + spec->next);
+			second->sector_start = half;
+			second->length = spec->length - half;
+			spec->length = half;
+			snprintf(second->target_type, sizeof(second->target_type), "linear");
+			n = snprintf((char *)(second + 1),
+				     sizeof(b) - ((char *)(second + 1) - b.raw), "%s %llu",
+				     backing, (unsigned long long)half);
+			b.io.target_count = 2;
+			spec = second;
+		}
 	}
 	spec->next = (sizeof(*spec) + n + 1 + 7) & ~7u;
 	if (ioctl(ctl, DM_TABLE_LOAD, &b.io) < 0) {

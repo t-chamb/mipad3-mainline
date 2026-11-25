@@ -34,6 +34,9 @@ M=${CAPPU_MESA:-/mnt/aosp/mainline/mesa-android}
 [ -d $M ] && cp -p $M/BUILD-NOTES.txt $T/../android/mesa-BUILD-NOTES.txt \
   && cp -p $M/android-aarch64.cross $T/../android/mesa-android-aarch64.cross \
   && cp -p $M/pvr-android.patch $T/../android/mesa-pvr-android.patch
+M3=${CAPPU_MESA3:-/mnt/aosp/mainline/mesa-android-26.3}
+[ -d $M3 ] && cp -p $M3/BUILD-NOTES.txt $T/../android/mesa-26.3-BUILD-NOTES.txt \
+  && cp -p $M3/pvr-android.patch $T/../android/mesa-26.3-pvr-android.patch
 # the kernel's working tree against its branch head, and the panel driver in full
 K=${CAPPU_KERNEL:-/mnt/aosp/mainline/src/linux}
 [ -d $K/.git ] && git -C $K diff > $T/../patches/linux-uncommitted.diff \

@@ -1311,6 +1311,58 @@ Not explained: one 2.4 s stall of a trivial GPU job at a screen-off with the old
 (the panel was not switched off in that cycle either). 1274 off/on cycles with three job
 tests running did not show it again.
 
+### One umount that takes the data partition away (2026-11-25)
+
+Two restarts into fastboot while swapping test libraries in with bind mounts, both
+`Kernel panic - not syncing: EXT4-fs (device dm-2): panic forced after error`, both a few
+seconds after a plain `umount` of a bind mount whose file is on /data. Before the panic
+every read and write of loop2 (the user-data image) fails, with nothing from the eMMC.
+
+toybox `umount` ends with `ioctl(LOOP_CLR_FD)` on the device of what it has just
+unmounted ("should be ignored for anything else"). The standalone boot puts a dm-linear
+device on each image's loop device so that the fstab's dm-0 to dm-3 hold, and
+device-mapper hands the ioctls of a single-target table through to the device below. The
+loop device sees a detach request with dm as its only opener and goes into rundown: all
+I/O fails from then on (`/sys/block/loop2/loop/autoclear` reads 1). Reproduced with one
+`mount -o bind` and `umount` of a test file. The same command on something under /system
+or /vendor would have taken those away.
+
+Fix in `cappu-helper`: the linear mapping is two targets (two halves of the image), and
+device-mapper does not pass ioctls through a table with more than one. After it the same
+umount leaves `autoclear` at 0 and the data partition working. `umount -D` avoids it too.
+
+What made it findable: the console level under Android is 4 now and
+`android-reboot.sh` no longer lowers it to 1, so the errors before a panic are in
+`/sys/fs/pstore/console-ramoops-0` after the restart. The first time only the panic line
+itself was there.
+
+### Mesa 26.3.1 (2026-11-25, not in use yet)
+
+The kernel is Linus's tree of 2026-11-20. Mesa was two release series behind (26.1.6;
+upstream is at 26.3.1 with about 270 changes to the PowerVR driver, mostly extensions and
+fixes). The patch is merged onto 26.3.1 in `/mnt/aosp/mainline/mesa-android-26.3`
+(`android/mesa-26.3-*` here): four trivial conflicts, and two of its changes are upstream
+now. It builds for Android with one more host tool (`pdsc_precomp`).
+
+It does not run yet. Two things so far:
+
+- 26.3 reads Android properties into `PROP_NAME_MAX` (32) byte buffers and only with a
+  `debug.` or `vendor.` prefix for API 33 and later, so
+  `mesa.pvr.i.want.a.broken.vulkan.driver` was cut off and never found: no Vulkan
+  device. Patched in `src/util/os_misc.c` (full-length names, unprefixed ones accepted).
+- With that, SurfaceFlinger still aborts in `chooseEglConfig`: `egl: failed to create
+  dri2 screen`, with no message from zink. Not looked into further; the next step is an
+  EGL test program run from a shell with Mesa's debug output on, not SurfaceFlinger.
+
+The tablet stays on 26.1.6.
+
+Measured on the way (Settings list, `SWX=280 android-scroll-bench.sh`, 26.1.6): with the
+non-blocking submit an application's frame takes 12.7 ms from vsync to completed
+(median; 90%: 58 to 64 ms) against 25.2 ms (90%: 79 ms) without. The time until the
+frame is on the panel is 50 ms either way: the wait moves from the application to the
+queue. It ran 90 minutes and 310 rounds of `android-ui-stress.sh` on the fixed kernel
+without a hang.
+
 ### The control channel must survive its own changes (second lesson of 2026-11-22)
 
 Switching the gadget from the built-in serial gadget to ACM + NCM for the first time,

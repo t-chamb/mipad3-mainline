@@ -21,6 +21,6 @@ until [ "$(timeout 5 $A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r
   reconnect; sleep 6
 done
 say "Android up after $((SECONDS-t)) s"
-sudo -n python3 -I -u $W/spike-shell.py --wait 10 --timeout 30 'echo 1 > /proc/sys/kernel/printk; setprop service.adb.root 1; setprop ctl.restart adbd' >/dev/null 2>&1
+sudo -n python3 -I -u $W/spike-shell.py --wait 10 --timeout 30 'setprop service.adb.root 1; setprop ctl.restart adbd' >/dev/null 2>&1
 sleep 5; reconnect; sleep 1
 [ "$(timeout 5 $A shell id -u 2>/dev/null | tr -d '\r')" = 0 ] && say "adb is root" || say "adb is not root"
