@@ -1336,7 +1336,7 @@ What made it findable: the console level under Android is 4 now and
 `/sys/fs/pstore/console-ramoops-0` after the restart. The first time only the panic line
 itself was there.
 
-### Mesa 26.3.1 (2026-11-25, not in use yet)
+### Mesa 26.3.1 (2026-11-25)
 
 The kernel is Linus's tree of 2026-11-20. Mesa was two release series behind (26.1.6;
 upstream is at 26.3.1 with about 270 changes to the PowerVR driver, mostly extensions and
@@ -1344,24 +1344,53 @@ fixes). The patch is merged onto 26.3.1 in `/mnt/aosp/mainline/mesa-android-26.3
 (`android/mesa-26.3-*` here): four trivial conflicts, and two of its changes are upstream
 now. It builds for Android with one more host tool (`pdsc_precomp`).
 
-It does not run yet. Two things so far:
+Three things kept it from starting, each of them silent:
 
 - 26.3 reads Android properties into `PROP_NAME_MAX` (32) byte buffers and only with a
   `debug.` or `vendor.` prefix for API 33 and later, so
   `mesa.pvr.i.want.a.broken.vulkan.driver` was cut off and never found: no Vulkan
   device. Patched in `src/util/os_misc.c` (full-length names, unprefixed ones accepted).
-- With that, SurfaceFlinger still aborts in `chooseEglConfig`: `egl: failed to create
-  dri2 screen`, with no message from zink. Not looked into further; the next step is an
-  EGL test program run from a shell with Mesa's debug output on, not SurfaceFlinger.
+- zink 26.3 requires `VK_KHR_maintenance5`. The PowerVR driver has it, but Mesa built for
+  Android only advertises an extension from the API level that knows it, and the build
+  was configured for 34 (the NDK sysroot's) where the system is 37. `egl: failed to
+  create dri2 screen` and nothing else, because zink's "required" message is a
+  `debug_printf`. Configured for 37; the message is a logged error now.
+- `ZINK_DEBUG=validation` without the validation layer crashes in the error path
+  (`zink_destroy_screen`), which cost one wrong turn.
 
-The tablet stays on 26.1.6.
+Found with a 60-line EGL program (`userspace/tests/android/egl_probe.c`) and
+`android-try-libs.sh`, which bind-mounts a set of libraries in a mount namespace of its
+own, so SurfaceFlinger keeps running on what it has. The namespace has to be made
+private first (`mount -o rprivate none /`): Android's mounts are shared, and the first
+try put the test libraries under everybody.
 
-Measured on the way (Settings list, `SWX=280 android-scroll-bench.sh`, 26.1.6): with the
-non-blocking submit an application's frame takes 12.7 ms from vsync to completed
-(median; 90%: 58 to 64 ms) against 25.2 ms (90%: 79 ms) without. The time until the
-frame is on the panel is 50 ms either way: the wait moves from the application to the
-queue. It ran 90 minutes and 310 rounds of `android-ui-stress.sh` on the fixed kernel
-without a hang.
+With it: OpenGL ES 3.1 instead of 2.0 from the same hardware, the render thread's draw
+at 2.7 ms (median) instead of 5.5, and the same frame times otherwise (below).
+
+**Not installed.** In the first half hour on it the firmware recovered from a GPU page
+fault (`hwr: counter 2` in `pvr_fw/status`; kernel: "Guilty lockup", fragment then
+geometry, fault addresses 0x80002b4400 and 0x80000ed000, the eleventh and twelfth job of
+a context) in a process that was gone before it could be named. 75 cold starts of three
+applications (`android-coldstart-loop.sh`), 8 minutes of `android-ui-stress.sh` and 6
+restarts of the framework did not bring it back. 26.1.6 has not had one in over two
+hours of the same on a kernel that counts them. `hwr-watch.sh` writes down the process
+the next time. Until it is understood the tablet stays on 26.1.6.
+
+What did go in (vendor image of 2026-11-25): the non-blocking submit is on by default
+(`mesa.pvr.async.submit` in `init.cappu.rc`).
+
+Settings list, `SWX=280 android-scroll-bench.sh`, median (90%) in ms, vsync to frame
+completed:
+
+| | waits for the previous submission | non-blocking submit |
+|---|---|---|
+| 26.1.6 | 25.2 (79) | 12.7 (58 to 64) |
+| 26.3.1 | 25.2 (88) | 11.6 (62 to 72) |
+
+The time until the frame is on the panel is 50 ms either way: with the non-blocking
+submit the wait moves from the application to the queue. On 26.1.6 it ran 90 minutes and
+310 rounds of `android-ui-stress.sh` on the fixed kernel without a hang and without a
+GPU recovery.
 
 ### The control channel must survive its own changes (second lesson of 2026-11-22)
 

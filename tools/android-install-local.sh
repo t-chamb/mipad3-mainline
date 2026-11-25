@@ -21,7 +21,7 @@ done
 say() { echo "$(date +%T) $*"; }
 for f in $IMAGES; do [ -s $P/$f.img.raw ] || { say "missing $P/$f.img.raw (android-host.sh makes it)"; exit 1; }; done
 $A shell "mkdir -p $MNT && { grep -q ' $MNT ' /proc/mounts || mount -t ext4 -o noatime $PART $MNT; } && mkdir -p $MNT/$DIR && chmod 700 $MNT/$DIR" || { say "cannot mount $PART"; exit 1; }
-trap '$A shell "sync; umount $MNT" >/dev/null 2>&1' EXIT
+trap '$A shell "sync; umount -D $MNT" >/dev/null 2>&1' EXIT
 say "mounted: $($A shell "df -h $MNT | tail -1" | tr -s ' ' | cut -d' ' -f2-5)"
 # "adb exec-in" would save the temporary file, but its stream goes through a pty on this
 # adbd and stops for good at the first byte the terminal takes as flow control.

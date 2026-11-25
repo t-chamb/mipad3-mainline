@@ -1,3 +1,16 @@
+diff --git a/src/gallium/drivers/zink/zink_device_info.py b/src/gallium/drivers/zink/zink_device_info.py
+index e639b1e..f432d65 100644
+--- a/src/gallium/drivers/zink/zink_device_info.py
++++ b/src/gallium/drivers/zink/zink_device_info.py
+@@ -791,7 +791,7 @@ zink_get_physical_device_info(struct zink_screen *screen)
+          %else:
+          } else {
+          %endif
+-            debug_printf("ZINK: ${ext.name} required!\\n");
++            mesa_loge("ZINK: ${ext.name} required!");
+             goto fail;
+       %endif
+          }
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 index 84af8b8..773b0aa 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c

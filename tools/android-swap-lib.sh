@@ -8,11 +8,11 @@ A="adb -s ${ADB_ADDR:-10.77.0.2:5555}"
 [ $# -ge 2 ] || { echo "usage: $0 LOCAL_FILE /vendor/PATH [...] | --undo /vendor/PATH..."; exit 1; }
 $A shell "stop; sleep 2"
 if [ "$1" = --undo ]; then
-  shift; for T in "$@"; do $A shell "umount $T 2>/dev/null; md5sum $T | cut -c1-12"; done
+  shift; for T in "$@"; do $A shell "umount -D $T 2>/dev/null; md5sum $T | cut -c1-12"; done
 else
   while [ $# -ge 2 ]; do
     F=$1; T=$2; shift 2; N=/data/local/tmp/swap-$(basename $T)
-    $A shell "umount $T 2>/dev/null; true"
+    $A shell "umount -D $T 2>/dev/null; true"
     $A push "$F" $N >/dev/null 2>&1 || { echo "push of $F failed"; $A shell start; exit 1; }
     $A shell "chmod 644 $N; chcon --reference=$T $N 2>/dev/null; mount -o bind $N $T && echo \"$T \$(md5sum $T | cut -c1-12)\""
   done

@@ -75,5 +75,9 @@ on early-boot
     # list yet. Without this a window is drawn in two passes per frame, the second
     # one starting with a reload of the whole surface.
     setprop mesa.zink.debug rp
+    # vkQueueSubmit hands the kernel the order of submissions as a dependency instead
+    # of waiting for the previous one to finish on the GPU (a local change to the
+    # PowerVR driver, see mesa-BUILD-NOTES): an application's frame takes half the time.
+    setprop mesa.pvr.async.submit 1
     setprop debug.hwui.renderer skiagl
     setprop debug.renderengine.backend skiaglthreaded
