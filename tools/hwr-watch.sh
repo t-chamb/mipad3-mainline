@@ -6,9 +6,11 @@
 S=/sys/kernel/debug/dri/0/pvr_fw/status
 hwr() { grep "^hwr: " $S | cut -d" " -f3; }
 end=$(( $(cut -d. -f1 /proc/uptime) + $1 )); last=$(hwr)
+# the file is briefly absent while debugfs is being set up for tracing
+while [ -z "$last" ]; do sleep 1; last=$(hwr); done
 while [ $(cut -d. -f1 /proc/uptime) -lt $end ]; do
 	sleep 2; c=$(hwr)
-	[ "$c" = "$last" ] && continue
+	[ -z "$c" ] || [ "$c" = "$last" ] && continue
 	echo "== uptime $(cut -d' ' -f1 /proc/uptime): recoveries $last -> $c"
 	for p in $(grep "^hwr\[" $S | sed 's/.* pid \([0-9]*\) .*/\1/' | sort -u); do
 		echo "pid $p: $(cat /proc/$p/cmdline 2>/dev/null | tr '\0' ' ') threads: $(ls /proc/$p/task 2>/dev/null | wc -l)"
