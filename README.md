@@ -1403,19 +1403,37 @@ The guard now holds descriptors opened before the handover and looks every 15 s:
 battery temperature as before, and what the port advertises on CC against the limits
 the charger has, setting them again when they differ.
 
-**Power off is not done.** Nothing switched this board off: the watchdog core stops
-the watchdog before a power-off, and then the firmware's PSCI call is all there is.
-The kernel got the vendor's way (BBPU written with the power hold clear; with a
-charger attached the PMIC stays up, so restart after 1.5 s). The first try, with the
-cable in, left the tablet dark with its USB controller still answering the bus and
-nothing behind it, and no watchdog: a long press of the Power key is the only way
-out. Where it stopped is not known yet (the console of that boot may still be in
-pstore). The build after it arms the watchdog again before anything else in the
-power-off path, so a power-off that fails ends in a reset; it is in
-`spike/boot-android-local.img` and has not run. In the recovery slot is the build
-that hung (`boot-android-local-76-poweroff-hang.img`): **do not use Power off in
-LineageOS 24 until that is replaced.** The power-off part is uncommitted
-(`patches/linux-uncommitted.diff`).
+**Power off** works with the cable in; without a cable it has not been tried.
+Nothing switched this board off before: no power-off handler is registered (no PSCI
+one either), and the kernel then turns a power-off into a halt ("Power off not
+available: System halted instead"), with the watchdog stopped for it by the watchdog
+core. The first try of the new code (build #76) ended exactly there, before the code
+ran: a dark tablet with its USB controller still answering the bus, and a long press
+of the Power key the only way out. The log of that boot was still in pstore after
+the long press.
+
+What the kernel does now (`cappu-spike.c`, `cappu_power_off()`):
+
+- the vendor's way of switching off, in the prepare stage of a power-off: BBPU
+  written with the power hold clear, and a restart 1.5 s later for the case that the
+  rails stay;
+- a handler of the last stage, with nothing to do, so that the kernel starts a
+  power-off at all;
+- the watchdog armed again in the reboot notifier for a power-off and for a halt, so
+  that neither can end in a hang: whatever does not switch the tablet off is a reset
+  31 s later.
+
+With the cable in (build #79): preloader on USB 6 s after `reboot -p`, LineageOS 24's
+kernel 9 s later, and the previous boot's ramoops gone, which a restart keeps. So the
+rails drop, the cable switches the tablet on again, and LK starts the recovery slot
+because the exit flag says so: a powered-off tablet that gets a cable boots
+LineageOS 24, it does not sit in a charging screen.
+
+The kernel's boot messages are off the panel since the same build: the helper sends
+the VT console's output to the second virtual terminal (`TIOCL_SETKMSGREDIRECT`)
+and wipes the first. dmesg, ramoops and the serial gadget get what they got before.
+Android's `console` service still puts a shell prompt on the first terminal; nobody
+sees it once the compositor has the display.
 
 Also open: the vendor's charging mode itself. A non-bypass reset with no flag is how
 the vendor kernel enters it (`machine_restart("charger")` after a power-off with the

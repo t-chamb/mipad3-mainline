@@ -37,6 +37,7 @@
 #include <linux/nbd.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/tiocl.h>
 #include <linux/watchdog.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -2105,6 +2106,36 @@ handover:
 	return -1;
 }
 
+/*
+ * The kernel's messages off the panel (on = 1) or back on it. The VT console prints on
+ * whichever terminal is in front unless told another one; the second terminal exists
+ * once it has been opened, and nobody looks at it. The log itself is not touched: it
+ * is still in dmesg, in ramoops and on the serial gadget. What the panel showed before
+ * this ran (a second or two of boot messages) is wiped.
+ */
+static void screen_quiet(int on)
+{
+	char arg[2] = { TIOCL_SETKMSGREDIRECT, on ? 2 : 0 };
+	static const char wipe[] = "\033[2J\033[H\033[?25l";
+	int fd = open(on ? "/dev/tty2" : "/dev/tty1", O_RDWR | O_NOCTTY | O_CLOEXEC);
+
+	if (fd < 0) {
+		klog("screen: open: %s", strerror(errno));
+		return;
+	}
+	if (ioctl(fd, TIOCLINUX, arg) < 0)
+		klog("screen: TIOCL_SETKMSGREDIRECT %d: %s", arg[1], strerror(errno));
+	close(fd);
+	if (!on)
+		return;
+	fd = open("/dev/tty1", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (write(fd, wipe, sizeof(wipe) - 1) < 0)
+			klog("screen: write tty1: %s", strerror(errno));
+		close(fd);
+	}
+}
+
 static int init_main(void)
 {
 	static const struct { const char *src, *dir, *type; } fs[] = {
@@ -2121,6 +2152,7 @@ static int init_main(void)
 			klog("init: mount %s: %s", fs[i].dir, strerror(errno));
 	setenv("PATH", "/bin:/usr/bin", 1);
 	write_file("/proc/sys/kernel/sysrq", "1");
+	screen_quiet(1);
 
 	watchdog_start();
 
@@ -2139,6 +2171,7 @@ static int init_main(void)
 		klog("init: %s present, handing over to Android", ANDROID_INIT);
 		android_boot();
 		/* only reached on failure, with the serial gadget back: serve the shell */
+		screen_quiet(0);
 		klog("init: Android handover failed, serving the shell instead");
 	}
 	klog("init: userspace up, serving /dev/ttyGS0");
