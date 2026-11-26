@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Which interfaces the Ethernet service takes. The default ("*") is "(eth|usb)\d+",
+      and with android.hardware.usb.host declared the service runs: it then takes usb0,
+      the network function of the tablet's own USB gadget, starts a DHCP client on it
+      and removes the address the boot helper gave it (seen 2026-11-26: adb over the USB
+      link gone after the first boot with the feature). An Ethernet adapter plugged into
+      the port as a host is an eth interface and is still taken.
+    -->
+    <string translatable="false" name="config_ethernet_iface_regex">eth\\d+</string>
+</resources>

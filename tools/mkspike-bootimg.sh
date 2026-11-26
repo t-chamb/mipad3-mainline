@@ -78,6 +78,10 @@ PYEOF
   echo "file /lib/firmware/brcm/brcmfmac4356-sdio.bin $FW/fw_bcmdhd.bin 0644 0 0"
   echo "file /lib/firmware/brcm/brcmfmac4356-sdio.txt $FW/bcm94356wlsagbl_gpio_hwoob.txt 0644 0 0"
   echo "file /lib/firmware/brcm/brcmfmac4356-sdio.xiaomi,cappu.txt $FW/bcm94356wlsagbl_gpio_hwoob.txt 0644 0 0"
+  # Bluetooth patch RAM: btbcm asks for the first name (ROM 001.003.015 is "BCM4356A2" in its
+  # table); the second is what it falls back to should the ROM report another version
+  echo "file /lib/firmware/brcm/BCM4356A2.xiaomi,cappu.hcd $FW/bt/BCM4354A2_001.003.015.0084.0268_ORC.hcd 0644 0 0"
+  echo "file /lib/firmware/brcm/BCM.xiaomi,cappu.hcd $FW/bt/BCM4354A2_001.003.015.0084.0268_ORC.hcd 0644 0 0"
 } | sort -u > $OUT/initramfs.list
 # host tool, built directly: running make here without ARCH=arm64 resyncs .config for x86
 cc -O2 -o $OUT/gen_init_cpio $S/scripts/gen_init_cpio.c

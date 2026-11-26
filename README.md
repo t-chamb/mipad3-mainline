@@ -20,7 +20,11 @@ MT8173 family) from its stock bootloader. The kernel changes are in
 | IOMMU | M4U with all six larbs; the display runs behind it from the first modeset |
 | Android | LineageOS 24 (Android 17), built from an own device tree, runs standalone from image files on the eMMC next to LineageOS 19.1 (or from images served over USB): home screen in about 100 s, usable by hand, all 4 GB of RAM, Google apps built in. Rendering on the GPU by default (zink on the PowerVR Vulkan driver, Mesa 26.3.1, OpenGL ES 3.1), or on ANGLE over SwiftShader (about half the speed) with `persist.vendor.cappu.gfx=sw` |
 | USB | serial and network gadget; the high-speed receive side cannot take long runs of 0xCC (see "a packet the tablet cannot receive"): a PHY termination setting and dm-crypt on the block devices keep it out of the way, cause open |
-| Not yet | Bluetooth, audio, cameras, USB role switching |
+| Bluetooth | BCM4356 over UART1 (hci_bcm, patch RAM from the stock blob); under Android the generic AIDL HAL on hci0's user channel: on, own address, scans. Pairing and profiles with audio not tried |
+| Audio | card "cappu": MT8173 AFE, RT5659, two TFA9891. Speakers and built-in microphone work (measured with a tone and the microphone), under Android through the generic AIDL HAL; the amplifiers have no speaker protection, so their level is capped. Headphones not tried |
+| Sleep | suspend-to-idle works and Android suspends by itself when told it may (`persist.vendor.cappu.sleep`); 172 mA asleep against about 370 mA awake with the panel off. Deep sleep (SPM) not tried |
+| USB host | the port changes role by the TUSB320's ID line (xHCI, charger boost as VBUS), inside a window the helper opens; not tried with a device. Open: the gadget deaf after a run of suspends on the dual-role kernel |
+| Not yet | cameras (no mainline driver for the sensors or for the MT8173 sensor interface and capture path; see the section of 2026-11-26) |
 
 ## Layout
 
@@ -1439,6 +1443,107 @@ Also open: the vendor's charging mode itself. A non-bypass reset with no flag is
 the vendor kernel enters it (`machine_restart("charger")` after a power-off with the
 cable in), and from this kernel that request loops. Whether it also loops from
 LineageOS 19.1 has not been tried.
+
+### The rest of the hardware (2026-11-26, afternoon)
+
+Five things at once, each prepared from the vendor tree by a separate pass and then
+integrated and tried on the tablet one at a time. The preparation of each (facts with
+file and line, patches, test plans) is not in this repository; what was applied is in
+the device tree, the config fragments, `tools/cappu-helper.c`, the kernel branch and
+`android/device-xiaomi-cappu_ml/`.
+
+**Bluetooth.** The node was there since the first DTS; missing were the UART1 pin mux
+(GPIO96-99, RTS/CTS wired), `CONFIG_BT`/`BT_HCIUART` built in, and the patch RAM in the
+boot image's /lib/firmware under the name btbcm asks for (`brcm/BCM4356A2.xiaomi,cappu.hcd`,
+the stock `BCM4354A2_001.003.015.0084.0268_ORC.hcd`). hci0 comes up with the host-wake
+interrupt registered and goes to runtime suspend. Under Android:
+`android.hardware.bluetooth-service.default` binds hci0's user channel. Two things on
+the way:
+
+- This Android bakes `<unavailable-feature>` entries into the framework at build time
+  (`RELEASE_USE_SYSTEM_FEATURE_BUILD_FLAGS`): taking Bluetooth out of
+  `unavailable_features.xml` needs the system image rebuilt, not only vendor. With
+  vendor alone the HAL runs and there is no `bluetooth_manager` service.
+- The controller comes out of the patch RAM with the address written in that file,
+  the same on every tablet. `cappu-btaddr` (vendor, runs once before the stack) writes
+  the tablet's own with Broadcom's 0xfc01, from a copy of the MTK NVRAM item `BT_Addr`
+  in `/data/vendor/bluetooth/` made once by hand from LineageOS 19.1's nvdata (mounted
+  read-only, `noload`, and unmounted again).
+
+State: adapter on with its own address, the pairing page lists devices. Not tried:
+pairing, HID, anything with audio (A2DP and HFP are not enabled).
+
+**Audio.** MT8173 AFE I2S1 (with MCLK, 256 fs) to RT5659 AIF1 for playback, RT5659 AIF2
+to I2S2 for capture, and the two TFA9891 amplifiers on the codec's AIF3, not on the SoC.
+That needs a machine driver (`mt8173-cappu.c`: the generic cards give a DPCM back end a
+dummy CPU DAI, and the AFE's I2S DAI never runs) and `nxp,tfa9891` in tfa989x (revision
+0x92, TFA9890 register layout, boost off). PCM 0 is capture and PCM 1 playback because
+Android's generic HAL takes card 0 device 0 for the built-in microphone. Measured with
+a 1 kHz tone and the built-in microphone as the meter (`tools/hw-tests/tone-check.py`):
+
+| What | At the microphone |
+|------|-------------------|
+| silence | -98 to -107 dBFS at 1 kHz |
+| -40 dBFS over the stock route (stereo DAC, PDM, "stereo 2" ADC filter, AIF3) | nothing |
+| -40 dBFS over `IF3 ADC Mux` = `DAC_REF` | -41.7 dBFS |
+| the same with `DAC1 Playback Volume` 32 and 64 steps down | -53.6, -65.5 dBFS |
+| -30 dBFS, left only / right only | -37.2 / -38.8 dBFS |
+| Android (Twelve, media volume 15 of 15), -30 dBFS, setup script at -15 dB | -45.6 dBFS |
+
+So the amplifiers play with their DSP bypassed, the vendor's PDM loopback does not
+work on the mainline codec driver with the vendor's five register writes, and DAC_REF
+with `DAC1 Playback Volume` in front of it is the route. The amplifiers have no
+excursion or temperature protection this way: they are off until
+`persist.vendor.cappu.audio.speaker` is 1, the kernel refuses a `DAC1 Playback Volume`
+above -12 dB, and `cappu-audio-setup.sh` sets -15 dB. How loud that is to an ear, and
+whether it may be louder, is not known. Headphones (jack detection through the codec's
+JD3, switched in the kernel) and recording from an Android app are not tried.
+
+**Sleep.** PSCI 0.1 has no SYSTEM_SUSPEND, so `mem_sleep` offers s2idle only, and with
+no cpuidle driver that is frozen tasks, suspended devices and six cores in WFI. What it
+needed: the mtu3 fix for a suspend with the gadget connected, three drm/imagination
+patches (all four from the Fire HD 10 port, author kept in the commits), no
+`cap-power-off-card` on the Wi-Fi slot (brcmfmac otherwise removes the device at every
+suspend), and a watchdog that survives the transition: mainline stops it in the first
+device phase, which would turn a hanging callback into another dark tablet.
+`mtk_wdt.suspend_guard` (1: stopped only while asleep, 2: never) is that. Staged with
+`tools/hw-tests/sleep-test.sh`: RTC alarm interrupt, pm_test freezer/devices/platform,
+then 24 sleeps ended by the RTC alarm, then Android's own suspend. An attempt is
+refused now and then with -EBUSY from alarmtimer (an Android alarm due within 2 s);
+that is how it is meant to work.
+
+- The helper holds `cappu-charging` while the charger has a good input, as the stock
+  kernel does: a tablet on a cable does not suspend.
+- `persist.vendor.cappu.sleep=1` releases the bring-up wakelock after boot. Not set:
+  waking by the Power key has not been tried by hand.
+- 15 minutes with the charger's input off and Android free to suspend (it sleeps a
+  minute at a time, healthd's alarm): 43 mAh, 172 mA. Awake with the panel off just
+  before: 373 mA. Deep sleep through the SPM (the Fire HD 10 port's driver, same PCM
+  image as this vendor kernel's) is the next step and has not been tried.
+
+**USB host.** One SSUSB controller, USB 2.0 only; the TUSB320's ID output is GPIO16, and
+host VBUS is the bq24297's boost. `USB_MTU3_DUAL_ROLE`, a `gpio-usb-b-connector` with
+`id-gpios` and `vbus-supply`, role switch default peripheral; no kernel driver on the
+TUSB320, which stays with the helper in UFP mode, where ID never goes low. Host mode
+exists inside a window the helper opens (`@usb-host SECONDS`: DRP with Try.SNK, back to
+UFP at the deadline). In the spike with the PC attached: sink, then for a second
+"attached as a SOURCE, role host, vbus_stat 3, chg_config 2" (this PC's port is
+dual-role), then sink again, and the gadget back by itself at the end. Not tried with
+a device on the port. Two findings:
+
+- With `android.hardware.usb.host` declared the Ethernet service runs, takes usb0 (the
+  gadget's own network function), starts DHCP on it and removes the helper's address:
+  adb over the link gone. An overlay sets `config_ethernet_iface_regex` to `eth\d+`.
+- After 18 of Android's own suspends in a row on the dual-role kernel the gadget did
+  not answer the host any more (D+ pulled up, UDC "not attached", no interrupts). A
+  role switch to host and back brought it back; soft_connect did not. Cause open.
+  The tablet was reached over Wi-Fi (adbd listens there too).
+
+**Cameras.** S5K3L8 (rear, 4 lanes) and S5K5E8 (front), i2c3, MCLK from the sensor
+interface. Mainline has no driver for either sensor and nothing for the MT8173 sensor
+interface, CAMSV or ISP; on the stock system the sensor interface and the ISP are set
+up from closed user space. A raw frame from one sensor is about 4000 lines of new
+kernel code, most of it reverse engineering. Not started.
 
 ### One umount that takes the data partition away (2026-11-25)
 

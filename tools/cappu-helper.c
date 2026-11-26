@@ -57,6 +57,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/epoll.h>
+#include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -521,6 +523,7 @@ static void recv_file(int tty, const char *args)
 }
 
 static int gadget_net_test(void);
+static void usbhost_command(int tty, const char *arg);
 
 static int serve(const char *tty)
 {
@@ -616,6 +619,8 @@ static int serve(const char *tty)
 				fd = -1;
 				gadget_net_test();
 				break;		/* reopen the tty of whichever gadget is there now */
+			} else if (!strncmp(line, "@usb-host", 9) && (!line[9] || line[9] == ' ')) {
+				usbhost_command(fd, line + 9);
 			} else {
 				run_line(fd, line);
 			}
@@ -897,6 +902,577 @@ static int usbc_advertised(int tusb)
 }
 
 /*
+ * USB host mode: "@usb-host SECONDS [restart]" on the command channel.
+ *
+ * The port's role is the kernel's business: the mtu3 role switch, set by usb-conn-gpio
+ * from the TUSB320's ID output (GPIO16), which also switches the charger's 5 V boost
+ * onto VBUS. But the TUSB320 only pulls ID low when it has attached as a source, and
+ * this program keeps it in UFP mode, where it never does. So the port stays the
+ * peripheral it has always been until somebody asks here. Then the chip is a
+ * dual-role port that prefers the sink side (DRP with Try.SNK, what the stock kernel
+ * runs all the time) for SECONDS, and after that it is put back, whatever is plugged
+ * in, by a process on the tablet that needs nothing from the host: with the port a
+ * host, or the cable out, there is no host to ask.
+ *
+ * The standing rule (2026-11-22, 2026-11-23): nothing changes the only link to the
+ * host without undoing itself. Closing the window:
+ *   1. TUSB320 back to UFP: the chip detaches, ID goes high, the kernel returns to the
+ *      device role and switches the boost off;
+ *   2. the role is written to the role switch as well if it has not followed, and the
+ *      boost is switched off at the charger if it is still on;
+ *   3. with VBUS on the port, the host gets 30 s to configure the gadget; if it does
+ *      not, the gadget is disconnected and connected again (soft_connect, not an
+ *      unbind: that can block for good while the serial port is open) and it gets
+ *      30 s more;
+ *   4. with "restart" given, the tablet restarts if the host is still not there. For
+ *      tests that end with a computer on the cable only: a wall charger has VBUS too.
+ * A reset on the way (watchdog, panic) ends in usbc_sink() at the next boot, which
+ * selects UFP again; the chip keeps its mode through a reset. And the charge guard, a
+ * process of its own, holds the same line at every round whenever no window is open (see
+ * usbhost_default()): UFP, role "device", boost off. That covers a window process that
+ * died, an ID line that reads low by itself, and anything else that writes to the
+ * role switch.
+ *
+ * Refused with the root filesystem on this very link (the tethered boot), and when
+ * the host-silence watchdog would fire before the window is over. "@usb-host 0"
+ * closes an open window at once, "@usb-host" alone says what is open.
+ *
+ * Every step goes to the kernel log and to a file: while the port is a host these are
+ * the only witnesses, and under Android the kernel log is gone in a few minutes.
+ */
+#define UH_LOG		"/data/local/tmp/usb-host.log"	/* /tmp/usb-host.log in the spike */
+#define UH_MODE_UFP	0x10	/* MODE_SELECT 1 */
+#define UH_MODE_DRP	0x32	/* MODE_SELECT 3 with SOURCE_PREF 1, Try.SNK */
+
+static struct usbhost {
+	volatile int64_t deadline;	/* CLOCK_MONOTONIC seconds */
+	volatile pid_t pid;		/* the process that has the window open, 0 = none */
+	volatile int cancelled;		/* "@usb-host 0" */
+} *usbhost;
+static int nbd_root;			/* the root filesystem comes over this port */
+static const char *uh_root = "";	/* where /sys and /dev are: init's root under Android */
+static int uh_logfd = -1, uh_kmsg = -1;
+
+/* before the first fork that is to see it: the charge guard reads it too */
+static void usbhost_init(void)
+{
+	if (usbhost)
+		return;
+	usbhost = mmap(NULL, sizeof(*usbhost), PROT_READ | PROT_WRITE,
+		       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (usbhost == MAP_FAILED)
+		usbhost = NULL;
+}
+
+static int uh_open(const char *path, int flags)
+{
+	char full[400];
+
+	snprintf(full, sizeof(full), "%s%s", uh_root, path);
+	return open(full, flags | O_CLOEXEC, 0644);
+}
+
+/* not klog(): this program's own /dev is empty once Android's init runs */
+__attribute__((format(printf, 1, 2)))
+static void uh_log(const char *fmt, ...)
+{
+	char buf[400];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (uh_kmsg < 0)
+		uh_kmsg = uh_open("/dev/kmsg", O_WRONLY);
+	if (uh_kmsg >= 0 && dprintf(uh_kmsg, "cappu-helper[%d]: usb-host: %s\n", getpid(), buf) < 0)
+		uh_kmsg = -1;
+	if (uh_logfd >= 0)
+		dprintf(uh_logfd, "[%6lld] %s\n", (long long)mono_now(), buf);
+}
+
+/* the first line of a file; "" if there is none to be had */
+static const char *uh_get(const char *path, char *buf, size_t len)
+{
+	int fd = uh_open(path, O_RDONLY);
+	ssize_t n = fd < 0 ? 0 : read(fd, buf, len - 1);
+
+	if (fd >= 0)
+		close(fd);
+	buf[n > 0 ? n : 0] = 0;
+	buf[strcspn(buf, "\n")] = 0;
+	return buf;
+}
+
+static int uh_put(const char *path, const char *val)
+{
+	int fd = uh_open(path, O_WRONLY), ret = 0;
+
+	if (fd < 0)
+		return -errno;
+	if (write(fd, val, strlen(val)) < 0)
+		ret = -errno;
+	close(fd);
+	return ret;
+}
+
+/* the (one) device of a class: "/sys/class/udc" gives "/sys/class/udc/11271000.usb" */
+static int uh_class_dev(const char *cls, char *out, size_t len)
+{
+	char dir[400];
+	struct dirent *e;
+	DIR *d;
+
+	out[0] = 0;
+	snprintf(dir, sizeof(dir), "%s%s", uh_root, cls);
+	d = opendir(dir);
+	while (d && (e = readdir(d)))
+		if (e->d_name[0] != '.')
+			snprintf(out, len, "%s/%.100s", cls, e->d_name);
+	if (d)
+		closedir(d);
+	return out[0] ? 0 : -1;
+}
+
+/* the TUSB320's bus, as usbc_sink() finds it, in whichever root has /sys and /dev */
+static int uh_tusb_open(void)
+{
+	static const char want[] = "/i2c@11013000";
+	char path[400], link[300], dev[32];
+	unsigned int maj = 0, min = 0;
+	struct dirent *e;
+	int bus = -1, fd;
+	DIR *d;
+
+	snprintf(path, sizeof(path), "%s/sys/bus/i2c/devices", uh_root);
+	d = opendir(path);
+	while (d && (e = readdir(d))) {
+		ssize_t n;
+
+		if (strncmp(e->d_name, "i2c-", 4))
+			continue;
+		snprintf(path, sizeof(path), "%s/sys/bus/i2c/devices/%.20s/of_node", uh_root, e->d_name);
+		n = readlink(path, link, sizeof(link) - 1);
+		if (n < (ssize_t)sizeof(want) - 1)
+			continue;
+		link[n] = 0;
+		if (!strcmp(link + n - (sizeof(want) - 1), want))
+			bus = atoi(e->d_name + 4);
+	}
+	if (d)
+		closedir(d);
+	if (bus < 0)
+		return -1;
+	snprintf(path, sizeof(path), "/dev/i2c-%d", bus);
+	fd = uh_open(path, O_RDWR);
+	if (fd >= 0)
+		return fd;
+	/* no node in that /dev: make one in this program's own root */
+	snprintf(path, sizeof(path), "/sys/class/i2c-dev/i2c-%d/dev", bus);
+	if (sscanf(uh_get(path, dev, sizeof(dev)), "%u:%u", &maj, &min) != 2)
+		return -1;
+	mknod("/i2c-usb-host", S_IFCHR | 0600, makedev(maj, min));
+	return open("/i2c-usb-host", O_RDWR | O_CLOEXEC);
+}
+
+/*
+ * MODE_SELECT and SOURCE_PREF, with the terminations off around the change: the data
+ * sheet's sequence, valid while attached as well, and what usbc_sink() does. The far
+ * end sees a detach. A chip left with DISABLE_TERM set shows no Rd, and a USB-C host
+ * then supplies no VBUS: the write that clears it is repeated until it reads back.
+ * Returns 1 when the mode is in but SOURCE_PREF did not take.
+ */
+static int uh_tusb_mode(int fd, int mode)
+{
+	int ra = i2c_rd(fd, TUSB320_ADDR, 0x0a), r45 = i2c_rd(fd, TUSB320_ADDR, 0x45);
+	int deb = ra & 0xc0, i;
+
+	if (ra < 0)
+		return ra;
+	if (r45 >= 0 && (r45 & 4))
+		i2c_wr(fd, TUSB320_ADDR, 0x45, r45 & ~4);
+	i2c_wr(fd, TUSB320_ADDR, 0x0a, deb | mode | 0x01);
+	usleep(300000);
+	for (i = 0; i < 10; i++) {
+		i2c_wr(fd, TUSB320_ADDR, 0x0a, deb | mode);
+		ra = i2c_rd(fd, TUSB320_ADDR, 0x0a);
+		if (ra >= 0 && (ra & 0x31) == (mode & 0x31))
+			return (ra & 0x06) != (mode & 0x06);
+		usleep(50000);
+	}
+	return -EIO;
+}
+
+/* what is on the bus, and the disks, in one line */
+static void uh_snapshot(char *out, size_t len)
+{
+	char dir[400], path[120], vid[8], pid[8], name[40];
+	struct dirent *e;
+	size_t n = 0;
+	DIR *d;
+
+	out[0] = 0;
+	snprintf(dir, sizeof(dir), "%s/sys/bus/usb/devices", uh_root);
+	d = opendir(dir);
+	while (d && (e = readdir(d))) {
+		if (e->d_name[0] == '.' || strchr(e->d_name, ':') || !strncmp(e->d_name, "usb", 3))
+			continue;	/* not the interfaces, not the root hubs */
+		snprintf(path, sizeof(path), "/sys/bus/usb/devices/%.40s/idVendor", e->d_name);
+		uh_get(path, vid, sizeof(vid));
+		snprintf(path, sizeof(path), "/sys/bus/usb/devices/%.40s/idProduct", e->d_name);
+		uh_get(path, pid, sizeof(pid));
+		snprintf(path, sizeof(path), "/sys/bus/usb/devices/%.40s/product", e->d_name);
+		uh_get(path, name, sizeof(name));
+		if (n < len)
+			n += snprintf(out + n, len - n, " %.40s[%s:%s %s]", e->d_name, vid, pid, name);
+	}
+	if (d)
+		closedir(d);
+	snprintf(dir, sizeof(dir), "%s/sys/block", uh_root);
+	d = opendir(dir);
+	while (d && (e = readdir(d)))
+		if (!strncmp(e->d_name, "sd", 2) && n < len)
+			n += snprintf(out + n, len - n, " disk %.20s", e->d_name);
+	if (d)
+		closedir(d);
+}
+
+static int uh_wait_configured(const char *udc, int seconds)
+{
+	char path[260], st[32];
+	int i;
+
+	snprintf(path, sizeof(path), "%.200s/state", udc);
+	for (i = 0; i < seconds * 10; i++) {
+		if (!strncmp(uh_get(path, st, sizeof(st)), "configured", 10))
+			return 1;
+		usleep(100000);
+	}
+	return 0;
+}
+
+/*
+ * The boost must not stay on with the port a device. The kernel switches it with the
+ * role; this is for when it has not: REG01[5:4] back to charging (1), or to neither
+ * (0) outside the temperature range in which the charge guard lets the battery charge.
+ */
+static void uh_boost_off(void)
+{
+	char b[8];
+	int t, ok;
+
+	if (atoi(uh_get(CHARGER "f_chg_config", b, sizeof(b))) < 2)
+		return;
+	t = atoi(uh_get(GAUGE "temp", b, sizeof(b)));
+	ok = uh_put(CHARGER "f_chg_config", t > 0 && t < 450 ? "1" : "0");
+	uh_log("the charger's boost was still on: switched off there (%d)", ok);
+}
+
+/* in a child of the command server; tty is only for the first answer */
+static int usbhost_window(int tty, int seconds, int restart_if_lost)
+{
+	char role_path[200], udc[200], path[260], role[16], last_role[16] = "";
+	char id[9], b1[8], b2[8], b3[8], snap[400], last_snap[400] = "";
+	int fd, r9, ra, st, last_st = -1, i, errors = 0, lone_src = 0, lone_host = 0, ok;
+
+	setsid();
+	signal(SIGHUP, SIG_IGN);
+	signal(SIGINT, SIG_IGN);
+	signal(SIGTERM, SIG_IGN);
+	signal(SIGPIPE, SIG_IGN);
+	uh_root = android_mode ? HELPER_PROC "/1/root" : "";
+	usbhost->pid = getpid();
+
+	/* everything that is needed to get back, before anything is changed */
+	if (uh_class_dev("/sys/class/usb_role", role_path, sizeof(role_path) - 8) < 0) {
+		dprintf(tty, "usb-host: no role switch in this kernel (CONFIG_USB_MTU3_DUAL_ROLE, dr_mode otg); nothing changed\n");
+		usbhost->pid = 0;
+		return 1;
+	}
+	strcat(role_path, "/role");
+	uh_class_dev("/sys/class/udc", udc, sizeof(udc));
+	fd = uh_tusb_open();
+	ra = fd < 0 ? -1 : i2c_rd(fd, TUSB320_ADDR, 0x0a);
+	if (ra < 0) {
+		dprintf(tty, "usb-host: cannot reach the TUSB320; nothing changed\n");
+		usbhost->pid = 0;
+		return 1;
+	}
+	if (strcmp(uh_get(role_path, role, sizeof(role)), "device")) {
+		dprintf(tty, "usb-host: the role is \"%s\", not \"device\"; nothing changed\n", role);
+		usbhost->pid = 0;
+		return 1;
+	}
+	uh_logfd = uh_open(android_mode ? UH_LOG : "/tmp/usb-host.log", O_WRONLY | O_CREAT | O_APPEND);
+	/*
+	 * No sleep with the window open: the deadline is on a clock that stands still
+	 * while the system sleeps. The lock runs out by itself (nanoseconds) should this
+	 * process not live to release it.
+	 */
+	snprintf(path, sizeof(path), "cappu-usb-host %d000000000", seconds + 150);
+	uh_put("/sys/power/wake_lock", path);
+	dprintf(tty, "usb-host: open for %d s%s; the link drops for a moment now, and again at the end. Log: %s\n",
+		seconds, restart_if_lost ? ", restart if the host is not back after it" : "",
+		android_mode ? UH_LOG : "/tmp/usb-host.log");
+	close(tty);
+
+	for (i = 0; i < 8; i++) {	/* "TUSB320" backwards from register 7 */
+		int c = i2c_rd(fd, TUSB320_ADDR, 7 - i);
+
+		id[i] = c >= 0x20 && c < 0x7f ? c : '.';
+	}
+	id[8] = 0;
+	uh_log("window of %d s%s: chip \"%s\" reg8=%#04x reg9=%#04x regA=%#04x reg45=%#04x, boost limit bit %s",
+	       seconds, restart_if_lost ? " (restart)" : "", id, i2c_rd(fd, TUSB320_ADDR, 0x08),
+	       i2c_rd(fd, TUSB320_ADDR, 0x09), ra, i2c_rd(fd, TUSB320_ADDR, 0x45),
+	       uh_get(CHARGER "f_boost_lim", b1, sizeof(b1)));
+
+	ok = uh_tusb_mode(fd, UH_MODE_DRP);
+	if (ok < 0) {
+		uh_log("could not select DRP (%d)", ok);
+		goto close_window;
+	}
+	uh_log("DRP selected%s", ok ? ", WITHOUT Try.SNK (the bits did not take): against another dual-role port the role is a toss-up" :
+	       " with Try.SNK");
+
+	while (mono_now() < usbhost->deadline && !usbhost->cancelled) {
+		usleep(500000);
+		r9 = i2c_rd(fd, TUSB320_ADDR, 0x09);
+		if (r9 < 0) {
+			if (++errors < 10)
+				continue;
+			uh_log("the TUSB320 does not answer (%s)", strerror(-r9));
+			break;
+		}
+		errors = 0;
+		st = r9 >> 6;
+		uh_get(role_path, role, sizeof(role));
+		if (st != last_st || strcmp(role, last_role)) {
+			uh_log("%s, role %s (reg8=%#04x reg9=%#04x); charger vbus_stat %s chg_config %s boost_fault %s",
+			       st == 1 ? "attached as a SOURCE" : st == 2 ? "attached as a sink" :
+			       st == 3 ? "accessory" : "nothing attached", role,
+			       i2c_rd(fd, TUSB320_ADDR, 0x08), r9, uh_get(CHARGER "f_vbus_stat", b1, sizeof(b1)),
+			       uh_get(CHARGER "f_chg_config", b2, sizeof(b2)),
+			       uh_get(CHARGER "f_boost_fault", b3, sizeof(b3)));
+			i2c_wr(fd, TUSB320_ADDR, 0x09, (r9 & 0x07) | 0x10);
+			last_st = st;
+			snprintf(last_role, sizeof(last_role), "%s", role);
+			lone_src = lone_host = 0;
+		}
+		/* the kernel is to follow the chip within a moment, both ways (3 s here) */
+		if (st == 1 && strcmp(role, "host") && ++lone_src == 6)
+			uh_log("the role did NOT follow the attach as a source: is GPIO16 the chip's ID line, is usb-conn-gpio bound?");
+		if (st != 1 && !strcmp(role, "host") && ++lone_host == 6) {
+			ok = uh_put(role_path, "device");
+			uh_log("role host with no sink attached: wrote \"device\" (%d)", ok);
+			uh_boost_off();
+		}
+		if (!strcmp(role, "host")) {
+			uh_snapshot(snap, sizeof(snap));
+			if (strcmp(snap, last_snap)) {
+				uh_log("on the bus:%s", snap[0] ? snap : " nothing");
+				snprintf(last_snap, sizeof(last_snap), "%s", snap);
+			}
+		}
+	}
+
+close_window:
+	uh_log("closing%s", usbhost->cancelled ? " (asked to)" : "");
+	for (i = 0; i < 30 && (ok = uh_tusb_mode(fd, UH_MODE_UFP)) < 0; i++)
+		sleep(1);
+	if (ok < 0)
+		uh_log("could NOT put the TUSB320 back to UFP in 30 s (%d): it stays a dual-role port until the next boot", ok);
+	for (i = 0; i < 30 && strcmp(uh_get(role_path, role, sizeof(role)), "device"); i++)
+		usleep(100000);
+	if (strcmp(role, "device")) {
+		ok = uh_put(role_path, "device");
+		uh_log("role still \"%s\" 3 s after UFP: wrote \"device\" (%d)", role, ok);
+		sleep(1);
+		uh_get(role_path, role, sizeof(role));
+	}
+	uh_boost_off();
+
+	for (i = 0; i < 50 && atoi(uh_get(CHARGER "f_pg_stat", b1, sizeof(b1))) != 1; i++)
+		usleep(100000);		/* a USB-C host puts VBUS back once it sees Rd again */
+	r9 = i2c_rd(fd, TUSB320_ADDR, 0x09);
+	if (i == 50) {
+		uh_log("closed: role %s, reg9=%#04x, no VBUS on the port (no host there to wait for)", role, r9 & 0xff);
+		uh_put("/sys/power/wake_unlock", "cappu-usb-host");
+		usbhost->pid = 0;
+		return 0;
+	}
+	ok = udc[0] && uh_wait_configured(udc, 30);
+	if (!ok && udc[0]) {
+		int off, on;
+
+		snprintf(path, sizeof(path), "%.200s/soft_connect", udc);
+		off = uh_put(path, "disconnect");
+		sleep(1);
+		on = uh_put(path, "connect");
+		uh_log("VBUS but no host on the gadget after 30 s: disconnect (%d), connect (%d)", off, on);
+		ok = uh_wait_configured(udc, 30);
+	}
+	uh_log("closed: role %s, reg9=%#04x, gadget %s", role, r9 & 0xff, ok ? "configured by the host" : "NOT configured");
+	uh_put("/sys/power/wake_unlock", "cappu-usb-host");
+	usbhost->pid = 0;
+	if (!ok && restart_if_lost) {
+		uh_log("restarting, as asked");
+		restart();
+	}
+	return 0;
+}
+
+static void usbhost_command(int tty, const char *arg)
+{
+	int seconds = -1, alive;
+	char opt[16] = "";
+	pid_t pid;
+
+	usbhost_init();
+	if (!usbhost) {
+		dprintf(tty, "usb-host: mmap: %s\n", strerror(errno));
+		return;
+	}
+	/* 0: still running; the pid: just ended; -1: ended and collected by run_line() */
+	if (usbhost->pid > 0 && waitpid(usbhost->pid, NULL, WNOHANG) != 0)
+		usbhost->pid = 0;
+	alive = usbhost->pid > 0;
+	sscanf(arg, "%d %15s", &seconds, opt);
+	if (seconds < 0) {
+		if (alive)
+			dprintf(tty, "usb-host: window open, %lld s left\n",
+				(long long)(usbhost->deadline - mono_now()));
+		else
+			dprintf(tty, "usb-host: no window open (UFP, the port is a device)\n");
+	} else if (seconds == 0) {
+		if (alive)
+			usbhost->cancelled = 1;
+		dprintf(tty, "usb-host: %s\n", alive ? "closing" : "no window open");
+	} else if (alive) {
+		dprintf(tty, "usb-host: a window is open (%lld s left); \"@usb-host 0\" closes it\n",
+			(long long)(usbhost->deadline - mono_now()));
+	} else if (seconds < 10 || seconds > 3600 || (opt[0] && strcmp(opt, "restart"))) {
+		dprintf(tty, "usb-host: usage: @usb-host [SECONDS [restart]]   (10 to 3600; 0 closes)\n");
+	} else if (nbd_root) {
+		dprintf(tty, "usb-host: refused, the root filesystem comes over this port\n");
+	} else if (host_seen && host_seen->limit && seconds + 120 > host_seen->limit) {
+		dprintf(tty, "usb-host: refused, the host-silence watchdog (%lld s) would restart the tablet first; \"@watchdog N\"\n",
+			(long long)host_seen->limit);
+	} else if (android_mode && !helper_proc()) {
+		dprintf(tty, "usb-host: not yet, try again in a few seconds\n");
+	} else {
+		usbhost->cancelled = 0;
+		usbhost->deadline = mono_now() + seconds;
+		pid = fork();
+		if (pid == 0)
+			_exit(usbhost_window(tty, seconds, !strcmp(opt, "restart")));
+		if (pid < 0)
+			dprintf(tty, "usb-host: fork: %s\n", strerror(errno));
+		else
+			usbhost->pid = pid;
+	}
+}
+
+/*
+ * The charge guard's part, at every round of its loop (15 s, or sooner on a power
+ * supply event): with no window open the chip is in UFP mode, the role is "device"
+ * and the boost is off, whatever changed that. A window counts as open until 150 s
+ * after its deadline (closing takes at most about 120 s); after that its process is
+ * taken for dead. The descriptors are opened at the first call, which is before the
+ * handover, while this program still has /sys and /dev; kmsg too, klog() is mute
+ * after it.
+ */
+static void usbhost_default(int tusb, int temp)
+{
+	static int role = -2, otg = -1, kmsg = -1, tries;
+	char buf[200] = "";
+	int ra, ok, t;
+
+	if (role == -2) {
+		role = uh_class_dev("/sys/class/usb_role", buf, sizeof(buf) - 8) < 0 ? -1 :
+		       uh_open(strcat(buf, "/role"), O_RDWR);
+		otg = uh_open(CHARGER "f_chg_config", O_RDWR);
+		kmsg = uh_open("/dev/kmsg", O_WRONLY);
+	}
+	if (usbhost && usbhost->pid && mono_now() < usbhost->deadline + 150)
+		return;
+	/*
+	 * Every try takes the terminations away for a moment, which a USB-C host sees as
+	 * a detach: three in a row and no more, should the mode not stay.
+	 */
+	ra = tusb < 0 ? -1 : i2c_rd(tusb, TUSB320_ADDR, 0x0a);
+	if (ra >= 0 && (ra & 0x31) == UH_MODE_UFP) {
+		tries = 0;
+	} else if (ra >= 0 && tries < 3) {
+		ok = uh_tusb_mode(tusb, UH_MODE_UFP);
+		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: no window open and the TUSB320 not in UFP mode (regA=%#04x): put back (%d)%s\n",
+			getpid(), ra, ok, ++tries == 3 ? "; third time in a row, leaving it alone now" : "");
+	}
+	buf[0] = 0;
+	if (role >= 0 && pread(role, buf, 15, 0) > 0 && !strncmp(buf, "host", 4)) {
+		ok = pwrite(role, "device", 6, 0) < 0 ? -errno : 0;
+		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: no window open and the role is host: wrote \"device\" (%d)\n",
+			getpid(), ok);
+	}
+	if (otg >= 0 && attr_get(otg) >= 2) {
+		t = attr_get(temp);
+		ok = pwrite(otg, t > 0 && t < 450 ? "1" : "0", 1, 0) < 0 ? -errno : 0;
+		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: no window open and the charger's boost on: switched off (%d)\n",
+			getpid(), ok);
+	}
+}
+
+/*
+ * The guard's pause between two looks: up to SECONDS, cut short by a change of a
+ * power supply (the kernel's uevents). The socket is in the epoll set with
+ * EPOLLWAKEUP, so from such an event until this is called again the system does not
+ * suspend: a charger plugged into a sleeping tablet wakes it (the charger's
+ * interrupt), the driver reports the change, and the guard has taken its wakelock
+ * before Android can go back to sleep. Every resume reports a change as well.
+ */
+static volatile sig_atomic_t guard_signal;
+
+static void guard_on_signal(int sig)
+{
+	guard_signal = sig;
+}
+
+static void guard_wait(int ep, int nl, int seconds)
+{
+	int64_t end = mono_now() + seconds;
+	static char msg[4096];
+
+	if (ep < 0 || nl < 0) {
+		sleep(seconds);
+		return;
+	}
+	while (!guard_signal) {
+		int64_t left = end - mono_now();
+		struct epoll_event ev;
+		int changed = 0;
+		ssize_t n;
+
+		if (left <= 0 || epoll_wait(ep, &ev, 1, left * 1000) <= 0)
+			return;		/* time is up, or a signal */
+		for (;;) {
+			n = recv(nl, msg, sizeof(msg) - 1, MSG_DONTWAIT);
+			if (n < 0 && errno == ENOBUFS) {	/* messages were dropped: look */
+				changed = 1;
+				continue;
+			}
+			if (n <= 0)
+				break;
+			msg[n] = 0;
+			/* "change@/devices/...\0ACTION=change\0...SUBSYSTEM=power_supply\0..." */
+			for (char *q = msg; q < msg + n; q += strlen(q) + 1)
+				if (!strcmp(q, "SUBSYSTEM=power_supply"))
+					changed = 1;
+		}
+		if (changed)
+			return;
+	}
+}
+
+/*
  * Nothing else here watches the battery temperature (the stock kernel does it in
  * software). Stop charging outside 0..45 C by the gauge, resume inside 2..42 C.
  *
@@ -908,9 +1484,25 @@ static int usbc_advertised(int tusb)
  *   500 mA of a plain USB port for the whole session;
  * - the charger detects its input again after a dip of VBUS and goes back to the
  *   500 mA its own detection says.
+ *
+ * All of this stops when the system sleeps, so the guard holds the wakelock
+ * "cappu-charging" for as long as the charger has a good input: a tablet on a charger
+ * or a computer does not suspend (the stock kernel's battery_suspend_lock does the
+ * same), and the USB link to a host stays up. SIGUSR1 makes the guard let go of the
+ * lock until SIGUSR2, for a test of Android's own suspend with the cable in; the
+ * process is called "cappu-charge".
  */
 static int charge_guard(int applied)
 {
+	int pg = open(CHARGER "f_pg_stat", O_RDONLY | O_CLOEXEC);
+	int lock = open("/sys/power/wake_lock", O_WRONLY | O_CLOEXEC);
+	int unlock = open("/sys/power/wake_unlock", O_WRONLY | O_CLOEXEC);
+	struct sockaddr_nl snl = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+	struct epoll_event ev = { .events = EPOLLIN | EPOLLWAKEUP };
+	struct sigaction sa = { .sa_handler = guard_on_signal };
+	int nl = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	int hold = 1, held = 0;
 	int temp = open(GAUGE "temp", O_RDONLY | O_CLOEXEC);
 	int type = open(CHARGER "charge_type", O_WRONLY | O_CLOEXEC);
 	int iin = open(CHARGER "input_current_limit", O_RDWR | O_CLOEXEC);
@@ -927,9 +1519,34 @@ static int charge_guard(int applied)
 	if (temp < 0 || type < 0 || iin < 0 || ichg < 0 || tusb < 0)
 		klog("charger: guard is missing something (temp %d type %d iin %d ichg %d tusb %d)",
 		     temp, type, iin, ichg, tusb);
+	if (nl < 0 || ep < 0 || bind(nl, (struct sockaddr *)&snl, sizeof(snl)) < 0 ||
+	    epoll_ctl(ep, EPOLL_CTL_ADD, nl, &ev) < 0) {
+		klog("charger: no power supply events (%s): looking every 15 s only", strerror(errno));
+		ep = -1;
+	}
+	if (lock < 0 || unlock < 0)
+		klog("charger: no wakelock files (%d %d): the tablet may sleep while it charges", lock, unlock);
+	else if (pg < 0)
+		klog("charger: the input state cannot be read: holding the wakelock as if on a charger");
+	prctl(PR_SET_NAME, "cappu-charge");
+	sigaction(SIGUSR1, &sa, NULL);
+	sigaction(SIGUSR2, &sa, NULL);
 
 	for (;;) {
 		int t = attr_get(temp);		/* tenths of a degree C */
+		int want;
+
+		if (guard_signal) {
+			hold = guard_signal == SIGUSR2;
+			klog("charger: %s the wakelock while charging", hold ? "holding" : "not holding");
+			guard_signal = 0;
+		}
+		/* an input that cannot be read counts as present: awake is the safe side */
+		want = hold && (pg < 0 || attr_get(pg) != 0);
+		if (want != held && lock >= 0 && unlock >= 0) {
+			attr_put(want ? lock : unlock, "cappu-charging");
+			held = want;
+		}
 
 		if (t != -1 && !stopped && (t > 450 || t < 0)) {
 			attr_put(type, "None");
@@ -969,7 +1586,8 @@ static int charge_guard(int applied)
 					klog("charger: input limit was at %d uA, back to %s", now, in);
 			}
 		}
-		sleep(15);
+		usbhost_default(tusb, temp);
+		guard_wait(ep, nl, 15);
 	}
 	return 0;
 }
@@ -1962,12 +2580,14 @@ static int nbdprobe(const char *host, int port)
  *   mac TABLET_MAC HOST_MAC
  *   nbd /dev/nbdN PORT
  *   crypt CIPHER HEXKEY	(dm-crypt on every nbd device, in their order: dm-0, dm-1, ...)
+ *   sleep on		(standalone boot only: do not take the "cappu-bringup" wakelock)
  */
 static int android_boot(void)
 {
 	char ip[32] = "10.77.0.2", mask[32] = "255.255.255.0", host[32] = "10.77.0.1";
 	char dev_mac[32] = "02:77:00:00:00:02", host_mac[32] = "02:77:00:00:00:01";
 	static char line[400], cipher[48], key[260], local_part[64], local_dir[64];
+	static char sleep_conf[8];
 	static struct local_image img[8];
 	struct { char dev[32]; int port; } nbd[8];
 	int n_nbd = 0, n_img = 0, i, tries;
@@ -1978,6 +2598,7 @@ static int android_boot(void)
 		if (sscanf(line, "ip %31s %31s %31s", ip, mask, host) == 3 ||
 		    sscanf(line, "mac %31s %31s", dev_mac, host_mac) == 2 ||
 		    sscanf(line, "crypt %47s %259s", cipher, key) == 2 ||
+		    sscanf(line, "sleep %7s", sleep_conf) == 1 ||
 		    sscanf(line, "local %63s %63s", local_part, local_dir) == 2)
 			continue;
 		if (n_img < 8 && !strncmp(line, "image ", 6)) {
@@ -2024,6 +2645,7 @@ static int android_boot(void)
 		goto handover;
 	}
 
+	nbd_root = 1;		/* from here on the port is the root filesystem: no "@usb-host" */
 	if (gadget_setup(dev_mac, host_mac) < 0)
 		return -1;
 	/* usb0 exists once the function is bound; the host needs a moment to enumerate */
@@ -2063,10 +2685,19 @@ static int android_boot(void)
 handover:
 	/*
 	 * Android suspends when nothing holds a wakelock, and a suspended tablet drops
-	 * the link its root filesystem comes over. (Kept for the standalone boot too:
-	 * suspend and resume have not been tried on this kernel.)
+	 * the link its root filesystem comes over: that boot has a lock of its own,
+	 * which nothing ever releases. "cappu-bringup" is the lock of both boots and
+	 * the one that may go: Android's init.cappu.rc releases it once the system is
+	 * up if persist.vendor.cappu.sleep is 1, and a standalone boot whose
+	 * configuration says "sleep on" does not take it at all. Without either the
+	 * tablet never suspends, as before.
 	 */
-	write_file("/sys/power/wake_lock", "cappu-bringup");
+	if (!local_part[0])
+		write_file("/sys/power/wake_lock", "cappu-netroot");
+	if (local_part[0] && !strcmp(sleep_conf, "on"))
+		klog("android: \"sleep on\": no bring-up wakelock, Android may suspend");
+	else
+		write_file("/sys/power/wake_lock", "cappu-bringup");
 
 	/* the host is there, and /tmp with the flag file is about to go */
 	if (deadman_pid > 0) {
@@ -2164,6 +2795,7 @@ static int init_main(void)
 
 	adv = usbc_sink();
 	charger_setup(adv);
+	usbhost_init();
 	pid = fork();
 	if (pid == 0)
 		_exit(charge_guard(adv));

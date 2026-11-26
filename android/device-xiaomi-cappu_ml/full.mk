@@ -38,6 +38,19 @@ PRODUCT_COPY_FILES += \
 PRODUCT_VENDOR_PROPERTIES += \
     wifi.interface=wlan0
 
+# Bluetooth (the BCM4354A2 core of the BCM4356). The kernel's hci_bcm owns the UART,
+# loads the patch RAM and drives the wake lines; the generic AIDL HAL binds hci0's HCI
+# user channel (it tries that before any tty) and only passes packets. Its init rc and
+# VINTF fragment come with the module. Profiles: only those that need no audio path
+# (A2DP, AVRCP, HFP wait for one).
+PRODUCT_PACKAGES += \
+    android.hardware.bluetooth-service.default
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.bluetooth_le.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.bluetooth_le.xml
+PRODUCT_VENDOR_PROPERTIES += \
+    bluetooth.profile.gatt.enabled=true \
+    bluetooth.profile.hid.host.enabled=true
+
 # generic software HALs
 PRODUCT_PACKAGES += \
     android.hardware.health-service.example \

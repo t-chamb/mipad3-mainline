@@ -32,6 +32,20 @@ on property:sys.boot_completed=1
     # "reboot bootloader" still means fastboot.
     write /sys/module/cappu_spike/parameters/exit recovery
 
+# Sleep. The helper that starts Android holds the wakelock "cappu-bringup", and with it
+# the tablet never suspends. "setprop persist.vendor.cappu.sleep 1" lets it go, now and
+# after every later start once the system is up (a start that does not get that far
+# keeps the lock); "setprop persist.vendor.cappu.sleep 0" takes it again. Unset is 0.
+# A system whose images come over the USB link holds a second lock that this does
+# not touch, and a tablet on a charger or a computer stays awake anyway (the helper's
+# "cappu-charging"). A released lock that is released again is an error in the log
+# and nothing else.
+on property:sys.boot_completed=1 && property:persist.vendor.cappu.sleep=1
+    write /sys/power/wake_unlock cappu-bringup
+
+on property:sys.boot_completed=1 && property:persist.vendor.cappu.sleep=0
+    write /sys/power/wake_lock cappu-bringup
+
 on post-fs-data
     # wpa_supplicant keeps its configuration and control sockets here, and neither it
     # nor the framework creates the directories: without them the interface cannot
@@ -39,6 +53,26 @@ on post-fs-data
     mkdir /data/vendor/wifi 0770 wifi wifi
     mkdir /data/vendor/wifi/wpa 0770 wifi wifi
     mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+
+# Bluetooth address. The BCM4356 comes out of its patch RAM download with the default
+# address written in that file, the same on every tablet, and neither the kernel nor the
+# HAL (HCI user channel, packets passed through) sets another. The tablet's own is the
+# first six bytes of the MTK NVRAM item BT_Addr, which the stock system and LineageOS
+# 19.1 keep on their nvdata partition. That partition belongs to the other system and
+# is not mounted here: a copy of the item, made once by hand, is expected in
+# /data/vendor/bluetooth/BT_Addr. Without the file the controller keeps the default.
+# cappu-btaddr writes the address to the controller through hci0's user channel and is
+# gone long before the Bluetooth stack opens it; the controller keeps it for as long
+# as the kernel keeps BT_REG_ON up.
+on post-fs-data
+    mkdir /data/vendor/bluetooth 0770 bluetooth bluetooth
+    start cappu-btaddr
+
+service cappu-btaddr /vendor/bin/cappu-btaddr /data/vendor/bluetooth/BT_Addr
+    user root
+    group root bluetooth
+    disabled
+    oneshot
 
 on post-fs
     # The USB gadget (a serial port and the network link that carries the block
@@ -88,3 +122,20 @@ on early-boot
     setprop mesa.pvr.async.submit 1
     setprop debug.hwui.renderer skiagl
     setprop debug.renderengine.backend skiaglthreaded
+
+# Sound card (card 0 "cappu"). The generic audio HAL only opens PCM devices: routes and
+# conservative levels are set by this script, once per boot and again when the speaker
+# property changes. The speaker amplifiers stay off unless
+# persist.vendor.cappu.audio.speaker is 1 (see the script for why). Started, not
+# exec'ed: boot does not wait for it.
+service vendor.cappu-audio-setup /vendor/bin/cappu-audio-setup.sh
+    user root
+    group root audio
+    disabled
+    oneshot
+
+on early-boot
+    start vendor.cappu-audio-setup
+
+on property:persist.vendor.cappu.audio.speaker=*
+    start vendor.cappu-audio-setup

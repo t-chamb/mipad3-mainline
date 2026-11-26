@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Primary module for the Mi Pad 3 sound card (card 0 "cappu": MT8173 AFE, RT5659,
+  two TFA9891), driven by the generic AIDL HAL of hardware/interfaces/audio/aidl/default.
+
+  That HAL opens tinyalsa PCM devices and nothing else: no mixer routes (those are set
+  at boot by cappu-audio-setup.sh). What it needs from this file:
+  - 48 kHz, stereo, 16 bit in both directions. The card runs at that one rate (the
+    amplifier link is fixed at 48 kHz and there is no rate converter behind the AFE);
+    audioserver resamples and mixes down for clients that ask for something else.
+  - The speaker's address names its PCM device, CARD_<card>_DEV_<device>
+    (StreamPrimary::getCardAndDeviceId): playback is device 1 of the card.
+  - The built-in microphone cannot be given one: the HAL replaces its address by
+    "bottom" (XsdcConversion.cpp, createAudioDevice) and then falls back to card 0,
+    device 0. The kernel's machine driver therefore makes capture device 0.
+
+  Headphones are switched in the kernel for now (jack detection mutes the speaker
+  amplifiers and powers the headphone output); Android sees one output, "Speaker".
+-->
+<module name="primary" halVersion="2.0">
+    <attachedDevices>
+        <item>Speaker</item>
+        <item>Built-In Mic</item>
+    </attachedDevices>
+    <defaultOutputDevice>Speaker</defaultOutputDevice>
+    <mixPorts>
+        <mixPort name="primary output" role="source" flags="AUDIO_OUTPUT_FLAG_PRIMARY">
+            <profile format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </mixPort>
+        <mixPort name="primary input" role="sink">
+            <profile format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
+        </mixPort>
+   </mixPorts>
+   <devicePorts>
+        <devicePort tagName="Speaker" type="AUDIO_DEVICE_OUT_SPEAKER" role="sink"
+                    address="CARD_0_DEV_1">
+        </devicePort>
+
+        <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source">
+        </devicePort>
+    </devicePorts>
+    <routes>
+        <route type="mix" sink="Speaker"
+               sources="primary output"/>
+        <route type="mix" sink="primary input"
+               sources="Built-In Mic"/>
+    </routes>
+</module>

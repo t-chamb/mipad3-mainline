@@ -11,7 +11,7 @@
     <globalConfiguration speaker_drc_enabled="false"/>
 
     <modules>
-        <xi:include href="primary_audio_policy_configuration.xml"/>
+        <xi:include href="cappu_primary_audio_policy_configuration.xml"/>
         <xi:include href="r_submix_audio_policy_configuration.xml"/>
         <xi:include href="bluetooth_with_le_audio_policy_configuration_7_0.xml"/>
     </modules>

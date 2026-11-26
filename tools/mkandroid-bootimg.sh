@@ -53,6 +53,10 @@ esac | (cd $R && cpio -idm --no-absolute-filenames --quiet 2>/dev/null) || true
   echo "file /lib/firmware/brcm/brcmfmac4356-sdio.bin $FW/fw_bcmdhd.bin 0644 0 0"
   echo "file /lib/firmware/brcm/brcmfmac4356-sdio.txt $FW/bcm94356wlsagbl_gpio_hwoob.txt 0644 0 0"
   echo "file /lib/firmware/brcm/brcmfmac4356-sdio.xiaomi,cappu.txt $FW/bcm94356wlsagbl_gpio_hwoob.txt 0644 0 0"
+  # Bluetooth patch RAM: btbcm asks for the first name (ROM 001.003.015 is "BCM4356A2" in its
+  # table); the second is what it falls back to should the ROM report another version
+  echo "file /lib/firmware/brcm/BCM4356A2.xiaomi,cappu.hcd $FW/bt/BCM4354A2_001.003.015.0084.0268_ORC.hcd 0644 0 0"
+  echo "file /lib/firmware/brcm/BCM.xiaomi,cappu.hcd $FW/bt/BCM4354A2_001.003.015.0084.0268_ORC.hcd 0644 0 0"
 } | awk '!seen[$2]++' > $OUT/android-ramdisk.list
 grep -c . $OUT/android-ramdisk.list | sed 's/$/ entries in the ramdisk/'
 $OUT/gen_init_cpio $OUT/android-ramdisk.list | gzip -9 > $OUT/android-ramdisk.cpio.gz

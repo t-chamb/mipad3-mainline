@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="org.lineageos.cappu.connectivity.overlay">
+    <application android:hasCode="false"/>
+    <overlay android:targetPackage="com.android.connectivity.resources"
+             android:targetName="ServiceConnectivityResourcesConfig"
+             android:priority="0"
+             android:isStatic="true" />
+</manifest>

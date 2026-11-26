@@ -10,3 +10,5 @@
 /dev/block/dm-2   /data    ext4   noatime,nosuid,nodev,noauto_da_alloc,errors=panic   latemount,wait,check,formattable
 /dev/block/dm-4   /misc    emmc   defaults                                       defaults
 /dev/block/zram0  none     swap   defaults                                       zramsize=50%
+# USB sticks on the USB-C port as a host (xHCI under the mtu3 controller); vold mounts them
+/devices/platform/soc/11271000.usb/11270000.usb*  auto  auto  defaults                voldmanaged=usb:auto

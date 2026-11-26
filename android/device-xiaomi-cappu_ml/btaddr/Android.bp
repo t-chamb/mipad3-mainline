@@ -1,0 +1,13 @@
+// Sets the Bluetooth controller's address from the tablet's NVRAM item at boot, see
+// cappu-btaddr.c and the cappu-btaddr service in init.cappu.rc.
+cc_binary {
+    name: "cappu-btaddr",
+    vendor: true,
+    srcs: ["cappu-btaddr.c"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+    shared_libs: ["liblog"],
+}

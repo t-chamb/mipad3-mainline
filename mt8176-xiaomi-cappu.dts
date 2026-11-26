@@ -407,7 +407,14 @@
 	keep-power-in-suspend;
 	wakeup-source;
 	cap-sdio-irq;
-	cap-power-off-card;
+	/*
+	 * No cap-power-off-card: with it brcmfmac takes the chip off the bus for every
+	 * system sleep in which wake-on-WLAN is not armed ("power will be cut so remove
+	 * device, probe again in resume", brcmf_ops_sdio_suspend()), and wlan0 is gone
+	 * and back, firmware download included, under Android's Wi-Fi stack. Without it
+	 * the chip keeps its power and its interface across the sleep. The card is never
+	 * powered off at run time either way while brcmfmac is bound.
+	 */
 	non-removable;
 	mmc-pwrseq = <&sdio_pwrseq>;
 	vmmc-supply = <&sdio_fixed_3v3>;
@@ -428,14 +435,23 @@
 	};
 };
 
-/* BCM4356 Bluetooth on UART1 (stock /dev/ttyMT1), H4 with RTS/CTS */
+/*
+ * BCM4356 Bluetooth on UART1 (stock /dev/ttyMT1), H4 with RTS/CTS. hci_bcm asks for
+ * brcm/BCM4356A2.xiaomi,cappu.hcd (stock: BCM4354A2_001.003.015.0084.0268_ORC.hcd) as
+ * soon as hci0 is registered, so the file has to be in the boot image's /lib/firmware.
+ * No supplies (stock declares none) and no "lpo" clock: the chip's 32 kHz is the MT6397
+ * RTC output that Wi-Fi depends on as well, see &mmc3.
+ */
 &uart1 {
 	status = "okay";
-	/* TODO stage 2: RTS/CTS pin mux, taken from the stock uart1 pin states */
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart1_pins>;
 
 	bluetooth {
 		/* the Bluetooth core of the BCM4356 is a BCM4354A2 */
 		compatible = "brcm,bcm43540-bt";
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_pins>;
 		max-speed = <3000000>;
 		shutdown-gpios = <&pio 32 GPIO_ACTIVE_HIGH>;		/* stock bcm_bt_reg_on */
 		device-wakeup-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;	/* stock bcm_bt_dev_wake */
@@ -444,13 +460,43 @@
 };
 
 /*
- * USB-C, USB 2.0 only. Peripheral mode for adb/RNDIS during bring-up.
- * TODO: role switching from the TUSB320.
+ * USB-C, USB 2.0 only (stock: is-u3-otg = <0>, port-num = <1>), one port for both roles.
+ *
+ * Role switching the way the stock kernel does it (otg-mode = <1>, "iddig-eint"): the
+ * TUSB320 works the CC lines by itself and pulls its open-drain ID output low while
+ * it is attached as a source; that line is GPIO16. usb-conn-gpio turns it into the
+ * role of the mtu3 role switch and switches the charger's 5 V boost onto VBUS for as
+ * long as it is low (stock: p0-vbus-mode = <1>, "by charger ic"). No kernel driver
+ * touches the TUSB320 itself: it stays with cappu-helper, which keeps it in UFP mode,
+ * where it never attaches as a source and ID never goes low. So the port is a
+ * peripheral, exactly as before, until the helper is told to let the chip be a
+ * dual-role port for a while ("@usb-host SECONDS").
+ *
+ * This only takes effect with CONFIG_USB_MTU3_DUAL_ROLE: with USB_MTU3_GADGET the
+ * driver is a peripheral whatever dr_mode says and never creates the connector device.
+ *
+ * vbus-supply is in the connector node, not here: with it here mtu3 switches VBUS on
+ * in its probe ("default as host", ssusb_host_setup()) until the role switch has put
+ * the port back to device, at every boot.
  */
 &ssusb {
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	/* as a host: no SuperSpeed port, and not the second high-speed port (not wired) */
+	mediatek,u3p-dis-msk = <0x1>;
+	mediatek,u2p-dis-msk = <0x2>;
 	vusb33-supply = <&mt6397_vusb_reg>;
 	status = "okay";
+
+	connector {
+		compatible = "gpio-usb-b-connector", "usb-b-connector";
+		type = "micro";		/* what the binding has for "an ID line and VBUS" */
+		id-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;	/* stock: usb-hs-id, otg-iddig */
+		vbus-supply = <&usb_otg_vbus>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_id_pins>;
+	};
 };
 
 /*
@@ -714,6 +760,12 @@
 		 * while plugged in (flat battery on 2026-11-22).
 		 */
 		disable-reset;
+
+		/*
+		 * The charger's boost converter (REG01 OTG_CONFIG) is the only source of
+		 * VBUS when the port is a host. The driver stops charging while it is on.
+		 */
+		usb_otg_vbus: usb-otg-vbus { };
 	};
 };
 
@@ -861,6 +913,15 @@
 		};
 	};
 
+	/* ID output of the TUSB320, open drain: needs the pull-up (stock: usb_iddig) */
+	usb_id_pins: usb-id-pins {
+		pins-id {
+			pinmux = <MT8173_PIN_16_IDDIG__FUNC_GPIO16>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
 	touch_pins: touch-pins {
 		pins-irq {
 			pinmux = <MT8173_PIN_104_MSDC2_CLK__FUNC_GPIO104>;
@@ -974,6 +1035,26 @@
 			pinmux = <MT8173_PIN_26_MSDC3_CLK__FUNC_MSDC3_CLK>;
 			drive-strength = <MTK_DRIVE_4mA>;
 			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
+
+	/* stock uart1_cfg: all four pulled up, so RX and CTS idle while the chip is in reset */
+	uart1_pins: uart1-pins {
+		pins-bus {
+			pinmux = <MT8173_PIN_96_URXD1__FUNC_URXD1>,
+				 <MT8173_PIN_97_UTXD1__FUNC_UTXD1>,
+				 <MT8173_PIN_98_URTS1__FUNC_URTS1>,
+				 <MT8173_PIN_99_UCTS1__FUNC_UCTS1>;
+			bias-pull-up;
+		};
+	};
+
+	/* stock pcfg_bcm4356_bt_host_wake_dis_cfgs; REG_ON and DEV_WAKE are plain outputs */
+	bt_pins: bt-pins {
+		pins-host-wake {
+			pinmux = <MT8173_PIN_37_EINT16__FUNC_GPIO37>;
+			input-enable;
+			bias-disable;
 		};
 	};
 };
@@ -1440,6 +1521,90 @@
 			panel_in: endpoint {
 				remote-endpoint = <&dsi0_out>;
 			};
+		};
+	};
+};
+
+/*
+ * Audio. Wiring as in the stock tree (xiaomi8176_tb_c9_n.dts: rt5659@1b, tfa98xx@34/@37,
+ * audio_pins_default) and the stock machine driver (mt8173_evb.c):
+ *   SoC I2S1 out, with its MCK (12.288 MHz at 48 kHz) -> RT5659 AIF1   playback
+ *   SoC I2S2 in                                       <- RT5659 AIF2   capture
+ *   RT5659 AIF3 (the codec drives the clocks)         -> two TFA9891 amplifiers
+ * The codec's rails stay with the always-on regulators above (codec_1v8, codec_ldo):
+ * without them the unpowered codec holds this bus low, the USB-C controller's included.
+ */
+/ {
+	sound {
+		compatible = "xiaomi,cappu-sound";
+		mediatek,platform = <&afe>;
+		mediatek,audio-codec = <&rt5659>;
+		/* left, right: "left" is 0x34 in the stock amplifier firmware container */
+		mediatek,speaker-amps = <&tfa9891_left &tfa9891_right>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&audio_i2s_pins>;
+	};
+};
+
+&i2c6 {
+	rt5659: audio-codec@1b {
+		compatible = "realtek,rt5659";
+		reg = <0x1b>;
+		#sound-dai-cells = <1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&codec_pins>;
+		/* the codec's GPIO1 as interrupt output: jack detection through its JD3 */
+		interrupts-extended = <&pio 36 IRQ_TYPE_EDGE_BOTH>;
+		realtek,jd-src = <1>;
+		/*
+		 * The driver looks for "reset-gpios" (its binding says realtek,reset-gpios)
+		 * and drives it to the asserted level to run the chip: high, as the stock
+		 * driver does with its rst-gpio.
+		 */
+		reset-gpios = <&pio 33 GPIO_ACTIVE_HIGH>;
+	};
+
+	tfa9891_left: audio-codec@34 {
+		compatible = "nxp,tfa9891";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+	};
+
+	tfa9891_right: audio-codec@37 {
+		compatible = "nxp,tfa9891";
+		reg = <0x37>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+&pio {
+	audio_i2s_pins: audio-i2s-pins {
+		pins-i2s1 {
+			pinmux = <MT8173_PIN_128_I2S0_LRCK__FUNC_I2S1_WS>,
+				 <MT8173_PIN_129_I2S0_BCK__FUNC_I2S1_BCK>,
+				 <MT8173_PIN_130_I2S0_MCK__FUNC_I2S1_MCK>,
+				 <MT8173_PIN_131_I2S0_DATA0__FUNC_I2S1_DO_1>;
+			bias-disable;
+		};
+
+		pins-i2s2 {
+			pinmux = <MT8173_PIN_6_EINT6__FUNC_I2S2_BCK>,
+				 <MT8173_PIN_7_EINT7__FUNC_I2S2_DI_1>,
+				 <MT8173_PIN_12_EINT12__FUNC_I2S2_WS>;
+			bias-disable;
+		};
+	};
+
+	codec_pins: codec-pins {
+		pins-reset {
+			pinmux = <MT8173_PIN_33_DAICLK__FUNC_GPIO33>;
+			bias-disable;
+		};
+
+		pins-irq {
+			pinmux = <MT8173_PIN_36_DAISYNC__FUNC_GPIO36>;
+			input-enable;
+			bias-disable;
 		};
 	};
 };

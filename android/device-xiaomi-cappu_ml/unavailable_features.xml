@@ -1,11 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Hardware that tablet_core_hardware.xml announces and this build has no HAL for yet.
-  Without the Bluetooth entry the framework starts com.android.bluetooth, which aborts
-  for want of an HCI HAL ("HidlHci: assert failed: hci_ != nullptr") and is started
-  again, for ever.
+  (Bluetooth was here until it had an HCI HAL: without one com.android.bluetooth aborts
+  with "HidlHci: assert failed: hci_ != nullptr" and is started again, for ever. To
+  build without Bluetooth, put android.hardware.bluetooth and
+  android.hardware.bluetooth_le back.)
 -->
 <permissions>
-    <unavailable-feature name="android.hardware.bluetooth" />
-    <unavailable-feature name="android.hardware.bluetooth_le" />
 </permissions>

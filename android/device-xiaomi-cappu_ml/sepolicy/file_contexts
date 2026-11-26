@@ -8,6 +8,10 @@
 /dev/dri/renderD128         u:object_r:gpu_device:s0
 
 /vendor/bin/hw/android\.hardware\.graphics\.allocator-service\.minigbm       u:object_r:hal_graphics_allocator_default_exec:s0
+# A service whose file has no domain transition is an error in init's log now and is
+# refused once SELinux enforces. The Bluetooth HAL's domain is the closest there is (HCI
+# sockets); it does not cover reading the address file, which is for the enforcing policy.
+/vendor/bin/cappu-btaddr                                                     u:object_r:hal_bluetooth_default_exec:s0
 /vendor/lib(64)?/libminigbm_gralloc.so                                       u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/libminigbm_gralloc4_utils.so                                u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/hw/android\.hardware\.graphics\.mapper@4\.0-impl\.minigbm\.so   u:object_r:same_process_hal_file:s0
@@ -16,3 +20,5 @@
 /vendor/lib(64)?/hw/vulkan\.powervr\.so                                      u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/libgallium_dri\.so                                          u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/libdrm\.so                                                  u:object_r:same_process_hal_file:s0
+
+/vendor/bin/cappu-audio-setup\.sh     u:object_r:cappu_audio_setup_exec:s0

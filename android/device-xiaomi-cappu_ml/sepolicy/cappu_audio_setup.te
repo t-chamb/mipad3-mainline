@@ -1,0 +1,13 @@
+# One-shot mixer setup for the sound card: /vendor/bin/cappu-audio-setup.sh, started
+# by init as vendor.cappu-audio-setup (init.cappu.rc).
+#
+# Only the domain and its transition from init are defined, which is what init needs
+# to start the service at all. The build runs permissive; before it is enforced this
+# domain needs: the vendor shell and toolbox (vendor_shell_exec, vendor_toolbox_exec),
+# /vendor/bin/tinymix (vendor_file, execute_no_trans), the mixer device
+# (audio_device dir and chr_file), reading the persist.vendor.cappu.audio.* property
+# and writing to the log.
+type cappu_audio_setup, domain;
+type cappu_audio_setup_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(cappu_audio_setup)
