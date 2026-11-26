@@ -51,10 +51,10 @@ on post-fs
 
 # Rendering stack (see graphics-render.mk): both are installed, the GPU is the default,
 # and "setprop persist.vendor.cappu.gfx sw" with a reboot goes to software rendering
-# (ANGLE on SwiftShader: OpenGL ES 3.1 where the GPU path has 2.0, at about half the
-# speed). persist properties are loaded between post-fs-data and zygote-start, and
-# nothing that draws starts before "boot". A read-only property can be set once: the
-# second block only takes effect where the first did not run.
+# (ANGLE on SwiftShader, at about half the speed; both paths have OpenGL ES 3.1, the
+# GPU path since Mesa 26.3.1). persist properties are loaded between post-fs-data and
+# zygote-start, and nothing that draws starts before "boot". A read-only property can
+# be set once: the second block only takes effect where the first did not run.
 on zygote-start && property:persist.vendor.cappu.gfx=sw
     setprop ro.hardware.egl angle
     setprop ro.hardware.vulkan pastel
@@ -64,7 +64,8 @@ on zygote-start && property:persist.vendor.cappu.gfx=sw
 on early-boot
     setprop ro.hardware.egl mesa
     setprop ro.hardware.vulkan powervr
-    setprop ro.opengles.version 131072
+    # 0x30001: OpenGL ES 3.1, what zink of Mesa 26.3.1 offers on this driver
+    setprop ro.opengles.version 196609
     setprop ro.vendor.cappu.gfx gpu
     # There is no Gallium driver for the PowerVR: GLES is zink on the Vulkan driver, and
     # Mesa has to be told. What is an environment variable elsewhere, Mesa on Android

@@ -1,8 +1,9 @@
 #!/bin/bash
-# Restart the Android that runs from host-served images: clean reboot over adb, which
-# the spike kernel turns into fastboot, then boot the recovery image again and wait
-# for sys.boot_completed. Leaves adbd running as root (asked for over the serial shell,
-# as LineageOS refuses "adb root" until a setting is changed).
+# Restart the Android on the mainline kernel: clean reboot over adb, after which the
+# tablet either comes back by itself (exit switch on "recovery") or stops at fastboot
+# and is sent to the recovery image from there; then wait for sys.boot_completed.
+# Leaves adbd running as root (asked for over the serial shell, as LineageOS refuses
+# "adb root" until a setting is changed).
 # usage: android-reboot.sh [SECONDS to wait for boot, default 400]
 : "${ANDROID_SERIAL:?set ANDROID_SERIAL to the fastboot serial of the tablet}"
 W=/mnt/aosp/tmp/work; N=${ADB_ADDR:-10.77.0.2:5555}; A="adb -s $N"; WAIT=${1:-400}
@@ -12,9 +13,17 @@ in_fastboot() { timeout 5 fastboot devices 2>/dev/null | grep -q "$ANDROID_SERIA
 reconnect() { ping -c 1 -W 1 ${N%:*} >/dev/null 2>&1 || $W/link-up.sh >/dev/null 2>&1; adb disconnect $N >/dev/null 2>&1; timeout 5 adb connect $N >/dev/null 2>&1; }
 if ! in_fastboot; then
   timeout 10 $A shell reboot 2>/dev/null || sudo -n python3 -I -u $W/spike-shell.py --wait 5 '!reboot' 2>/dev/null
-  t=$SECONDS; until in_fastboot; do [ $((SECONDS-t)) -gt 120 ] && { say "STOP: no fastboot within 120 s"; exit 1; }; sleep 2; done
+  # With the exit switch on "recovery" (set once Android is up) the tablet comes back
+  # by itself; before that, or with the switch on "fastboot", it stops at fastboot.
+  t=$SECONDS; sleep 15
+  until in_fastboot; do
+    up=$(timeout 5 $A shell 'cut -d. -f1 /proc/uptime' 2>/dev/null | tr -d '\r')
+    [ -n "$up" ] && [ "$up" -lt 200 ] && break
+    [ $((SECONDS-t)) -gt 150 ] && { say "STOP: neither fastboot nor a new boot within 150 s"; exit 1; }
+    reconnect; sleep 3
+  done
 fi
-timeout 20 fastboot oem reboot-recovery >/dev/null 2>&1
+in_fastboot && timeout 20 fastboot oem reboot-recovery >/dev/null 2>&1
 t=$SECONDS
 until [ "$(timeout 5 $A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do
   [ $((SECONDS-t)) -gt $WAIT ] && { say "not booted after $WAIT s"; exit 2; }

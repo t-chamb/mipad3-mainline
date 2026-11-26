@@ -18,7 +18,7 @@ MT8173 family) from its stock bootloader. The kernel changes are in
 | Wi-Fi | BCM4356 over SDIO (brcmfmac). Under Android: on, scans both bands through wificond and wpa_supplicant; connecting not tried yet |
 | Touch | FT5426 multi-touch works under Android (taps, swipes); the three keys below the panel are mapped (Recents, Home, Back) and lit, not yet confirmed by hand |
 | IOMMU | M4U with all six larbs; the display runs behind it from the first modeset |
-| Android | LineageOS 24 (Android 17), built from an own device tree, runs standalone from image files on the eMMC next to LineageOS 19.1 (or from images served over USB): home screen in about 100 s, usable by hand, all 4 GB of RAM, Google apps built in. Rendering on the GPU by default (zink on the PowerVR Vulkan driver, OpenGL ES 2.0), or on ANGLE over SwiftShader (OpenGL ES 3.1, about half the speed) with `persist.vendor.cappu.gfx=sw` |
+| Android | LineageOS 24 (Android 17), built from an own device tree, runs standalone from image files on the eMMC next to LineageOS 19.1 (or from images served over USB): home screen in about 100 s, usable by hand, all 4 GB of RAM, Google apps built in. Rendering on the GPU by default (zink on the PowerVR Vulkan driver, Mesa 26.3.1, OpenGL ES 3.1), or on ANGLE over SwiftShader (about half the speed) with `persist.vendor.cappu.gfx=sw` |
 | USB | serial and network gadget; the high-speed receive side cannot take long runs of 0xCC (see "a packet the tablet cannot receive"): a PHY termination setting and dm-crypt on the block devices keep it out of the way, cause open |
 | Not yet | Bluetooth, audio, cameras, USB role switching |
 
@@ -1391,16 +1391,22 @@ try put the test libraries under everybody.
 With it: OpenGL ES 3.1 instead of 2.0 from the same hardware, the render thread's draw
 at 2.7 ms (median) instead of 5.5, and the same frame times otherwise (below).
 
-**Not installed.** In the first half hour on it the firmware recovered from a GPU page
+**Installed on 2026-11-26**, with `ro.opengles.version` at 3.1 (196609). It was held
+back for a day: in the first half hour on it the firmware recovered from a GPU page
 fault (`hwr: counter 2` in `pvr_fw/status`; kernel: "Guilty lockup", fragment then
 geometry, fault addresses 0x80002b4400 and 0x80000ed000, the eleventh and twelfth job of
-a context) in a process that was gone before it could be named. 75 cold starts of three
-applications (`android-coldstart-loop.sh`), 8 minutes of `android-ui-stress.sh` and 6
-restarts of the framework did not bring it back. 26.1.6 has not had one in over two
-hours of the same on a kernel that counts them. `hwr-watch.sh` writes down the process
-the next time. Until it is understood the tablet stays on 26.1.6.
+a context) in a process that was gone before it could be named. It has not come back:
+75 cold starts of three applications (`android-coldstart-loop.sh`), 6 restarts of the
+framework, and then 2 hours 15 minutes and 483 rounds of `android-ui-stress.sh` with the
+libraries bind-mounted over the installed ones, no recovery and no hang. The fault is
+not explained. `hwr-watch.sh` writes down the process should it happen again, and the
+way back is one vendor image: the 26.1.6 libraries, `init.cappu.rc` and the image built
+from them are in `/mnt/aosp/mainline/mesa-android/prebuilt-26.1.6-installed`.
 
-What did go in (vendor image of 2026-11-25): the non-blocking submit is on by default
+26.1.6 with the non-blocking submit on the fixed kernel, for comparison: 18.7 hours and
+3918 rounds of the same without a hang, a stall, a recovery or a restart.
+
+In the vendor image since 2026-11-25: the non-blocking submit is on by default
 (`mesa.pvr.async.submit` in `init.cappu.rc`).
 
 Settings list, `SWX=280 android-scroll-bench.sh`, median (90%) in ms, vsync to frame
