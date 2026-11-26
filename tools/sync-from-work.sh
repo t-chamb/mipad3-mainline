@@ -16,7 +16,8 @@ cp -p $W/cappu-init/cappu-helper.c $W/spike-shell.py $W/mkspike-bootimg.sh $W/bu
       $W/preloader-mode.py $W/android-flash-boot.sh $W/android-ui-stress.sh \
       $W/android-sleepwake-soak.sh $W/android-sleepwake-loop.sh $W/hangwatch.sh \
       $W/gputrace-setup.sh $W/stallcap.sh $W/disp-regs.sh $W/ovl-watch.sh \
-      $W/android-try-libs.sh $W/android-coldstart-loop.sh $W/hwr-watch.sh $T/
+      $W/android-try-libs.sh $W/android-coldstart-loop.sh $W/hwr-watch.sh \
+      $W/exit-test.sh $T/
 for f in spike-loop.sh spike-park.sh pull-crashlog.sh wait-then-loop.sh spike-soak.sh \
          boot-recovery-image.sh boot-variant.sh resume-after-reset.sh; do
   sed -E \

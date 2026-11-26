@@ -1330,10 +1330,97 @@ kernel starts with `fastboot`; `init.cappu.rc` writes `recovery` at
 | `reboot bootloader` | fastboot; `fastboot reboot` from there is LineageOS 19.1 |
 
 All three checked on the tablet (`reboot`, `echo c > /proc/sysrq-trigger`, `reboot
-bootloader`). Not tried: power off, which with a cable plugged in would end in the stock
-charger mode with nobody to press Power. From LineageOS 19.1 the way in is still its
-"restart to recovery". `normal` (the boot partition directly) still loops every 16 s
-after a warm reset out of this kernel.
+bootloader`). From LineageOS 19.1 the way in is still its "restart to recovery". The
+loop of `normal`, the way back, and power off are in the next section.
+
+### From one system to the other, and three things found on the way (2026-11-26)
+
+**The 16 s loop was one bit.** The preloader tells a restart from a start by the "auto
+restart" bit of the watchdog's mode register (0x10007000 bit 4). The vendor kernel sets
+it for a plain restart (`wd_sw_reset(1)`) and leaves it clear for `charger`, `recovery`
+and `bootloader`; mainline's `mtk_wdt` never sets it and calls it AUTO_START. So every
+reset out of this kernel was, to the preloader and LK, the kind the vendor kernel uses
+to ask for a mode: with the fastboot or the recovery flag in the RTC that is what LK
+did, and with neither it was the request for the charging mode, which went round
+preloader and LK every 16 s. Tried first with `devmem 0x10007000 4 0x22000015` before
+the restart: LineageOS 19.1 on adb 44 s later, `ro.boot.bootreason=wdt_by_pass_pwk`,
+Wi-Fi connected. The BCM4356 was never the cause. The kernel now sets the bit when it
+arms the watchdog; `mtk_wdt` keeps it.
+
+| from LineageOS 24 | lands in |
+|---|---|
+| Restart, panic, watchdog | LineageOS 24, 20 s to the kernel, about 75 s to the home screen |
+| Restart, Recovery (`reboot recovery`) | LineageOS 19.1, 44 s to adb |
+| Restart, Bootloader (`reboot bootloader`) | fastboot, 14 s |
+
+"Restart to recovery" is the same entry in both systems and leads to the other one.
+It needs Advanced restart (Settings, System, Buttons, Power menu; `settings put
+--lineage secure advanced_reboot 1`). Android's init writes a message for the
+bootloader to the misc partition before that restart and gives the restart up when
+it cannot. The real misc must not get it (LK would start the recovery slot for ever),
+so a 4 MiB `misc.img` next to the other images stands in for it (fifth `image` line
+in `android-boot-local.conf`, `/misc` in the fstab). `tools/exit-test.sh` runs one
+exit and reports where the tablet came out, taking it to fastboot through the
+preloader if it loops.
+
+**The clock was 68 years ahead in LineageOS 19.1.** The vendor software keeps the RTC's
+year as years since 1968. Mainline's `rtc-mt6397` hands the register to the RTC core
+as years since 1900 with `start_secs` at 1968, and for a range that starts before
+`start_secs` the core only moves the years after the end of the range: 2026 went in
+as 126, which the vendor kernel reads as 2094. LineageOS 19.1 came up with a date in
+2094 after every session of LineageOS 24, and what it wrote was wrong the other way.
+The driver in our tree adds and subtracts the base itself now. Checked: 19.1 shows
+the right date straight after a restart from 24, and the kernel reads the right one
+coming back.
+
+That step of the clock (Android corrects it from the network) is what silenced the
+helper's serial shell in one boot: it waited 15 s after the handover by the wall
+clock, and after a step back of 18 days it waited 18 days. Monotonic now.
+
+**Charging was only set up once, by a process that could not see the charger.**
+
+- The battery went from 95 % to 52 % in three and a half hours on the cable. Measured
+  with the charger's own switches (`f_en_hiz`, `f_vindpm`, the gauge's current): the
+  tablet idle with the screen on takes 0.69 A from the battery with the input off; with
+  the input at 2 A allowed it still took 0.22 A, so the input gave about 0.4 A. The
+  charger was holding its input at the 4.60 V floor LK leaves in VINDPM (the chip's
+  default is 4.36 V), and each step of the floor changed the battery current like a
+  resistor of 1.2 ohm in the cable path would: -215 mA at 4.60 V, -51 at 4.44, +2 at
+  4.36, +124 at 4.20, +252 at 4.04. Charging had been fine at 1.4 A into the battery
+  on 2026-11-22, so the cable or a plug is the suspect; the floor is 4.36 V now.
+- Later the type-C controller stopped reporting an attach at all (reg 9 = 0x20) with
+  VBUS and USB data still there, across restarts, a soft reset of the controller and
+  every port mode: no pull-up on either CC wire. Same suspect.
+- Coming from LineageOS 19.1 the controller has its terminations off; the helper
+  switches them on, but the attach took longer than it waited, and the session stayed
+  at the 500 mA of a port that advertises nothing.
+- The charger goes back to 500 mA by itself when VBUS dips (it detects its input
+  again).
+- The guard that stops charging when the battery is too warm reads sysfs by path, and
+  Android's init takes /sys along into its own root: under Android it read nothing.
+
+The guard now holds descriptors opened before the handover and looks every 15 s:
+battery temperature as before, and what the port advertises on CC against the limits
+the charger has, setting them again when they differ.
+
+**Power off is not done.** Nothing switched this board off: the watchdog core stops
+the watchdog before a power-off, and then the firmware's PSCI call is all there is.
+The kernel got the vendor's way (BBPU written with the power hold clear; with a
+charger attached the PMIC stays up, so restart after 1.5 s). The first try, with the
+cable in, left the tablet dark with its USB controller still answering the bus and
+nothing behind it, and no watchdog: a long press of the Power key is the only way
+out. Where it stopped is not known yet (the console of that boot may still be in
+pstore). The build after it arms the watchdog again before anything else in the
+power-off path, so a power-off that fails ends in a reset; it is in
+`spike/boot-android-local.img` and has not run. In the recovery slot is the build
+that hung (`boot-android-local-76-poweroff-hang.img`): **do not use Power off in
+LineageOS 24 until that is replaced.** The power-off part is uncommitted
+(`patches/linux-uncommitted.diff`).
+
+Also open: the vendor's charging mode itself. A non-bypass reset with no flag is how
+the vendor kernel enters it (`machine_restart("charger")` after a power-off with the
+cable in), and from this kernel that request loops. Whether it also loops from
+LineageOS 19.1 has not been tried.
 
 ### One umount that takes the data partition away (2026-11-25)
 

@@ -259,7 +259,7 @@ static void watchdog_start(void)
 
 static int android_mode;	/* the shell child: run commands in init's root */
 static pid_t deadman_pid;	/* stood down once the host serves the block devices */
-static time_t android_handover;	/* when init was started */
+static int64_t android_handover;	/* when init was started, CLOCK_MONOTONIC seconds */
 
 /*
  * The shell child reaches init's root through a mount of proc that is private to it.
@@ -272,7 +272,12 @@ static int helper_proc(void)
 {
 	if (access(HELPER_PROC "/1/root", F_OK) == 0)
 		return 1;
-	if (time(NULL) - android_handover < 15)
+	/*
+	 * Not the wall clock: Android sets it from the network, and when the RTC was
+	 * ahead (it is after LineageOS 19.1 ran) that step back kept this waiting for
+	 * as many days, with a shell that answered nothing (2026-11-26).
+	 */
+	if (mono_now() - android_handover < 15)
 		return 0;
 	mkdir(HELPER_PROC, 0555);
 	return mount("proc", HELPER_PROC, "proc", 0, NULL) == 0;
@@ -829,12 +834,21 @@ static int usbc_sink(void)
  * Charging. LK hands over with charging off and 512 mA / 500 mA limits, and the charger
  * is not reset (see disable-reset in the DTS), so switch it on and take what the port
  * offers on CC: the charger only knows USB 2.0 detection, which says 500 mA on a host.
+ *
+ * LK also leaves the input voltage floor (VINDPM) at 4.60 V, where the chip's own
+ * default is 4.36 V. The chip takes only as much current as keeps its input above
+ * the floor, and through a cable or a plug with some resistance that is little: on
+ * 2026-11-26 the path measured 1.2 ohm, the tablet got 0.4 A of the 2 A it was
+ * allowed and ran its battery down under load. Every 160 mV of floor was worth
+ * 0.13 A there.
  */
+#define VINDPM_4V36	"6"		/* 3.88 V + 6 * 80 mV */
 static void charger_setup(int advertised)
 {
 	const char *iin = NULL, *ichg = NULL;
 
 	write_file(CHARGER "charge_type", "Fast");
+	write_file(CHARGER "f_vindpm", VINDPM_4V36);
 	if (advertised == 3) {			/* 3 A port */
 		iin = "2000000";
 		ichg = "2048000";
@@ -854,24 +868,105 @@ static void charger_setup(int advertised)
 }
 
 /*
+ * The guard below outlives the handover to Android, whose init takes /sys and /dev
+ * along into its own root: the paths are gone from here then, descriptors opened
+ * before stay good. A sysfs attribute read at offset 0 is a fresh reading.
+ */
+static int attr_get(int fd)
+{
+	char buf[16] = "";
+
+	if (fd < 0 || pread(fd, buf, sizeof(buf) - 1, 0) <= 0)
+		return -1;
+	return atoi(buf);
+}
+
+static void attr_put(int fd, const char *val)
+{
+	if (fd >= 0 && pwrite(fd, val, strlen(val), 0) < 0)
+		klog("charger: write %s: %s", val, strerror(errno));
+}
+
+/* what the port advertises, as usbc_sink() returns it, without touching the controller */
+static int usbc_advertised(int tusb)
+{
+	int r8 = i2c_rd(tusb, TUSB320_ADDR, 0x08), r9 = i2c_rd(tusb, TUSB320_ADDR, 0x09);
+
+	return r8 >= 0 && r9 >= 0 && (r9 >> 6) == 2 ? (r8 >> 4) & 3 : -1;
+}
+
+/*
  * Nothing else here watches the battery temperature (the stock kernel does it in
  * software). Stop charging outside 0..45 C by the gauge, resume inside 2..42 C.
+ *
+ * And nothing else keeps the charger's limits right after the first setting:
+ * - the tablet is plugged into something else (a 3 A charger after a computer);
+ * - the port was not attached yet when init looked: coming from LineageOS 19.1 the
+ *   controller has its CC terminations off (the stock driver's shutdown race), and
+ *   after switching them on the attach took longer than init waits, which left the
+ *   500 mA of a plain USB port for the whole session;
+ * - the charger detects its input again after a dip of VBUS and goes back to the
+ *   500 mA its own detection says.
  */
-static int charge_guard(void)
+static int charge_guard(int applied)
 {
-	int stopped = 0;
+	int temp = open(GAUGE "temp", O_RDONLY | O_CLOEXEC);
+	int type = open(CHARGER "charge_type", O_WRONLY | O_CLOEXEC);
+	int iin = open(CHARGER "input_current_limit", O_RDWR | O_CLOEXEC);
+	int ichg = open(CHARGER "constant_charge_current", O_WRONLY | O_CLOEXEC);
+	int vindpm = open(CHARGER "f_vindpm", O_WRONLY | O_CLOEXEC);
+	int bus = i2c_bus_for("/i2c@11013000"), tusb = -1;
+	int stopped = 0, redone = 0;
+	char dev[32];
+
+	if (bus >= 0) {
+		snprintf(dev, sizeof(dev), "/dev/i2c-%d", bus);
+		tusb = open(dev, O_RDWR | O_CLOEXEC);
+	}
+	if (temp < 0 || type < 0 || iin < 0 || ichg < 0 || tusb < 0)
+		klog("charger: guard is missing something (temp %d type %d iin %d ichg %d tusb %d)",
+		     temp, type, iin, ichg, tusb);
 
 	for (;;) {
-		int t = read_int_file(GAUGE "temp");	/* tenths of a degree C */
+		int t = attr_get(temp);		/* tenths of a degree C */
 
 		if (t != -1 && !stopped && (t > 450 || t < 0)) {
-			write_file(CHARGER "charge_type", "None");
+			attr_put(type, "None");
 			klog("charger: battery at %d.%d C, charging stopped", t / 10, abs(t % 10));
 			stopped = 1;
 		} else if (t != -1 && stopped && t < 420 && t > 20) {
-			write_file(CHARGER "charge_type", "Fast");
+			attr_put(type, "Fast");
 			klog("charger: battery at %d.%d C, charging resumed", t / 10, t % 10);
 			stopped = 0;
+		}
+
+		if (tusb >= 0) {
+			int adv = usbc_advertised(tusb), now = attr_get(iin);
+			const char *in, *chg;
+
+			if (adv != applied) {		/* twice the same before acting on it */
+				usleep(500000);
+				if (usbc_advertised(tusb) != adv)
+					adv = applied;
+			}
+			in = adv == 3 ? "2000000" : adv == 1 ? "1500000" : "500000";
+			chg = adv == 3 ? "2048000" : adv == 1 ? "1536000" : "512000";
+			if (adv != applied) {
+				attr_put(vindpm, VINDPM_4V36);
+				attr_put(iin, in);
+				attr_put(ichg, chg);
+				klog("charger: port now advertises %s; input limit %s uA, charge current %s uA",
+				     adv == 3 ? "3 A" : adv == 1 ? "1.5 A" :
+				     adv < 0 ? "nothing (not attached as a sink)" : "default USB current",
+				     in, chg);
+				applied = adv;
+			} else if (now != -1 && now != atoi(in)) {
+				attr_put(vindpm, VINDPM_4V36);
+				attr_put(iin, in);
+				attr_put(ichg, chg);
+				if (redone++ < 20)
+					klog("charger: input limit was at %d uA, back to %s", now, in);
+			}
 		}
 		sleep(15);
 	}
@@ -1979,7 +2074,7 @@ handover:
 	}
 
 	/* the shell stays, in a child, and enters init's root for each command */
-	android_handover = time(NULL);
+	android_handover = mono_now();
 	pid = fork();
 	if (pid == 0) {
 		android_mode = 1;
@@ -2019,6 +2114,7 @@ static int init_main(void)
 	};
 	unsigned int i;
 	pid_t pid;
+	int adv;
 
 	for (i = 0; i < sizeof(fs) / sizeof(fs[0]); i++)
 		if (mount(fs[i].src, fs[i].dir, fs[i].type, 0, NULL) < 0)
@@ -2034,10 +2130,11 @@ static int init_main(void)
 		_exit(deadman(120, "/tmp/host-attached"));
 	deadman_pid = pid;
 
-	charger_setup(usbc_sink());
+	adv = usbc_sink();
+	charger_setup(adv);
 	pid = fork();
 	if (pid == 0)
-		_exit(charge_guard());
+		_exit(charge_guard(adv));
 	if (access(ANDROID_INIT, X_OK) == 0) {
 		klog("init: %s present, handing over to Android", ANDROID_INIT);
 		android_boot();
