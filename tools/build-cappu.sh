@@ -9,7 +9,7 @@ export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
 cd $S
 make -s O=$O defconfig
 # FRAGS: config fragments merged in this order on top of the defconfig
-FRAGS=${FRAGS:-"$D/cappu-spike.config $D/cappu-trim.config $D/cappu-android.config $D/cappu-sleep.config"}
+FRAGS=${FRAGS:-"$D/cappu-spike.config $D/cappu-trim.config $D/cappu-android.config $D/cappu-sleep.config $D/cappu-camera.config"}
 scripts/kconfig/merge_config.sh -m -O $O $O/.config $FRAGS >/dev/null
 make -s O=$O olddefconfig
 # report requested options that did not survive dependency resolution

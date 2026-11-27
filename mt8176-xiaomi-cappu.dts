@@ -770,7 +770,7 @@
 	};
 };
 
-/* i2c3: cameras (no mainline driver for the MT8173 camera ISP) */
+/* i2c3: cameras, see the camera section at the end */
 
 &i2c4 {
 	status = "okay";
@@ -1098,7 +1098,8 @@
 
 		/*
 		 * Ranges and always-on flags are the stock ones, so no LDO voltage is forced at
-		 * probe. Ramp delays come from mt8173-elm.
+		 * probe, except on the camera rails (see VCAMA). Ramp delays come from
+		 * mt8173-elm.
 		 */
 		regulators {
 			compatible = "mediatek,mt6397-regulator";
@@ -1179,9 +1180,16 @@
 				regulator-always-on;
 			};
 
+			/*
+			 * VCAMA, VGP1, VGP2 and VGP3 feed only the two camera modules
+			 * (stock reg-vcama, -vcamd, -vcamio-p2, -vcamaf). Their voltages
+			 * are pinned to what the stock kernel programs before enabling
+			 * them, because the sensor drivers only switch them.
+			 */
 			mt6397_vcama_reg: ldo_vcama {
+				/* AVDD */
 				regulator-name = "vcama";
-				regulator-min-microvolt = <1500000>;
+				regulator-min-microvolt = <2800000>;
 				regulator-max-microvolt = <2800000>;
 				regulator-enable-ramp-delay = <218>;
 			};
@@ -1217,23 +1225,33 @@
 			};
 
 			mt6397_vgp1_reg: ldo_vgp1 {
+				/*
+				 * DVDD; stock asks for 1.2 V and gets the lowest step,
+				 * 1.22 V. Its stock comment says the rail is really
+				 * "only for i2c#3".
+				 */
 				regulator-name = "vcamd";
 				regulator-min-microvolt = <1220000>;
-				regulator-max-microvolt = <3300000>;
+				regulator-max-microvolt = <1220000>;
 				regulator-enable-ramp-delay = <240>;
 			};
 
 			mt6397_vgp2_reg: ldo_vgp2 {
+				/*
+				 * DOVDD on "p2" boards such as this one. The PMIC comes
+				 * up with 2.8 V selected.
+				 */
 				regulator-name = "vcamio";
-				regulator-min-microvolt = <1000000>;
-				regulator-max-microvolt = <3300000>;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
 				regulator-enable-ramp-delay = <218>;
 			};
 
 			mt6397_vgp3_reg: ldo_vgp3 {
+				/* AFVDD, rear module only */
 				regulator-name = "vcamaf";
-				regulator-min-microvolt = <1200000>;
-				regulator-max-microvolt = <3300000>;
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
 				regulator-enable-ramp-delay = <218>;
 			};
 
@@ -1606,6 +1624,130 @@
 			pinmux = <MT8173_PIN_36_DAISYNC__FUNC_GPIO36>;
 			input-enable;
 			bias-disable;
+		};
+	};
+};
+
+/*
+ * Cameras, as in the stock tree (xiaomi8176_tb_c9_n.dts kd_camera_hw1/2, mt_cam.c):
+ *   rear  S5K3L8, i2c3 0x2d, CSI0 4 lanes, MCLK1 (CMMCLK)  -> seninf mux 3 -> camsv0
+ *   front S5K5E8, i2c3 0x10, CSI1 2 lanes, MCLK2 (CM2MCLK) -> seninf mux 4 -> camsv1
+ * Both modules hang off the same four PMIC rails. SDA3/SCL3 read low while those are
+ * off (stock), so the bus pull-ups most likely hang off one of them as well.
+ */
+&i2c3 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	camera@10 {
+		compatible = "samsung,s5k5e8";
+		reg = <0x10>;
+		clocks = <&seninf 1>;
+		assigned-clocks = <&seninf 1>;
+		assigned-clock-rates = <24000000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&front_camera_pins>;
+		reset-gpios = <&pio6397 15 GPIO_ACTIVE_LOW>;
+		powerdown-gpios = <&pio6397 20 GPIO_ACTIVE_LOW>;
+		vdda-supply = <&mt6397_vcama_reg>;
+		vddio-supply = <&mt6397_vgp2_reg>;
+		vddd-supply = <&mt6397_vgp1_reg>;
+		orientation = <0>;
+
+		port {
+			front_camera_out: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <418000000>;
+				remote-endpoint = <&seninf_csi1_in>;
+			};
+		};
+	};
+
+	camera@2d {
+		compatible = "samsung,s5k3l8";
+		reg = <0x2d>;
+		clocks = <&seninf 0>;
+		assigned-clocks = <&seninf 0>;
+		assigned-clock-rates = <24000000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rear_camera_pins>;
+		reset-gpios = <&pio 15 GPIO_ACTIVE_LOW>;
+		afvdd-supply = <&mt6397_vgp3_reg>;
+		vdda-supply = <&mt6397_vcama_reg>;
+		vddio-supply = <&mt6397_vgp2_reg>;
+		vddd-supply = <&mt6397_vgp1_reg>;
+		orientation = <1>;
+
+		port {
+			rear_camera_out: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <562000000>;
+				remote-endpoint = <&seninf_csi0_in>;
+			};
+		};
+	};
+};
+
+&csi0_phy {
+	status = "okay";
+};
+
+&csi1_phy {
+	status = "okay";
+};
+
+/* unused, but seninf takes all three PHYs */
+&csi2_phy {
+	status = "okay";
+};
+
+&seninf {
+	status = "okay";
+};
+
+&seninf_csi0 {
+	seninf_csi0_in: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&rear_camera_out>;
+	};
+};
+
+&seninf_csi1 {
+	seninf_csi1_in: endpoint {
+		data-lanes = <1 2>;
+		remote-endpoint = <&front_camera_out>;
+	};
+};
+
+&camsv0 {
+	status = "okay";
+};
+
+&camsv1 {
+	status = "okay";
+};
+
+&pio {
+	/*
+	 * The CM2MCLK pad has 4/8/12/16 mA steps only; stock asks for 6 mA, so it gets
+	 * the next step up.
+	 */
+	front_camera_pins: front-camera-pins {
+		pins-mclk {
+			pinmux = <MT8173_PIN_39_CM2MCLK__FUNC_CM2MCLK>;
+			drive-strength = <MTK_DRIVE_8mA>;
+		};
+	};
+
+	rear_camera_pins: rear-camera-pins {
+		pins-mclk {
+			pinmux = <MT8173_PIN_41_CMMCLK__FUNC_CMMCLK>;
+			drive-strength = <MTK_DRIVE_8mA>;
+		};
+
+		pins-reset {
+			pinmux = <MT8173_PIN_15_EINT15__FUNC_GPIO15>;
+			output-low;
 		};
 	};
 };
