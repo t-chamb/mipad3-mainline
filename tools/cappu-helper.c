@@ -937,6 +937,11 @@ static int usbc_advertised(int tusb)
  * the host-silence watchdog would fire before the window is over. "@usb-host 0"
  * closes an open window at once, "@usb-host" alone says what is open.
  *
+ * For somebody holding the tablet there is no command channel: host mode in normal
+ * use is a setting, persist.vendor.cappu.usbhost=1, see usbhost_wanted() and
+ * usbhost_default(). With it the chip is a dual-role port for as long as Android is
+ * up, and a window is neither needed nor opened.
+ *
  * Every step goes to the kernel log and to a file: while the port is a host these are
  * the only witnesses, and under Android the kernel log is gone in a few minutes.
  */
@@ -948,6 +953,7 @@ static struct usbhost {
 	volatile int64_t deadline;	/* CLOCK_MONOTONIC seconds */
 	volatile pid_t pid;		/* the process that has the window open, 0 = none */
 	volatile int cancelled;		/* "@usb-host 0" */
+	volatile int tethered;		/* nbd_root, where the charge guard can see it */
 } *usbhost;
 static int nbd_root;			/* the root filesystem comes over this port */
 static const char *uh_root = "";	/* where /sys and /dev are: init's root under Android */
@@ -1167,6 +1173,48 @@ static void uh_boost_off(void)
 	uh_log("the charger's boost was still on: switched off there (%d)", ok);
 }
 
+/*
+ * Host mode in normal use. init.cappu.rc turns persist.vendor.cappu.usbhost into one
+ * character in a file in Android's /dev: "1" once the system is up with the property
+ * at 1, "0" when the property goes to 0 and before every shutdown or restart. Read
+ * through init's root, which is there some 15 s after the handover.
+ *   1: the port may become a host whenever something is plugged in that wants one;
+ *   0: it may not (and the file UH_ACK tells init when the chip is back in UFP mode);
+ *  -1: no such file: the property was never set, Android is not up, this is the
+ *      spike, or the root filesystem is on this port. Everything as it always was.
+ */
+#define UH_CTL	HELPER_PROC "/1/root/dev/cappu-usbhost"
+#define UH_ACK	UH_CTL ".ufp"
+
+static int usbhost_wanted(void)
+{
+	char c = 0;
+	int fd;
+
+	if (!usbhost || usbhost->tethered)
+		return -1;
+	/*
+	 * The way into init's root is a mount of proc that nobody has made unless a
+	 * command came in over the serial port (helper_proc()), and that must not
+	 * exist while init switches root. This process was started before the
+	 * handover and does not know when that was: well into the boot is late enough.
+	 */
+	if (access(HELPER_PROC "/1/root", F_OK) != 0) {
+		if (mono_now() < 45)
+			return -1;
+		mkdir(HELPER_PROC, 0555);
+		if (mount("proc", HELPER_PROC, "proc", 0, NULL) < 0)
+			return -1;
+	}
+	fd = open(UH_CTL, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	if (read(fd, &c, 1) != 1)
+		c = 0;
+	close(fd);
+	return c == '1';
+}
+
 /* in a child of the command server; tty is only for the first answer */
 static int usbhost_window(int tty, int seconds, int restart_if_lost)
 {
@@ -1341,6 +1389,8 @@ static void usbhost_command(int tty, const char *arg)
 		if (alive)
 			dprintf(tty, "usb-host: window open, %lld s left\n",
 				(long long)(usbhost->deadline - mono_now()));
+		else if (usbhost_wanted() > 0)
+			dprintf(tty, "usb-host: host mode is on (persist.vendor.cappu.usbhost=1): DRP with Try.SNK, no window\n");
 		else
 			dprintf(tty, "usb-host: no window open (UFP, the port is a device)\n");
 	} else if (seconds == 0) {
@@ -1354,6 +1404,8 @@ static void usbhost_command(int tty, const char *arg)
 		dprintf(tty, "usb-host: usage: @usb-host [SECONDS [restart]]   (10 to 3600; 0 closes)\n");
 	} else if (nbd_root) {
 		dprintf(tty, "usb-host: refused, the root filesystem comes over this port\n");
+	} else if (usbhost_wanted() > 0) {
+		dprintf(tty, "usb-host: host mode is on (persist.vendor.cappu.usbhost=1), no window needed\n");
 	} else if (host_seen && host_seen->limit && seconds + 120 > host_seen->limit) {
 		dprintf(tty, "usb-host: refused, the host-silence watchdog (%lld s) would restart the tablet first; \"@watchdog N\"\n",
 			(long long)host_seen->limit);
@@ -1374,51 +1426,178 @@ static void usbhost_command(int tty, const char *arg)
 
 /*
  * The charge guard's part, at every round of its loop (15 s, or sooner on a power
- * supply event): with no window open the chip is in UFP mode, the role is "device"
- * and the boost is off, whatever changed that. A window counts as open until 150 s
- * after its deadline (closing takes at most about 120 s); after that its process is
- * taken for dead. The descriptors are opened at the first call, which is before the
- * handover, while this program still has /sys and /dev; kmsg too, klog() is mute
- * after it.
+ * supply event, and every change of the role is one): the port's state when no window
+ * is open. A window counts as open until 150 s after its deadline (closing takes at
+ * most about 120 s); after that its process is taken for dead.
+ *
+ * Without host mode (usbhost_wanted() below 1) the chip is in UFP mode, the role is
+ * "device" and the boost is off, whatever changed that.
+ *
+ * With host mode on, the chip is a dual-role port that prefers the sink side, the
+ * kernel follows its ID line, and this only checks that the two agree: role "host"
+ * and the boost belong to a chip that is attached as a source, and to nothing else.
+ * While something is hosted the tablet does not sleep (the wakelock
+ * "cappu-usb-hosting"): suspending with a device on the bus is untried here, and the
+ * boost would stay on through it.
+ *
+ * The change back to UFP is acknowledged with the file UH_ACK, which init.cappu.rc
+ * waits for before it lets a shutdown or restart go on: the chip keeps its mode
+ * through a reset, and what runs next (the preloader, LK, fastboot) is to find the
+ * port the way it always was.
+ *
+ * The descriptors are opened at the first call, which is before the handover, while
+ * this program still has /sys and /dev; kmsg too, klog() is mute after it.
  */
-static void usbhost_default(int tusb, int temp)
+/*
+ * A hub that passes a charger's power through. To the USB-C controller that is a
+ * source: the tablet is attached as a sink, the ID line stays high and the kernel
+ * stays a device, exactly as on a computer. Only USB Power Delivery could swap the
+ * data role, and there is none here. So, with host mode on and the chip attached as
+ * a sink: if no host has started to talk to the gadget three seconds after that was
+ * first seen, the port is made a host for a moment. A hub answers (a device shows up
+ * on the bus) and the port stays a host until the cable goes; a charger does not, and
+ * neither does a computer that is slow, and the port goes back to being a device and
+ * stays one until the next attach. VBUS comes from the hub: the charger's boost is
+ * asked for by the kernel as for every host role, and the charger driver leaves it
+ * off, and the battery charging, while the port has a supply.
+ */
+enum { UH_HUB_NEW, UH_HUB_PROBE, UH_HUB_HOST, UH_HUB_NO };
+
+static int usbhost_default(int tusb, int temp)
 {
-	static int role = -2, otg = -1, kmsg = -1, tries;
+	static int role = -2, otg = -1, kmsg = -1, lock = -1, unlock = -1;
+	static int udc = -1, pg = -1, bus = -1;
+	static int tries, lone, hosting, last_want = -1;
+	static int hub = UH_HUB_NEW;
+	static int64_t hub_since;
 	char buf[200] = "";
-	int ra, ok, t;
+	int want, mode, ra, r9 = -1, ok, t, fd, host, src = 0, snk = 0, next = 15;
 
 	if (role == -2) {
 		role = uh_class_dev("/sys/class/usb_role", buf, sizeof(buf) - 8) < 0 ? -1 :
 		       uh_open(strcat(buf, "/role"), O_RDWR);
 		otg = uh_open(CHARGER "f_chg_config", O_RDWR);
 		kmsg = uh_open("/dev/kmsg", O_WRONLY);
+		lock = uh_open("/sys/power/wake_lock", O_WRONLY);
+		unlock = uh_open("/sys/power/wake_unlock", O_WRONLY);
+		udc = uh_class_dev("/sys/class/udc", buf, sizeof(buf) - 8) < 0 ? -1 :
+		      uh_open(strcat(buf, "/state"), O_RDONLY);
+		pg = uh_open(CHARGER "f_pg_stat", O_RDONLY);
+		bus = uh_open("/sys/bus/usb/devices", O_RDONLY | O_DIRECTORY);
+		buf[0] = 0;
 	}
 	if (usbhost && usbhost->pid && mono_now() < usbhost->deadline + 150)
-		return;
+		return next;
+	want = usbhost_wanted();
+	mode = want > 0 ? UH_MODE_DRP : UH_MODE_UFP;
+	if (want != last_want)
+		tries = 0;
+	last_want = want;
+	if (want > 0)
+		unlink(UH_ACK);		/* not in UFP mode, or about to leave it */
 	/*
 	 * Every try takes the terminations away for a moment, which a USB-C host sees as
 	 * a detach: three in a row and no more, should the mode not stay.
 	 */
 	ra = tusb < 0 ? -1 : i2c_rd(tusb, TUSB320_ADDR, 0x0a);
-	if (ra >= 0 && (ra & 0x31) == UH_MODE_UFP) {
+	if (ra >= 0 && (ra & (want > 0 ? 0x37 : 0x31)) == mode) {
 		tries = 0;
 	} else if (ra >= 0 && tries < 3) {
-		ok = uh_tusb_mode(tusb, UH_MODE_UFP);
-		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: no window open and the TUSB320 not in UFP mode (regA=%#04x): put back (%d)%s\n",
-			getpid(), ra, ok, ++tries == 3 ? "; third time in a row, leaving it alone now" : "");
+		ok = uh_tusb_mode(tusb, mode);
+		if (want > 0)
+			dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: host mode is on: DRP with Try.SNK selected (regA was %#04x) (%d)%s\n",
+				getpid(), ra, ok, ++tries == 3 ? "; third time in a row, leaving it alone now" : "");
+		else
+			dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: no window open and the TUSB320 not in UFP mode (regA=%#04x): put back (%d)%s\n",
+				getpid(), ra, ok, ++tries == 3 ? "; third time in a row, leaving it alone now" : "");
+		ra = i2c_rd(tusb, TUSB320_ADDR, 0x0a);
 	}
+	if (want == 0 && ra >= 0 && (ra & 0x31) == UH_MODE_UFP) {
+		fd = open(UH_ACK, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+		if (fd >= 0)
+			close(fd);
+	}
+	if (want > 0 && tusb >= 0) {
+		r9 = i2c_rd(tusb, TUSB320_ADDR, 0x09);
+		src = r9 >= 0 && (r9 >> 6) == 1;
+		snk = r9 >= 0 && (r9 >> 6) == 2 && pg >= 0 && attr_get(pg) > 0;
+	}
+
+	/* attached as a sink: a computer, a charger, or a hub with a charger behind it? */
+	if (!snk) {
+		hub = UH_HUB_NEW;
+		hub_since = 0;
+	} else if (role >= 0 && udc >= 0 && bus >= 0) {
+		int64_t now = mono_now();
+
+		buf[0] = 0;
+		switch (hub) {
+		case UH_HUB_NEW:
+			if (pread(udc, buf, 15, 0) > 0 && strncmp(buf, "not attached", 12) &&
+			    strncmp(buf, "attached", 8) && strncmp(buf, "powered", 7)) {
+				hub = UH_HUB_NO;	/* a host is talking to the gadget */
+			} else if (!hub_since) {
+				hub_since = now;
+				next = 1;
+			} else if (now - hub_since < 3) {
+				next = 1;
+			} else {
+				ok = pwrite(role, "host", 4, 0) < 0 ? -errno : 0;
+				dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: attached as a sink and no host on the gadget for %d s: trying the port as a host (%d)\n",
+					getpid(), (int)(now - hub_since), ok);
+				hub = UH_HUB_PROBE;
+				hub_since = now;
+				next = 1;
+			}
+			break;
+		case UH_HUB_PROBE:
+			if (!faccessat(bus, "1-1", F_OK, 0)) {
+				dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: a device answered: host on a hub that brings its own power\n", getpid());
+				hub = UH_HUB_HOST;
+			} else if (now - hub_since < 4) {
+				next = 1;
+			} else {
+				ok = pwrite(role, "device", 6, 0) < 0 ? -errno : 0;
+				dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: nothing answered in %d s (a charger): device again (%d)\n",
+					getpid(), (int)(now - hub_since), ok);
+				hub = UH_HUB_NO;
+			}
+			break;
+		}
+	}
+
+	/*
+	 * Role host without a sink on the cable. Without host mode that is wrong at
+	 * once; with it, the kernel may be a moment behind the chip, so only when the
+	 * next round finds the same (a change of the role starts a round by itself).
+	 */
 	buf[0] = 0;
-	if (role >= 0 && pread(role, buf, 15, 0) > 0 && !strncmp(buf, "host", 4)) {
+	host = role >= 0 && pread(role, buf, 15, 0) > 0 && !strncmp(buf, "host", 4);
+	if (host && !src && (hub == UH_HUB_PROBE || hub == UH_HUB_HOST)) {
+		lone = 0;	/* host by the rule above, VBUS from the other side */
+	} else if (host && !src && (want <= 0 || ++lone >= 2)) {
 		ok = pwrite(role, "device", 6, 0) < 0 ? -errno : 0;
-		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: no window open and the role is host: wrote \"device\" (%d)\n",
-			getpid(), ok);
+		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: %s and the role is host: wrote \"device\" (%d)\n",
+			getpid(), want > 0 ? "nothing attached as a sink" : "no window open", ok);
+		host = lone = 0;
+	} else if (!host || src) {
+		lone = 0;
 	}
-	if (otg >= 0 && attr_get(otg) >= 2) {
+	if (!src && !host && otg >= 0 && attr_get(otg) >= 2) {
 		t = attr_get(temp);
 		ok = pwrite(otg, t > 0 && t < 450 ? "1" : "0", 1, 0) < 0 ? -errno : 0;
-		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: no window open and the charger's boost on: switched off (%d)\n",
-			getpid(), ok);
+		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: %s and the charger's boost on: switched off (%d)\n",
+			getpid(), want > 0 ? "nothing attached as a sink" : "no window open", ok);
 	}
+	src = src || hub == UH_HUB_HOST;
+	if (src != hosting && lock >= 0 && unlock >= 0) {
+		ok = pwrite(src ? lock : unlock, "cappu-usb-hosting", 17, 0) < 0 ? -errno : 0;
+		dprintf(kmsg, "cappu-helper[%d]: usb-host: guard: %s (%d)\n", getpid(),
+			src ? "something is hosted: awake for as long as it is" :
+			"nothing hosted any more: free to sleep", ok);
+		hosting = src;
+	}
+	return next;
 }
 
 /*
@@ -1586,8 +1765,7 @@ static int charge_guard(int applied)
 					klog("charger: input limit was at %d uA, back to %s", now, in);
 			}
 		}
-		usbhost_default(tusb, temp);
-		guard_wait(ep, nl, 15);
+		guard_wait(ep, nl, usbhost_default(tusb, temp));
 	}
 	return 0;
 }
@@ -2646,6 +2824,8 @@ static int android_boot(void)
 	}
 
 	nbd_root = 1;		/* from here on the port is the root filesystem: no "@usb-host" */
+	if (usbhost)
+		usbhost->tethered = 1;
 	if (gadget_setup(dev_mac, host_mac) < 0)
 		return -1;
 	/* usb0 exists once the function is bound; the host needs a moment to enumerate */

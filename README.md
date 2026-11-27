@@ -23,7 +23,7 @@ MT8173 family) from its stock bootloader. The kernel changes are in
 | Bluetooth | BCM4356 over UART1 (hci_bcm, patch RAM from the stock blob); under Android the generic AIDL HAL on hci0's user channel: on, own address, scans. Pairing and profiles with audio not tried |
 | Audio | card "cappu": MT8173 AFE, RT5659, two TFA9891. Speakers and built-in microphone work (measured with a tone and the microphone), under Android through the generic AIDL HAL; the amplifiers have no speaker protection, so their level is capped. Headphones not tried |
 | Sleep | suspend-to-idle works and Android suspends by itself when told it may (`persist.vendor.cappu.sleep`); 172 mA asleep against about 370 mA awake with the panel off. Deep sleep (SPM) not tried |
-| USB host | the port changes role by the TUSB320's ID line (xHCI, charger boost as VBUS), inside a window the helper opens; not tried with a device. Open: the gadget deaf after a run of suspends on the dual-role kernel |
+| USB host | works: the port changes role (xHCI, the charger's boost as VBUS, or the hub's own power), opt-in with `persist.vendor.cappu.usbhost=1`. Tried with a USB 2.0 hub that passes a charger's power through and a card reader with a 478 GiB exFAT card: found by itself after boot, mounted, battery charging meanwhile. Not tried: a bare stick or keyboard (the boost), unplugging while mounted |
 | Not yet | cameras (no mainline driver for the sensors or for the MT8173 sensor interface and capture path; see the section of 2026-11-26) |
 
 ## Layout
@@ -1538,6 +1538,68 @@ a device on the port. Two findings:
   not answer the host any more (D+ pulled up, UDC "not attached", no interrupts). A
   role switch to host and back brought it back; soft_connect did not. Cause open.
   The tablet was reached over Wi-Fi (adbd listens there too).
+
+**USB, the evening of the same day.** Three findings, in the order they were made.
+
+*The gadget that went deaf has a cause.* Reproduced on demand with a debug hook that
+makes the suspend wait for a bus reset and take the port down a chosen time after it
+(`tools/hw-tests/cut.sh`, under `pm_test=devices`, no real sleep needed): 108.0 to
+108.5 ms after the first reset of an enumeration, which is 3.5 ms after the host's
+first GET_DESCRIPTOR and the moment it starts its second reset, the controller was
+deaf within three attempts, three times out of three; 40 cuts from 0.04 to 6 ms after
+either reset's interrupt did nothing. In the deaf state USB20_OPSTATE reads 0x8 and
+POWER_MANAGEMENT 0x64e1, the line is at SE0 and the PC's port reports CCS 0: the
+pull-up is not on the wire, whatever SOFT_CONN says. What does not bring it back
+(`tools/hw-tests/cure.sh`): the pull-up off and on, DC_SESSION off and on, the VBUS
+comparator off for a second (DEVICE_CONTROL goes to 0x81 and back, so the MAC does
+see the session go), a pulse of SSUSB_U2_PORT_PDN (OPSTATE stays 0x8 through it), the
+PHY's suspend line forced high, the PHY's full-speed termination forced. What does:
+the port's MAC reset (SSUSB_U2_CTRL_0P bit 4) or a pulse of SSUSB_U2_PORT_DIS, after
+which OPSTATE reads 0 and the usual initialisation brings the gadget back. So the
+port's MAC keeps its state machine through a power-down and a clock stop, a system
+suspend takes the pull-up away and powers the port down without looking at the bus,
+and a MAC stopped in the high-speed handshake of a reset never leaves it. The fix in
+the tree (not committed: not yet run against the trigger, the PC was off the port)
+makes a system sleep disable the port and start the device side from scratch
+afterwards, as a role switch does.
+
+One of the cure attempts read a MAC register while the MAC reset bit was set. That
+read hung the tablet, and what followed is the next section's subject.
+
+*Host mode never worked.* On this version of the IP the port takes ID from the PHY,
+and mainline's role switch only writes force bits that this SSUSB_U2_CTRL does not
+have. With a hub on the cable and the role at host, the PHY showed the hub's pull-up
+and the xHCI ports stayed at CCS 0. `phy_set_mode()` from `ssusb_set_force_mode()`
+(the T-PHY forces IDDIG in U2PHYDTM1) is the whole fix.
+
+*A hub that brings its own power* is a source to the USB-C controller: the tablet is
+attached as a sink, the ID line stays high, and nothing but USB Power Delivery, which
+the TUSB320 does not have, could swap the data role. The helper's charge guard does
+it by trying: host mode on, attached as a sink, and no host on the gadget for 3 s,
+then the port is a host for up to 4 s; a device on the bus by then and it stays one.
+The kernel asks the charger for VBUS on every switch to host, and the charger driver
+used to switch charging off for that first; it now leaves both alone while the port
+has a supply. Android's part: vold checks an exFAT volume with `fsck.exfat -y` and
+kills it after 45 s, which a 478 GiB card on a USB 2.0 reader does not make (75 s for
+a clean check), so the volume was "unmountable"; the limit is 300 s here
+(`android/source-patches/system-vold-fsck-timeout.diff`, a patch to system/vold). With
+`android.hardware.usb.host` the volume shows up in the Files app, not under /storage.
+
+### A watchdog reset that did not come back (2026-11-26, open)
+
+After the hang above the tablet restarted and then looped: the preloader on USB every
+38.6 s, twelve times, nothing after it, and nothing written to the ramoops console by
+any of those boots (the next good boot still found the console of the boot that
+hung). 38.6 s is the preloader plus the 31 s this kernel gives the watchdog at
+early_initcall, so the kernel started and stopped before pstore's console registered.
+A request for fastboot through the preloader was accepted and produced no fastboot.
+What ended it was an accident: the preloader's download protocol answers on this
+tablet (`tools/hw-tests/preloader-peek.py`: the start sequence, read32, write32),
+a read of DRAM through it crashes the preloader into the boot ROM's download mode,
+and the boot after that came up. Peripheral registers can be read that way with
+nothing booted; DRAM cannot. Cause not known. Until it is, a hang of this kernel may
+need a person, and nothing that can hang the tablet should be tried with the PC off
+the port.
 
 **Cameras.** S5K3L8 (rear, 4 lanes) and S5K5E8 (front), i2c3, MCLK from the sensor
 interface. Mainline has no driver for either sensor and nothing for the MT8173 sensor

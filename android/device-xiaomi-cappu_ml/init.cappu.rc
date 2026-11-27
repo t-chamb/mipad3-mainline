@@ -46,6 +46,37 @@ on property:sys.boot_completed=1 && property:persist.vendor.cappu.sleep=1
 on property:sys.boot_completed=1 && property:persist.vendor.cappu.sleep=0
     write /sys/power/wake_lock cappu-bringup
 
+# USB host mode (a USB stick, a keyboard, a hub on the USB-C port). Unset or 0, the port is
+# what it has always been: a device only. "setprop persist.vendor.cappu.usbhost 1" makes
+# it a dual-role port that prefers to be the device (the stock system's behaviour), now
+# and after every later start once the system is up; "... 0" takes that back at once
+# (eject a USB stick first: its power goes).
+#
+# The USB-C controller belongs to the helper that started Android (its charge guard), and
+# that process does not see Android's properties, only its files: the setting goes to it
+# as one character in /dev/cappu-usbhost, and the write to the charger's uevent file
+# wakes it at once (it sleeps on power supply events). It answers a 0 with
+# /dev/cappu-usbhost.ufp once the controller is back in device-only mode.
+#
+# Before a shutdown or restart the setting is taken back and the answer waited for:
+# the controller keeps its mode through a reset, and what runs next (the preloader, LK,
+# fastboot, the first second of this kernel) is to find the port as it always was. The
+# system part of a shutdown has unmounted a USB stick by then; "adb reboot" has not.
+# A reset that nobody asked for (a panic, the watchdog) skips this, and the port stays
+# dual-role until this kernel has started again, which selects device-only first thing.
+on property:sys.boot_completed=1 && property:persist.vendor.cappu.usbhost=1
+    write /dev/cappu-usbhost 1
+    write /sys/class/power_supply/bq24190-charger/uevent change
+
+on property:persist.vendor.cappu.usbhost=0
+    write /dev/cappu-usbhost 0
+    write /sys/class/power_supply/bq24190-charger/uevent change
+
+on shutdown && property:persist.vendor.cappu.usbhost=1
+    write /dev/cappu-usbhost 0
+    write /sys/class/power_supply/bq24190-charger/uevent change
+    wait /dev/cappu-usbhost.ufp 5
+
 on post-fs-data
     # wpa_supplicant keeps its configuration and control sockets here, and neither it
     # nor the framework creates the directories: without them the interface cannot
