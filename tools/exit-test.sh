@@ -17,7 +17,17 @@ pl=0; in_pl=0; seen_gone=0
 while [ $((SECONDS-t0)) -lt $LIMIT ]; do
   u=$(lsusb)
   if echo "$u" | grep -q "0e8d:2000"; then
-    [ $in_pl = 0 ] && { pl=$((pl+1)); say "preloader pass $pl"; in_pl=1; }
+    [ $in_pl = 0 ] && { pl=$((pl+1)); gap=$((SECONDS-${tpl:-$SECONDS})); tpl=$SECONDS; say "preloader pass $pl"; in_pl=1; }
+    if [ $pl -ge 3 ] && [ $gap -ge 30 ]; then
+      # Passes more than half a minute apart: LK stops in its crash dump after a watchdog
+      # reset and is reset by its own watchdog (2026-11-26), and it reads no fastboot
+      # request in that state. A read the preloader refuses makes it reset by software,
+      # which LK does not take for a crash: the boot ROM shows for 30 s, then a normal start.
+      say "restart loop with $gap s between passes: software reset through the preloader"
+      sudo -n python3 -I -u $W/preloader-peek.py 0x40000000 2>&1 | tail -1
+      t=$SECONDS; until lsusb | grep -q "0525:a4aa"; do [ $((SECONDS-t)) -gt 90 ] && break; sleep 1; done
+      echo "RESULT: LOOP IN LK (now $(lsusb | grep -q "0525:a4aa" && echo "back in LineageOS 24" || echo "NOT back"))"; exit 3
+    fi
     if [ $pl -ge 3 ]; then
       say "restart loop: asking the preloader for fastboot"
       sudo -n python3 -I -u $W/preloader-mode.py FASTBOOT 60 2>&1 | tail -1

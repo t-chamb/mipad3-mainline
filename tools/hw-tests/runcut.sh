@@ -8,7 +8,7 @@ conn() { for i in 1 2 3 4 5 6; do [ "$(timeout 6 adb -s $W get-state 2>/dev/null
 conn || { echo "no adb to the tablet over Wi-Fi"; exit 1; }
 timeout 10 adb -s $W shell "nohup sh $T/cut.sh $* </dev/null >/dev/null 2>&1 &"
 t0=$SECONDS; last=""; quiet=0
-while [ $((SECONDS-t0)) -lt 900 ]; do sleep 5; c=$(sudo -n dmesg | grep -c "usb 3-2: new high-speed"); [ "$c" = "$last" ] && quiet=$((quiet+1)) || quiet=0; last=$c; [ $quiet -ge 4 ] && [ $((SECONDS-t0)) -gt 40 ] && break; done
+while [ $((SECONDS-t0)) -lt 900 ]; do sleep 5; c=$(sudo -n dmesg | grep "usb 3-2: new high-speed" | tail -1 | cut -c1-16); [ "$c" = "$last" ] && quiet=$((quiet+1)) || quiet=0; last=$c; [ $quiet -ge 4 ] && [ $((SECONDS-t0)) -gt 40 ] && break; done
 echo "USB quiet after $((SECONDS-t0)) s; on the PC: $(lsusb | grep -c 0525:) gadget(s)"
 conn || { sudo -n python3 -I -u /mnt/aosp/tmp/work/spike-shell.py --wait 15 --timeout 20 'setprop service.adb.root 1; setprop ctl.restart adbd; echo rc=$?' 2>&1 | tail -1; sleep 8; conn || { sleep 10; conn; }; }
 for f in $TAG.log $TAG.dmesg $TAG.trace $TAG-end.txt; do timeout 20 adb -s $W pull $T/$f $D/runs/ >/dev/null 2>&1; done

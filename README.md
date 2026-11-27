@@ -217,8 +217,10 @@ What it took (each of these alone stopped a boot or made it look dead):
    in (`CONFIG_CMDLINE` + `CMDLINE_FORCE`), and the boot image carries only `bootopt=`.
 2. **LK has no `fastboot boot`.** Test from recovery: `fastboot flash recovery
    spike/boot-spike.img`, then `fastboot oem reboot-recovery`.
-3. **LK leaves the watchdog off.** `cappu-spike.c` (early_initcall) arms it the stock way,
-   with the external reset bit set. Without that bit the reset wedges the board.
+3. **LK hands over with its own watchdog running** (two stages of 15 s, WDT_MODE 0x5d; the
+   "halted payload that sat for minutes" of 2026-11-21 was reset after 36 s, the journal
+   shows). `cappu-spike.c` (early_initcall) arms it the stock way, one stage with the
+   external reset bit set. Without that bit the reset wedges the board.
 4. **The earlycon hack is slow** (it scrolls 12 MB of uncached memory per line); it is off
    by default.
 
@@ -1559,9 +1561,17 @@ which OPSTATE reads 0 and the usual initialisation brings the gadget back. So th
 port's MAC keeps its state machine through a power-down and a clock stop, a system
 suspend takes the pull-up away and powers the port down without looking at the bus,
 and a MAC stopped in the high-speed handshake of a reset never leaves it. The fix in
-the tree (not committed: not yet run against the trigger, the PC was off the port)
-makes a system sleep disable the port and start the device side from scratch
-afterwards, as a role switch does.
+kernel (30b921c0b60d) makes a system sleep disable the port and start the device
+side from scratch afterwards, as a role switch does. Old and new sequence on one
+kernel, the port taken down a set time after the host's first SETUP packet: the old
+one dead at 3.5 ms on the tenth cut, the new one back from 136 cuts between 2 and
+6 ms, and one sleep with the new sequence revived a port the old one had just killed.
+
+Every real sleep also logged "mfg_26m already disabled" from the GPU's clock and
+power-domain driver: its power-on enables its own gate through the clk API, which
+cannot resume the provider in the noirq phase, genpd ignores the error, and the
+domain counts as on with the clock off. The Fire HD 10 port has the fix (the gate
+written directly); taken as 90296b0ba648.
 
 One of the cure attempts read a MAC register while the MAC reset bit was set. That
 read hung the tablet, and what followed is the next section's subject.
@@ -1585,21 +1595,55 @@ a clean check), so the volume was "unmountable"; the limit is 300 s here
 (`android/source-patches/system-vold-fsck-timeout.diff`, a patch to system/vold). With
 `android.hardware.usb.host` the volume shows up in the Files app, not under /storage.
 
-### A watchdog reset that did not come back (2026-11-26, open)
+### A watchdog reset that did not come back (2026-11-26)
 
 After the hang above the tablet restarted and then looped: the preloader on USB every
 38.6 s, twelve times, nothing after it, and nothing written to the ramoops console by
-any of those boots (the next good boot still found the console of the boot that
-hung). 38.6 s is the preloader plus the 31 s this kernel gives the watchdog at
-early_initcall, so the kernel started and stopped before pstore's console registered.
-A request for fastboot through the preloader was accepted and produced no fastboot.
-What ended it was an accident: the preloader's download protocol answers on this
-tablet (`tools/hw-tests/preloader-peek.py`: the start sequence, read32, write32),
-a read of DRAM through it crashes the preloader into the boot ROM's download mode,
-and the boot after that came up. Peripheral registers can be read that way with
-nothing booted; DRAM cannot. Cause not known. Until it is, a hang of this kernel may
-need a person, and nothing that can hang the tablet should be tried with the PC off
-the port.
+any of those boots. It was LK, not the kernel:
+
+- from the preloader's leaving USB to its next appearance, 36.00 s every time; a
+  kernel that arms 31 s at early_initcall gives 39.1 s (measured on 2026-11-22);
+- the recovery flag in RTC_PDN1, which LK clears on every pass that gets that far, was
+  still set afterwards;
+- a request for fastboot through the preloader was accepted and changed nothing.
+
+The preloader hands LK a reset status: 1 for a timeout of the watchdog with the "auto
+restart" bit in the saved mode, 2 for a software reset, 0 otherwise. Only status 1
+sends LK into its crash dump (`kedump_mini`), which runs before any boot flag is read:
+it parses the stock kernel's mini-dump record at 0x444f0000 (reserved, no-map, in the
+DTS) and copies what that points to into the expdb partition. This kernel has set
+that bit since the night before (the 16 s loop), so its first reset by timeout was the
+first to take that road, and LK does not come back from it; LK's own watchdog then
+resets it, which is the same kind of reset again. Where in the dump it stops is not
+known. The record was the stock kernel's, intact (the same bytes as in a dump that LK
+completed on 2026-11-21, which is still in expdb).
+
+LK skips the dump when the record's first byte is 0x81, which it writes there itself
+after a dump. `cappu-spike.c` writes that byte at every start. Checked both ways by
+stopping the process that feeds the watchdog:
+
+| Record's first byte | After the watchdog's reset |
+|---|---|
+| 0x81 (every boot does this now) | one preloader pass, the kernel's gadget 10 s later |
+| 0x7f (put back for the test, `lk_dump=1`) | the loop: preloader at +32, +71, +110 s |
+
+The way out of the loop, should it ever be needed again: the preloader's download
+protocol answers on this tablet (`tools/hw-tests/preloader-peek.py`: start sequence,
+read32, write32), and a read outside the peripheral range makes the preloader reset
+by software (status 2). The boot ROM's download mode shows for about 30 s (0e8d:0003)
+and the start after it is a normal one. `tools/exit-test.sh` does that by itself when
+it sees passes more than 30 s apart. Peripheral registers can be read that way with
+nothing booted; DRAM cannot.
+
+Left over from that evening:
+
+- Wi-Fi after such a reset: four connection attempts failed in the first minute and
+  Android backed off; switching Wi-Fi off and on connected at once. The second time it
+  connected by itself. Not looked into.
+- The watchdog was stopped for a restart by the watchdog core and armed again only
+  for a power-off and a halt. It is armed again for a restart too now.
+- A read of a USB MAC register with the port's MAC in reset hangs the whole SoC:
+  mainline has no bus-timeout tracker here.
 
 **Cameras.** S5K3L8 (rear, 4 lanes) and S5K5E8 (front), i2c3, MCLK from the sensor
 interface. Mainline has no driver for either sensor and nothing for the MT8173 sensor

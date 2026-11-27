@@ -359,8 +359,9 @@
 
 &watchdog {
 	/*
-	 * LK leaves it disabled (a halted payload sat for many minutes without a reset).
-	 * Keep the external (PMIC) reset: a TOPRGU reset without it, tried on 2026-11-21,
+	 * LK hands it over running in its own setting (two stages of 15 s); cappu-spike.c
+	 * arms it anew at early_initcall. Keep the external (PMIC) reset: a TOPRGU reset
+	 * without it, tried on 2026-11-21,
 	 * left the board stuck with a black screen and no preloader on USB.
 	 */
 	status = "okay";
