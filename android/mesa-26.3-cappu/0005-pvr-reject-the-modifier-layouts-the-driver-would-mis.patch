@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 14:11:12 -0600
+Subject: [PATCH 5/7] pvr: reject the modifier layouts the driver would misread
+
+Three cases of an image created with VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+were still checked with an assert only, gone in a release build, so
+vkCreateImage succeeded with a layout other than the one the memory has:
+
+- an explicit modifier other than LINEAR: the image was laid out LINEAR;
+- a modifier list without LINEAR: the modifier stayed
+  DRM_FORMAT_MOD_INVALID and the image was laid out LINEAR;
+- a plane offset that is DWord aligned but not aligned to the texel size
+  of a 64- or 128-bit format: created, but every copy, blit or clear
+  through the transfer engine failed in the command buffer with
+  VK_ERROR_FORMAT_NOT_SUPPORTED (pvr_is_surface_aligned()).
+
+Return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT for the
+explicit layouts and VK_ERROR_FORMAT_NOT_SUPPORTED for the list.
+---
+ src/imagination/vulkan/pvr_image.c | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+index 0586f1e..4634096 100644
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -272,7 +272,9 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+       const uint32_t plane_count = vk_format_get_plane_count(pCreateInfo->format);
+       const VkSubresourceLayout *layouts = explicit_mod->pPlaneLayouts;
+ 
+-      assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR);
++      /* Any other modifier would be read as LINEAR. */
++      if (explicit_mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR)
++         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+       *modifier = explicit_mod->drmFormatModifier;
+ 
+       /* LINEAR has a memory plane per format plane (see
+@@ -283,10 +285,19 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+ 
+       /* The image is bound at the offset of plane 0
+        * (pvr_image::memory_offset), and the other planes are addressed from
+-       * there.
++       * there. Besides what the texture and PBE base addresses can express,
++       * the transfer engine needs 64- and 128-bit texels at addresses aligned
++       * to their size (pvr_is_surface_aligned()): copies, blits and clears of
++       * such an image would fail in the command buffer otherwise.
+        */
+       for (uint32_t i = 0; i < plane_count; i++) {
+-         if (layouts[i].offset % get_memory_offset_align() ||
++         const uint32_t bpp = vk_format_get_blocksizebits(
++            vk_format_get_plane_format(pCreateInfo->format, i));
++         const uint32_t align =
++            MAX2(get_memory_offset_align(),
++                 bpp == 64 || bpp == 128 ? bpp / 8 : 1);
++
++         if (layouts[i].offset % align ||
+              layouts[i].offset < layouts[0].offset) {
+             return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+          }
+@@ -304,6 +315,12 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+       }
+    }
+ 
++   /* A list without LINEAR has nothing the driver can lay the image out
++    * with; the image would be created LINEAR all the same.
++    */
++   if (*modifier == DRM_FORMAT_MOD_INVALID)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
+    return VK_SUCCESS;
+ }
+ 

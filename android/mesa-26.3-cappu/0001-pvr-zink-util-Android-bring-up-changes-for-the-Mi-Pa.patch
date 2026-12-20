@@ -1,3 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 08:49:16 -0600
+Subject: [PATCH 1/7] pvr, zink, util: Android bring-up changes for the Mi Pad
+ 3 (GX6250)
+
+The 26.1.6 patch merged onto 26.3.1:
+
+- util/os_misc: read Android properties at full length and accept
+  unprefixed names from API 33 on, so mesa.pvr.i.want.a.broken.vulkan.driver
+  is seen at all.
+- zink: log which required Vulkan extension is missing instead of a
+  debug_printf that release builds drop.
+- pvr_spm: a cached scratch buffer serves any request it is large enough
+  for, instead of only an exact size match.
+- pvr_rt_dataset: share render target datasets between render states of
+  the same size, samples and layers (table of 8 per device).
+- pvr_usc: keep generated end-of-tile shaders (48, keyed by their inputs).
+- pvr_arch_queue: optional non-blocking submit (PVR_ASYNC_SUBMIT,
+  mesa.pvr.async.submit); the order is handed to the kernel as a dependency.
+- PVR_DEBUG_RENDERPASS (mesa.pvr.debug.renderpass): one log line per
+  render pass.
+---
+ src/gallium/drivers/zink/zink_device_info.py |   2 +-
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 102 ++++++++++--
+ src/imagination/vulkan/pvr_arch_device.c     |   6 +
+ src/imagination/vulkan/pvr_arch_queue.c      | 157 ++++++++++++++++++-
+ src/imagination/vulkan/pvr_arch_spm.c        |   4 +-
+ src/imagination/vulkan/pvr_device.h          |  10 ++
+ src/imagination/vulkan/pvr_physical_device.c |   3 +
+ src/imagination/vulkan/pvr_rt_dataset.c      | 104 ++++++++++++
+ src/imagination/vulkan/pvr_rt_dataset.h      |  19 ++-
+ src/imagination/vulkan/pvr_spm.c             |   8 +-
+ src/imagination/vulkan/pvr_usc.c             | 134 ++++++++++++++++
+ src/imagination/vulkan/pvr_usc.h             |   9 ++
+ src/util/os_misc.c                           |  20 ++-
+ 13 files changed, 547 insertions(+), 31 deletions(-)
+
 diff --git a/src/gallium/drivers/zink/zink_device_info.py b/src/gallium/drivers/zink/zink_device_info.py
 index e639b1e..f432d65 100644
 --- a/src/gallium/drivers/zink/zink_device_info.py

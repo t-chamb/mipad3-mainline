@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 08:59:56 -0600
+Subject: [PATCH 3/7] u_gralloc/cros: zero the colour info before asking
+ gralloc for it
+
+minigbm's gralloc0 returns 0 from CROS_GRALLOC_DRM_GET_BUFFER_COLOR_INFO
+without writing the dataspace when the handle is not registered in the
+calling process, and Mesa then derived the YUV matrix and range from
+uninitialised stack memory. Zeroed, such a reply maps to the defaults
+(BT.601, narrow range, chroma siting 0.5).
+---
+ src/util/u_gralloc/u_gralloc_cros_api.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/util/u_gralloc/u_gralloc_cros_api.c b/src/util/u_gralloc/u_gralloc_cros_api.c
+index 66d1c63..53e0ffe 100644
+--- a/src/util/u_gralloc/u_gralloc_cros_api.c
++++ b/src/util/u_gralloc/u_gralloc_cros_api.c
+@@ -128,7 +128,11 @@ cros_get_buffer_color_info(struct u_gralloc * gralloc,
+                            struct u_gralloc_buffer_handle *hnd,
+                            struct u_gralloc_buffer_color_info *out)
+ {
+-   struct cros_gralloc0_buffer_color_info color_info;
++   /* Zeroed: a gralloc that reports success without filling it in (minigbm
++    * for a handle that is not registered in this process) then gives the
++    * defaults below instead of whatever was on the stack.
++    */
++   struct cros_gralloc0_buffer_color_info color_info = { 0 };
+    struct cros_gralloc *gr = (struct cros_gralloc *)gralloc;
+    gralloc_module_t *gr_mod = gr->gralloc_module;
+ 

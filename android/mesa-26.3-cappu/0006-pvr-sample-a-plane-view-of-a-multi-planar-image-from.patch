@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 14:12:08 -0600
+Subject: [PATCH 6/7] pvr: sample a plane view of a multi-planar image from its
+ plane
+
+A single-plane view of one plane of a multi-planar image (aspect
+PLANE_1 or PLANE_2, for one) took plane 0's address and the whole
+image's extent: CreateImageView set the texture address to
+image->dev_addr without the plane's offset and the extent to the
+image's, so sampling such a view read the luma plane, at twice the size
+of a 4:2:0 chroma plane.
+
+This was out of reach while explicit DRM format modifier layouts of
+multi-planar images were refused; they are taken now, and a
+VK_KHR_sampler_ycbcr_conversion path in zink would make these views.
+
+Use the plane's offset and its extent (the image extent divided by the
+plane's subsampling) for the texture state of a plane view. The
+physical extent of a subsampled plane is rounded up, as the plane
+covers every pixel of the image (an odd size is not valid for the
+4:2:0 and 4:2:2 formats, but rounding down left the size one chroma row
+or column short).
+
+Rendering into such a view is left alone: with or without this, a
+render pass with a plane view as its colour attachment writes nothing
+to the image's memory, which is a matter of its own.
+---
+ src/imagination/vulkan/pvr_arch_image.c | 10 +++++++---
+ src/imagination/vulkan/pvr_image.c      | 11 +++++++----
+ src/imagination/vulkan/pvr_image.h      | 22 ++++++++++++++++++++++
+ 3 files changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_image.c b/src/imagination/vulkan/pvr_arch_image.c
+index a757c32..1a28dd1 100644
+--- a/src/imagination/vulkan/pvr_arch_image.c
++++ b/src/imagination/vulkan/pvr_arch_image.c
+@@ -92,7 +92,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
+       vk_format_get_ycbcr_info(image->vk.format);
+    const struct vk_format_ycbcr_info *ycbcr_iview =
+       vk_format_get_ycbcr_info(iview->vk.format);
+-   if (ycbcr_image && !ycbcr_iview) {
++   /* A single-plane view of a multi-planar image shows that plane only. */
++   const bool plane_view = ycbcr_image && !ycbcr_iview;
++   if (plane_view) {
+       plane = pvr_plane_from_aspect_const(image, iview->vk.aspects);
+    } else {
+       plane = &image->planes[0];
+@@ -107,7 +109,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
+    info.type = iview->vk.view_type;
+    info.base_level = iview->vk.base_mip_level;
+    info.mip_levels = iview->vk.level_count;
+-   info.extent = image->vk.extent;
++   info.extent = plane_view ? pvr_image_plane_extent(image, plane, image->vk.extent)
++                            : image->vk.extent;
+    info.aspect_mask = iview->vk.aspects;
+    info.is_cube = (info.type == VK_IMAGE_VIEW_TYPE_CUBE ||
+                    info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+@@ -119,7 +122,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
+    info.mem_layout = image->memlayout;
+    info.flags = 0;
+    info.sample_count = image->vk.samples;
+-   info.addr = image->dev_addr;
++   info.addr = plane_view ? PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->offset)
++                          : image->dev_addr;
+ 
+    info.format = pCreateInfo->format;
+    info.layer_size = plane->layer_size;
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+index 4634096..f3e5f31 100644
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -117,11 +117,14 @@ static void pvr_image_plane_init_physical_extent(
+       }
+    }
+ 
++   /* A subsampled plane covers every pixel of the image: round up. */
+    if (ycbcr_info) {
+-      plane->physical_extent.width /=
+-         ycbcr_info->planes[i].denominator_scales[0];
+-      plane->physical_extent.height /=
+-         ycbcr_info->planes[i].denominator_scales[1];
++      plane->physical_extent.width =
++         DIV_ROUND_UP(plane->physical_extent.width,
++                      ycbcr_info->planes[i].denominator_scales[0]);
++      plane->physical_extent.height =
++         DIV_ROUND_UP(plane->physical_extent.height,
++                      ycbcr_info->planes[i].denominator_scales[1]);
+    }
+ }
+ 
+diff --git a/src/imagination/vulkan/pvr_image.h b/src/imagination/vulkan/pvr_image.h
+index 693c226..71601f6 100644
+--- a/src/imagination/vulkan/pvr_image.h
++++ b/src/imagination/vulkan/pvr_image.h
+@@ -16,6 +16,7 @@
+ 
+ #include <stdint.h>
+ 
++#include "vk_format.h"
+ #include "vk_image.h"
+ 
+ #include "pvr_common.h"
+@@ -94,6 +95,27 @@ pvr_single_plane_const(const struct pvr_image *image)
+    return &image->planes[0];
+ }
+ 
++/* The extent of the plane of a multi-planar image that a single-plane view of
++ * it shows (vk_image_view's extent is the image's).
++ */
++static inline VkExtent3D pvr_image_plane_extent(const struct pvr_image *image,
++                                                const struct pvr_image_plane *plane,
++                                                VkExtent3D extent)
++{
++   const struct vk_format_ycbcr_info *ycbcr_info =
++      vk_format_get_ycbcr_info(image->vk.format);
++   const uint32_t i = plane - image->planes;
++
++   if (ycbcr_info) {
++      extent.width =
++         DIV_ROUND_UP(extent.width, ycbcr_info->planes[i].denominator_scales[0]);
++      extent.height =
++         DIV_ROUND_UP(extent.height, ycbcr_info->planes[i].denominator_scales[1]);
++   }
++
++   return extent;
++}
++
+ static inline struct pvr_image_plane *
+ pvr_plane_from_aspect(struct pvr_image *image, VkImageAspectFlags aspect)
+ {

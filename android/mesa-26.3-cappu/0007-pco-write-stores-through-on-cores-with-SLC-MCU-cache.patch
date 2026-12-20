@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 21:40:15 -0600
+Subject: [PATCH 7/7] pco: write stores through on cores with SLC MCU cache
+ controls
+
+Since "pco: Add DMA ld/st caching support for ssbo/ubo operations"
+(26.2), a store that is neither coherent nor volatile is issued with the
+MCU cache mode WRITE_BACK on the cores that have slc_mcu_cache_controls
+(the Series6XT GX6250 and GX6650), and LAZY_WRITE_BACK on the others.
+Before, every store was written through.
+
+On the GX6250 (MT8176) write-back stores lose data. A compute shader
+storing one word per invocation (8x8 workgroups, 960x540) into a
+host-visible buffer, read after vkQueueWaitIdle while Android's UI is
+busy: 27 of 80 processes lose data with write-back, none of 80 with
+write-through (PCO_DEBUG=no_dma_cache). The unit lost is 32 bytes, the
+stores of one instance group (a row of 8 invocations); the words keep
+what the CPU wrote before the dispatch, and still do 0.7 s later. The
+job's done fence has signalled before the read, so nothing is late: the
+data is gone. It only happens when two instance groups store to the two
+halves of one 64-byte SLC line: with every 32 bytes in a line of their
+own, or 8-byte stores so that an instance group fills a whole line, no
+process of 100 loses anything, against 17 of 100 with shared lines. It
+needs fragment work of other processes running alongside; on an idle GPU
+it did not happen in 4000 dispatches of 2000 processes.
+
+Write through on these cores, as all stores did before. The cores with
+LAZY_WRITE_BACK are left as they are.
+---
+ src/imagination/pco/pco_trans_nir.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
+index 0a7db01..4b659a2 100644
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -214,13 +214,16 @@ static enum pco_mcu_cache_mode_st get_st_cache_mode(nir_intrinsic_instr *intr,
+    if (access_qual & ACCESS_COHERENT || access_qual & ACCESS_VOLATILE)
+       return PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH;
+ 
+-   /* Additional check needed to safely use lazy write back caching mode
+-    * when slc_mcu_cache_controls feature is available. Currently the
+-    * infrastructure is not in place to perform the check so play safe and
+-    * use non-lazy write back cache mode instead.
++   /* The cores with slc_mcu_cache_controls (Series6XT: GX6250, GX6650) write
++    * through. Lazy write-back would need checks that are not in place, and
++    * on the GX6250 write-back loses data: when two instance groups store to
++    * the two halves of one 64-byte SLC line while other fragment work runs,
++    * one half keeps what memory held before, for good. Stores to a line of
++    * their own are not lost, and neither are write-through stores, which is
++    * what every store was before DMA caching came in.
+     */
+    if (PVR_HAS_FEATURE(tctx->pco_ctx->dev_info, slc_mcu_cache_controls))
+-      return PCO_MCU_CACHE_MODE_ST_WRITE_BACK;
++      return PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH;
+ 
+    return PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK;
+ }

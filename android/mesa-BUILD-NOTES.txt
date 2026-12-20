@@ -41,7 +41,7 @@ Mesa 26.1.6 for Android (aarch64), PowerVR Vulkan driver + zink, 2026-11-23
    e. pvr_arch_queue.c, opt-in (PVR_ASYNC_SUBMIT / mesa.pvr.async.submit), and the
       device tree opts in since 2026-11-25. It was switched off for a day as the
       suspect for a SurfaceFlinger hung in Fence::waitForever with the GPU idle; the
-      cause was the display controller (mipad3-dts README, "A compositor waiting for
+      cause was the display controller (README, "A compositor waiting for
       ever"). 90 minutes of scripted use without a hang or a GPU recovery. With it on,
       vkQueueSubmit does not wait for the previous submission to
       finish on the GPU. The order it enforced is handed to the kernel as a

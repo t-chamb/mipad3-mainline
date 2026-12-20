@@ -1,0 +1,91 @@
+Mesa 26.3.1 for the Mi Pad 3: the patch series
+==============================================
+
+Seven commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
+bring-up patch; the build recipe is ../mesa-26.3-BUILD-NOTES.txt. Each patch carries its
+own description. This file is about what they were for and what was measured on the
+tablet.
+
+Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
+-------------------------------------------------------------------
+
+Every YUV video layer in the GPU stack (zink on the PowerVR Vulkan driver) was green and
+magenta, and 1080p30 showed at 12 frames per second.
+
+  0002  zink imports each plane of a YUV dma-buf as an image of its own, with the plane's
+        offset in the explicit modifier layout. The driver ignored the offset (the
+        rejection was an assert, gone in a release build), so Cb and Cr read the luma
+        plane.
+  0003  minigbm's gralloc0 answered the colour info query for an unregistered handle with
+        success and nothing written, and Mesa then took the YUV matrix and range from
+        uninitialised memory. (minigbm is fixed as well, ../source-patches.)
+  0004  LINEAR reports a memory plane per format plane, and explicit layouts of
+        multi-planar images take their plane offsets.
+  0005  vkCreateImage fails for the modifier layouts the driver would misread, where it
+        had an assert.
+  0006  a view of one plane of a multi-planar image samples that plane. Rendering into
+        such a view is left alone: on the GX6250 it locks up the geometry data master,
+        one GPU recovery per render, with 26.3.1 and with these patches alike.
+
+Outside Mesa: the hardware decoders write NV12 for the GPU stack (v4l2_codec2,
+ro.vendor.v4l2_codec2.mt21c.output_format; YV12 for the SwiftShader stack, which cannot
+sample NV12), and debug.sf.treat_170m_as_sRGB=1 is set.
+
+Results:
+  Colours: 48 of 48 screen captures (VP9, H.264, VP8; untagged, BT.601, BT.709 limited
+  and full range; 1920x1080 and the odd sizes 853x479 and 846x478; hardware and software
+  decoders) match the conversion the layer's dataspace asks for, mean error 0.1 to 0.3
+  levels, at most 1. Before: about 60 levels off.
+  Speed, 1080p30 from the hardware decoders, H.264 / VP9 / VP8: 1786 / 1794 / 1798 of
+  1801 frames shown, 1 dropped each (before: 749 shown). GPU job per video frame 20 ms
+  with NV12 (27 ms with YV12, 70 ms before), GPU busy about 61 %, CPU about 1.7 cores.
+  Ten minutes of 1080p30 H.264: 19786 of 19801 shown, temperatures flat.
+  A Vulkan test of explicit layouts with plane offsets (single- and multi-planar, copies
+  and sampling) passes 150 of 150 cases; 26.3.1 with 0001 to 0004 passed 128.
+  Not solved: 720p60 (a GPU job of 20 ms against 16.7 ms: between half and all of the
+  frames shown, varying from run to run), 4K30 (decoder and CPU conversion reach 24
+  frames per second; composing a BT.2020 4K layer takes about 81 ms).
+  On the SwiftShader stack ANGLE converts with BT.601 narrow range whatever the
+  dataspace, so only BT.601 clips have the right colours there, and 1080p30 shows 132 of
+  1801 frames (the composition is on the CPU).
+
+Tried and of no use: moving the waits behind the texture samples in the compiler
+(pco_schedule) leaves the times unchanged (YV12 27.1 ms, NV12 19.6, RGBA 12.2). Only one
+variant was tried, every sample on drc0.
+
+Lost compute stores (2026-11-28): 0007
+--------------------------------------
+
+Since Mesa 26.2 ("pco: Add DMA ld/st caching support for ssbo/ubo operations") a store
+that is neither coherent nor volatile is issued WRITE_BACK on the cores with
+slc_mcu_cache_controls (GX6250, GX6650) and LAZY_WRITE_BACK on the others. Before, every
+store wrote through. On the GX6250 write-back stores lose data; the GX6650 was not
+tested. 0007 writes through on those two cores again. The precompiled usclib kernels are
+not affected either way: their stores carry no access qualifier and are written through.
+
+What was measured, with a compute shader that stores one word per invocation into a
+host-visible buffer, read back after vkQueueWaitIdle:
+  - It needs other GPU work: on an idle GPU nothing is lost. With Android's UI busy the
+    26.3.1 driver lost data in 29 of 500 and in 37 of 500 dispatches (two shaders).
+  - It does not depend on the non-blocking submit of 0001: those runs had it off.
+  - The data is lost, not late. The job's done fence has signalled before the read, and
+    the bad words read the same 0.7 s later.
+  - The unit lost is 32 bytes, the stores of one instance group (a row of 8 invocations
+    of an 8x8 workgroup), where two instance groups store to the two halves of one
+    64-byte line. With every 32 bytes in a line of its own, or with 8-byte stores, 0 of
+    100 processes lose data, against 17 of 100.
+  - It needs write-back: with PCO_DEBUG=no_dma_cache 0 of 80 processes lose data, against
+    27 of 80.
+  With 0007: 0 of 4464 dispatches before the install and 0 of 2400 on the installed
+  driver, against 115 of 1600 for the old one in the same run.
+
+Cost: store-bound compute is slower. 960x540 one-word stores go from 1.7 to 6.9 ms per
+dispatch, 8-byte stores from 1.9 to 8.5 ms, texelFetch and store from 3.3 to 10.4 ms.
+Whether Android's interface uses this path at all is not known. A scroll comparison was
+inconclusive (medians 13.6 and 17.7 ms, but the new build ran with cold shader caches).
+
+Open:
+  - LAZY_WRITE_BACK on the GX6250 measured fine (0 of 500 dispatches lost under load,
+    1.84 ms against 1.71 ms), but upstream says lazy write-back on these cores needs a
+    check that is not in place, so it is not used.
+  - Not reported upstream yet.

@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 08:59:17 -0600
+Subject: [PATCH 2/7] pvr: honour the plane offset of explicit DRM format
+ modifier layouts
+
+An image created with VkImageDrmFormatModifierExplicitCreateInfoEXT and a
+non-zero pPlaneLayouts[0].offset was created as if the offset were 0:
+pvr_pick_modifier() rejects the layout, but pvr_image_init() only checks
+the result with an assert, which a release build drops. The image is then
+bound at memoryOffset and reads the start of the memory.
+
+This is how zink imports YUV dma-bufs when the driver exposes no YUV
+format: EGL makes one image per plane (R8, or R8G8 for NV12 chroma) out of
+the same buffer, with the plane's dma-buf offset in the explicit layout.
+Every plane texture started at the luma plane, so Cb and Cr read luma
+bytes and video came out green and magenta.
+
+- Keep the plane 0 offset as pvr_image::memory_offset and bind the image
+  there: dev_addr includes it, so texture state, PBE and transfers address
+  the image as before.
+- Add it to the memory requirements and to the offsets that
+  vkGetImageSubresourceLayout2 returns (relative to the memory binding);
+  the internal subresource layout stays relative to dev_addr, which the
+  blit code adds it to.
+- Accept any offset the texture and PBE base addresses can express
+  (DWord), and return the error from vkCreateImage instead of asserting.
+- The PBE setup took the image address from the VMA, which is only the
+  same as dev_addr when the image starts on a page boundary: use dev_addr.
+- The memoryOffset alignment assert moves from pvr_bind_memory() to the
+  buffer and image bind callers, as the image itself can start inside a
+  page now.
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c |  2 +-
+ src/imagination/vulkan/pvr_device.c          | 31 +++++----
+ src/imagination/vulkan/pvr_image.c           | 72 +++++++++++++++++---
+ src/imagination/vulkan/pvr_image.h           | 16 ++++-
+ 4 files changed, 95 insertions(+), 26 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 773b0aa..1351457 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -1186,7 +1186,7 @@ static void pvr_setup_pbe_state(
+     * level?
+     */
+    surface_params.addr = PVR_DEV_ADDR_OFFSET(
+-      image->vma->dev_addr,
++      image->dev_addr,
+       plane->layer_size * view_index +
+          plane->mip_levels[iview->vk.base_mip_level].offset);
+ 
+diff --git a/src/imagination/vulkan/pvr_device.c b/src/imagination/vulkan/pvr_device.c
+index 7ba4fb8..80f44f2 100644
+--- a/src/imagination/vulkan/pvr_device.c
++++ b/src/imagination/vulkan/pvr_device.c
+@@ -524,17 +524,10 @@ VkResult pvr_bind_memory(struct pvr_device *device,
+    pvr_dev_addr_t dev_addr;
+    VkResult result;
+ 
+-   /* Valid usage:
+-    *
+-    *   "memoryOffset must be an integer multiple of the alignment member of
+-    *    the VkMemoryRequirements structure returned from a call to
+-    *    vkGetBufferMemoryRequirements with buffer"
+-    *
+-    *   "memoryOffset must be an integer multiple of the alignment member of
+-    *    the VkMemoryRequirements structure returned from a call to
+-    *    vkGetImageMemoryRequirements with image"
++   /* offset need not be aligned: an image can start inside a page of its
++    * memory (pvr_image::memory_offset). The memoryOffset valid usage is
++    * checked by the callers.
+     */
+-   assert(offset % alignment == 0);
+    assert(offset < mem->bo->size);
+ 
+    result = device->ws->ops->heap_alloc(device->heaps.general_heap,
+@@ -577,6 +570,14 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
+       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
+       VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
+ 
++      /* Valid usage:
++       *
++       *   "memoryOffset must be an integer multiple of the alignment member of
++       *    the VkMemoryRequirements structure returned from a call to
++       *    vkGetBufferMemoryRequirements with buffer"
++       */
++      assert(pBindInfos[i].memoryOffset % buffer->alignment == 0);
++
+       VkResult result = pvr_bind_memory(device,
+                                         mem,
+                                         pBindInfos[i].memoryOffset,
+@@ -1057,7 +1058,13 @@ void pvr_GetDeviceImageMemoryRequirements(
+    struct pvr_image image = { 0 };
+ 
+    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
+-   pvr_image_init(device, pInfo->pCreateInfo, &image);
++   if (pvr_image_init(device, pInfo->pCreateInfo, &image) != VK_SUCCESS) {
++      /* Not a valid image create info. */
++      pMemoryRequirements->memoryRequirements =
++         (VkMemoryRequirements){ 0 };
++      vk_image_finish(&image.vk);
++      return;
++   }
+ 
+    VkImageMemoryRequirementsInfo2 image_info = {
+       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+@@ -1112,7 +1119,7 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
+     */
+    pMemoryRequirements->memoryRequirements.alignment = image->alignment;
+    pMemoryRequirements->memoryRequirements.size =
+-      align64(image->total_size, image->alignment);
++      align64(image->memory_offset + image->total_size, image->alignment);
+    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
+ 
+    vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+index 654ba77..6e4e212 100644
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -198,7 +198,8 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
+    plane->size = plane->layer_size * image->vk.array_layers;
+ }
+ 
+-static void pvr_image_setup_mip_levels(struct pvr_image *image)
++static void pvr_image_setup_mip_levels(struct pvr_image *image,
++                                       const VkImageCreateInfo *pCreateInfo)
+ {
+    VkDeviceSize offset = 0;
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+@@ -210,9 +211,24 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
+    }
+ 
+    image->total_size = offset;
++
++   /* An explicit layout can put the image anywhere in its memory: bind it
++    * there (pvr_BindImageMemory2).
++    */
++   image->memory_offset = 0;
++   if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
++         vk_find_struct_const(
++            pCreateInfo->pNext,
++            IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++
++      if (explicit_mod)
++         image->memory_offset = explicit_mod->pPlaneLayouts[0].offset;
++   }
+ }
+ 
+ static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
++static unsigned get_memory_offset_align(void);
+ 
+ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+                                   unsigned pbe_stride_align,
+@@ -241,7 +257,8 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+              explicit_mod->drmFormatModifierPlaneCount == 1);
+       *modifier = explicit_mod->drmFormatModifier;
+ 
+-      if (explicit_mod->pPlaneLayouts[0].offset != 0)
++      /* The image is bound at this offset (pvr_image::memory_offset). */
++      if (explicit_mod->pPlaneLayouts[0].offset % get_memory_offset_align())
+          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+ 
+       if (explicit_mod->pPlaneLayouts[0].rowPitch %
+@@ -277,7 +294,11 @@ VkResult pvr_CreateImage(VkDevice _device,
+    if (!image)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   pvr_image_init(device, pCreateInfo, image);
++   VkResult result = pvr_image_init(device, pCreateInfo, image);
++   if (result != VK_SUCCESS) {
++      vk_image_destroy(&device->vk, pAllocator, &image->vk);
++      return vk_error(device, result);
++   }
+ 
+    *pImage = pvr_image_to_handle(image);
+ 
+@@ -298,9 +319,9 @@ void pvr_DestroyImage(VkDevice _device,
+    vk_image_destroy(&device->vk, pAllocator, &image->vk);
+ }
+ 
+-void pvr_image_init(struct pvr_device *device,
+-                    const VkImageCreateInfo *pCreateInfo,
+-                    struct pvr_image *image)
++VkResult pvr_image_init(struct pvr_device *device,
++                        const VkImageCreateInfo *pCreateInfo,
++                        struct pvr_image *image)
+ {
+    unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
+ 
+@@ -308,18 +329,24 @@ void pvr_image_init(struct pvr_device *device,
+    image->alignment = device->pdevice->ws->page_size;
+ 
+    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      /* A layout the driver cannot use has to fail vkCreateImage: an assert
++       * here is gone in a release build, and the image would be created
++       * with a layout other than the one the memory has.
++       */
+       VkResult res = pvr_pick_modifier(pCreateInfo,
+                                        pbe_stride_align,
+                                        &image->vk.drm_format_mod);
+       if (res != VK_SUCCESS)
+-         assert(res == VK_SUCCESS);
++         return res;
+ 
+       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+    }
+ 
+    pvr_image_init_memlayout(image);
+    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+-   pvr_image_setup_mip_levels(image);
++   pvr_image_setup_mip_levels(image, pCreateInfo);
++
++   return VK_SUCCESS;
+ }
+ 
+ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
+@@ -389,9 +416,19 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
+       }
+ #endif
+ 
++      /* Valid usage:
++       *
++       *   "memoryOffset must be an integer multiple of the alignment member of
++       *    the VkMemoryRequirements structure returned from a call to
++       *    vkGetImageMemoryRequirements with image"
++       *
++       * The image itself can start at an offset that is not (memory_offset).
++       */
++      assert(offset % image->alignment == 0);
++
+       result = pvr_bind_memory(device,
+                                mem,
+-                               offset,
++                               offset + image->memory_offset,
+                                image->total_size,
+                                image->alignment,
+                                &image->vma,
+@@ -438,6 +475,9 @@ void pvr_GetImageSubresourceLayout2(VkDevice device,
+    pvr_get_image_subresource_layout(image,
+                                     &pSubresource->imageSubresource,
+                                     &pLayout->subresourceLayout);
++
++   /* The application's offsets are relative to the memory binding. */
++   pLayout->subresourceLayout.offset += image->memory_offset;
+ }
+ 
+ void pvr_GetDeviceImageSubresourceLayout(
+@@ -449,7 +489,12 @@ void pvr_GetDeviceImageSubresourceLayout(
+    struct pvr_image image = { 0 };
+ 
+    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
+-   pvr_image_init(device, pInfo->pCreateInfo, &image);
++   if (pvr_image_init(device, pInfo->pCreateInfo, &image) != VK_SUCCESS) {
++      /* Not a valid image create info. */
++      pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
++      vk_image_finish(&image.vk);
++      return;
++   }
+ 
+    pvr_GetImageSubresourceLayout2(_device,
+                                   pvr_image_to_handle(&image),
+@@ -470,3 +515,10 @@ static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info)
+              ? 1
+              : ROGUE_PBESTATE_REG_WORD0_LINESTRIDE_UNIT_SIZE;
+ }
++
++/* What the texture and PBE base addresses can express. */
++static unsigned get_memory_offset_align(void)
++{
++   return MAX2(ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_TEXADDR_ALIGNMENT,
++               ROGUE_PBESTATE_STATE_WORD0_ADDRESS_LOW_ALIGNMENT);
++}
+diff --git a/src/imagination/vulkan/pvr_image.h b/src/imagination/vulkan/pvr_image.h
+index 45daa7b..693c226 100644
+--- a/src/imagination/vulkan/pvr_image.h
++++ b/src/imagination/vulkan/pvr_image.h
+@@ -64,6 +64,16 @@ struct pvr_image {
+    VkDeviceSize alignment;
+    VkDeviceSize total_size;
+ 
++   /* Where the image starts in the memory it is bound to, on top of the
++    * memoryOffset of the bind: the offset of plane 0 in an explicit DRM format
++    * modifier layout (an imported dma-buf plane that does not start at the
++    * beginning of the buffer, such as a chroma plane imported on its own).
++    * dev_addr includes it: plane and subresource offsets inside the driver
++    * are relative to dev_addr, the ones returned through the API are relative
++    * to the memory binding.
++    */
++   VkDeviceSize memory_offset;
++
+    uint8_t plane_count;
+    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+ };
+@@ -169,9 +179,9 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
+                                       const VkImageSubresource *subresource,
+                                       VkSubresourceLayout *layout);
+ 
+-void pvr_image_init(struct pvr_device *device,
+-                    const VkImageCreateInfo *pCreateInfo,
+-                    struct pvr_image *image);
++VkResult pvr_image_init(struct pvr_device *device,
++                        const VkImageCreateInfo *pCreateInfo,
++                        struct pvr_image *image);
+ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
+ 
+ #endif /* PVR_IMAGE_H */

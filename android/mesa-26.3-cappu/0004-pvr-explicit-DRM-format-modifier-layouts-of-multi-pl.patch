@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 09:11:30 -0600
+Subject: [PATCH 4/7] pvr: explicit DRM format modifier layouts of multi-planar
+ images
+
+The LINEAR modifier was reported with one memory plane for every format,
+multi-planar ones included, and pvr_pick_modifier() only asserted that the
+explicit layout had one plane. An application that passed a layout per
+plane got its planes laid out by the driver, and the physical extent read
+pPlaneLayouts[i] past the end of a one-plane layout.
+
+- Report a memory plane per format plane for LINEAR.
+- Require drmFormatModifierPlaneCount to match, every plane offset to be
+  one the texture state can address (DWord) and not before plane 0, and
+  return the layout error otherwise.
+- Take the plane offsets of a multi-planar image from the layout,
+  relative to plane 0 (which is the image's memory_offset). The texture
+  state of a YUV image has one stride that the hardware derives the plane
+  pitches from, so the row pitches have to be the ones the driver would
+  pick itself; others are rejected.
+---
+ src/imagination/vulkan/pvr_formats.c |  8 ++-
+ src/imagination/vulkan/pvr_image.c   | 88 ++++++++++++++++++++--------
+ 2 files changed, 68 insertions(+), 28 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_formats.c b/src/imagination/vulkan/pvr_formats.c
+index 770e573..64ff4cd 100644
+--- a/src/imagination/vulkan/pvr_formats.c
++++ b/src/imagination/vulkan/pvr_formats.c
+@@ -472,6 +472,10 @@ static void pvr_get_drm_format_modifier_properties_list(
+    VkDrmFormatModifierPropertiesListEXT *p = (void *)ext;
+    const VkFormatFeatureFlags2 linear_features =
+       pvr_get_image_format_features2(pdevice, vk_format, VK_IMAGE_TILING_LINEAR);
++   /* LINEAR keeps each plane of a multi-planar format in a plane of memory
++    * of its own.
++    */
++   const uint32_t plane_count = vk_format_get_plane_count(vk_format);
+ 
+    /* We support LINEAR only yet */
+    if (!linear_features) {
+@@ -487,7 +491,7 @@ static void pvr_get_drm_format_modifier_properties_list(
+ 
+       vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out, mp) {
+          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+-         mp->drmFormatModifierPlaneCount = 1;
++         mp->drmFormatModifierPlaneCount = plane_count;
+          mp->drmFormatModifierTilingFeatures =
+             vk_format_features2_to_features(linear_features);
+       }
+@@ -502,7 +506,7 @@ static void pvr_get_drm_format_modifier_properties_list(
+ 
+       vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out, mp) {
+          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+-         mp->drmFormatModifierPlaneCount = 1;
++         mp->drmFormatModifierPlaneCount = plane_count;
+          mp->drmFormatModifierTilingFeatures = linear_features;
+       }
+       break;
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+index 6e4e212..0586f1e 100644
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -98,7 +98,12 @@ static void pvr_image_plane_init_physical_extent(
+       plane->physical_extent.width =
+          align(plane->physical_extent.width, pbe_stride_align);
+ 
+-      if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      /* An explicit layout gives the row pitch of a single-plane image. The
++       * planes of a multi-planar one have to match the driver's own layout
++       * (pvr_image_setup_mip_levels()).
++       */
++      if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          image->plane_count == 1) {
+          const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
+             vk_find_struct_const(
+                pCreateInfo->pNext,
+@@ -198,13 +203,32 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
+    plane->size = plane->layer_size * image->vk.array_layers;
+ }
+ 
+-static void pvr_image_setup_mip_levels(struct pvr_image *image,
+-                                       const VkImageCreateInfo *pCreateInfo)
++static VkResult pvr_image_setup_mip_levels(
++   struct pvr_image *image,
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod)
+ {
+    VkDeviceSize offset = 0;
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       pvr_image_plane_setup_mip_levels(image, plane);
+ 
++      if (explicit_mod && image->plane_count > 1) {
++         const VkSubresourceLayout *layout = &explicit_mod->pPlaneLayouts[plane];
++
++         /* The texture state of a multi-planar image has one stride, which
++          * the hardware derives the planes' row pitches from: only the
++          * driver's own pitches can be sampled.
++          */
++         if (layout->rowPitch != image->planes[plane].mip_levels[0].pitch)
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++
++         /* Relative to plane 0 (pvr_pick_modifier() made sure it is first). */
++         image->planes[plane].offset =
++            layout->offset - explicit_mod->pPlaneLayouts[0].offset;
++         offset = MAX2(offset,
++                       image->planes[plane].offset + image->planes[plane].size);
++         continue;
++      }
++
+       offset = align(offset, image->alignment);
+       image->planes[plane].offset = offset;
+       offset += image->planes[plane].size;
+@@ -215,16 +239,9 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image,
+    /* An explicit layout can put the image anywhere in its memory: bind it
+     * there (pvr_BindImageMemory2).
+     */
+-   image->memory_offset = 0;
+-   if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+-      const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
+-         vk_find_struct_const(
+-            pCreateInfo->pNext,
+-            IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+-
+-      if (explicit_mod)
+-         image->memory_offset = explicit_mod->pPlaneLayouts[0].offset;
+-   }
++   image->memory_offset = explicit_mod ? explicit_mod->pPlaneLayouts[0].offset : 0;
++
++   return VK_SUCCESS;
+ }
+ 
+ static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
+@@ -252,23 +269,38 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+             *modifier = DRM_FORMAT_MOD_LINEAR;
+ 
+    if (explicit_mod) {
+-      const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
+-      assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
+-             explicit_mod->drmFormatModifierPlaneCount == 1);
++      const uint32_t plane_count = vk_format_get_plane_count(pCreateInfo->format);
++      const VkSubresourceLayout *layouts = explicit_mod->pPlaneLayouts;
++
++      assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR);
+       *modifier = explicit_mod->drmFormatModifier;
+ 
+-      /* The image is bound at this offset (pvr_image::memory_offset). */
+-      if (explicit_mod->pPlaneLayouts[0].offset % get_memory_offset_align())
++      /* LINEAR has a memory plane per format plane (see
++       * pvr_get_drm_format_modifier_properties_list()).
++       */
++      if (explicit_mod->drmFormatModifierPlaneCount != plane_count)
+          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+ 
+-      if (explicit_mod->pPlaneLayouts[0].rowPitch %
+-          (bpp * pbe_stride_align) != 0) {
+-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      /* The image is bound at the offset of plane 0
++       * (pvr_image::memory_offset), and the other planes are addressed from
++       * there.
++       */
++      for (uint32_t i = 0; i < plane_count; i++) {
++         if (layouts[i].offset % get_memory_offset_align() ||
++             layouts[i].offset < layouts[0].offset) {
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++         }
+       }
+ 
+-      if (explicit_mod->pPlaneLayouts[0].rowPitch <
+-          pCreateInfo->extent.width * bpp) {
+-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      /* Multi-planar row pitches: pvr_image_setup_mip_levels(). */
++      if (plane_count == 1) {
++         const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
++
++         if (layouts[0].rowPitch % (bpp * pbe_stride_align) != 0)
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++
++         if (layouts[0].rowPitch < pCreateInfo->extent.width * bpp)
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+       }
+    }
+ 
+@@ -324,6 +356,7 @@ VkResult pvr_image_init(struct pvr_device *device,
+                         struct pvr_image *image)
+ {
+    unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod = NULL;
+ 
+    image->plane_count = vk_format_get_plane_count(image->vk.format);
+    image->alignment = device->pdevice->ws->page_size;
+@@ -340,13 +373,16 @@ VkResult pvr_image_init(struct pvr_device *device,
+          return res;
+ 
+       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
++
++      explicit_mod = vk_find_struct_const(
++         pCreateInfo->pNext,
++         IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+    }
+ 
+    pvr_image_init_memlayout(image);
+    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+-   pvr_image_setup_mip_levels(image, pCreateInfo);
+ 
+-   return VK_SUCCESS;
++   return pvr_image_setup_mip_levels(image, explicit_mod);
+ }
+ 
+ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)

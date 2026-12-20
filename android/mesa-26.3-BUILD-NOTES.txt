@@ -1,7 +1,8 @@
 Mesa 26.3.1 for Android (aarch64), PowerVR Vulkan driver + zink, 2026-11-25
-(NOT what the tablet runs: one GPU page fault in its first half hour, not reproduced or
-explained yet, see the mipad3-dts README. Moved up from 26.1.6, whose recipe is in ../mesa-android/BUILD-NOTES.txt; the build
-directories here are separate, so the 26.1.6 libraries can be rebuilt as they were)
+(installed on 2026-11-26 after one GPU page fault in its first half hour, see the
+README; built from the patch series of item 6 since 2026-11-28. Moved up from 26.1.6,
+whose recipe is in mesa-BUILD-NOTES.txt; the build directories are separate, so the
+26.1.6 libraries can be rebuilt as they were)
 
 1. Host tools (need libclang-21-dev, libllvmspirvlib-21-dev, libclc-21-dev, llvm-21-dev;
    SPIRV-Tools libraries built from the Android tree's external/SPIRV-Tools into
@@ -9,16 +10,23 @@ directories here are separate, so the 26.1.6 libraries can be rebuilt as they we
      meson setup build-compiler --native-file native-llvm21.ini -Dprefix=$PWD/host-tools \
        -Dplatforms= -Dgallium-drivers= -Dvulkan-drivers= -Dllvm=enabled -Dmesa-clc=enabled \
        -Dinstall-mesa-clc=true -Dtools=imagination -Dprecomp-compiler=enabled \
-       -Dinstall-precomp-compiler=true ...          -> mesa_clc, vtn_bindgen2, pco_clc, pdsc_precomp
-     (PKG_CONFIG_PATH=../mesa-android/host-tools/lib/pkgconfig for the SPIRV-Tools built there)
-2. Cross build (android-aarch64.cross: the Android tree's clang 22 with the NDK r26
+       -Dinstall-precomp-compiler=true -Dbuildtype=release -Dstrip=true -Dglx=disabled \
+       -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+       -Dvideo-codecs=                  -> mesa_clc, vtn_bindgen2, pco_clc, pdsc_precomp
+     (native-llvm21.ini is two lines: "[binaries]" and
+     "llvm-config = '/usr/bin/llvm-config-21'". PKG_CONFIG_PATH names the
+     lib/pkgconfig of the host-tools directory that has the SPIRV-Tools.)
+2. Cross build (mesa-android-aarch64.cross: the Android tree's clang 22 with the NDK r26
    sysroot; NDK r26's own clang 17 rejects the constant struct initialisers in
    src/imagination/common/device_info):
-     PATH=host-tools/bin:$PATH meson setup build --cross-file android-aarch64.cross \
+     PATH=host-tools/bin:$PATH meson setup build --cross-file mesa-android-aarch64.cross \
        -Dplatforms=android -Dplatform-sdk-version=37 -Dandroid-stub=true -Dllvm=disabled \
        -Dmesa-clc=system -Dprecomp-compiler=system -Dgallium-drivers=zink \
        -Dvulkan-drivers=imagination -Degl=enabled -Dgles2=enabled -Dgbm=enabled \
-       -Dallow-fallback-for=libdrm ...
+       -Dallow-fallback-for=libdrm -Dprefix=/vendor -Dbuildtype=release -Dstrip=true \
+       -Dglvnd=disabled -Dgles1=disabled -Dopengl=true -Dglx=disabled -Dvideo-codecs= \
+       -Dgallium-va=disabled -Dimagination-srv=false -Dandroid-libbacktrace=disabled \
+       -Dandroid-libperfetto=disabled
      meson configure build -Dc_args/-Dcpp_args = -I<libdrm subproject> -I<...>/include/drm
        (the imagination targets do not get the fallback libdrm's include path)
      ninja -k 0      (only the libdrm man pages fail: no docutils)
@@ -33,7 +41,7 @@ directories here are separate, so the 26.1.6 libraries can be rebuilt as they we
    libgallium_dri.so, libEGL.so (-> egl/libEGL_mesa.so), libGLESv2.so (-> egl/libGLESv2_mesa.so),
    libgbm_mesa.so, dri_gbm.so.
 
-4. Source changes, pvr-android.patch (2026-11-25, the 26.1.6 patch merged onto 26.3.1), all
+4. Source changes, mesa-26.3-cappu/0001 (2026-11-25, the 26.1.6 patch merged onto 26.3.1), all
    in src/imagination/vulkan except two: src/util/os_misc.c (Android property names
    longer than 31 characters were cut off, and unprefixed ones ignored from API 33 on, so
    mesa.pvr.i.want.a.broken.vulkan.driver was never seen) and
@@ -69,3 +77,16 @@ directories here are separate, so the 26.1.6 libraries can be rebuilt as they we
    vkEnumeratePhysicalDevices returns zero devices and no message in a release build.
    mesa.zink.debug=rp turns on zink's render-pass tracking, which it has on by default
    for the tilers on its list (the open PowerVR driver is not on it).
+
+6. Since 2026-11-28 the source changes are seven commits on 26.3.1 (fec8830), exported
+   with git format-patch to mesa-26.3-cappu/. 0001 is the change of item 4; 0002 to
+   0006 are the
+   plane offsets of YUV dma-bufs and the checks around them (video in the GPU stack was
+   green and magenta); 0007 writes shader stores through on the GX6250 (write-back
+   stores lose data there). NOTES.txt in that directory has what each was for and what
+   was measured.
+   Build as in 2 (ninja rebuilds what changed), then copy the four libraries to
+   out-android/ and to device/xiaomi/cappu_ml/mesa-prebuilt/lib64/ under their installed
+   names. For the PowerVR driver alone the target is
+   src/imagination/vulkan/libvulkan_powervr_mesa.so (a plain "ninja" stops at the libdrm
+   man pages before it).
