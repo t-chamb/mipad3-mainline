@@ -1,14 +1,18 @@
 #!/bin/bash
 # On-tablet test sequence for the Mi Pad 3 sound card, lowest level first.
-# NOTHING IN HERE HAS BEEN RUN. Run one step at a time and read its output:
+# Written from the sources before the card first played, so the expectations in it are
+# predictions; what was measured is in the README ("The rest of the hardware", Audio).
+# Run one step at a time and read its output:
 #     ./audio-test.sh <step>          steps: see the list at the bottom (./audio-test.sh)
 #
-# Stage K (k0..k9) wants the NEW KERNEL (patches 0001-0004) under the OLD Android image:
+# Stage K (k0..k9) wants a kernel with the sound card (the machine driver mt8173-cappu
+# and nxp,tfa9891, both in the kernel branch) under an Android image from before it:
 # the old audio policy has no PCM device for the speaker, so the HAL asks for card 0
 # device 0 playback, which this card does not have, and leaves the card alone. Nothing
 # but these commands touches the mixer. Boot the kernel with "fastboot boot" (RAM only)
 # the first time: the command line has oops=panic.
-# Stage A (a1..a4) wants the Android image with patch 0005.
+# Stage A (a1..a4) wants the Android image with the card's audio policy (device tree,
+# audio/). The tones come from gen-tones.py.
 #
 # Speaker safety, for every step: the amplifiers run without their protection DSP.
 #   - only the supplied 1 kHz tones (never music, sweeps, noise or anything below 300 Hz),
@@ -195,7 +199,7 @@ k9)	echo "== k9: built-in microphone, 4 s of capture; speak or tap near the micr
 off)	echo "== off: amplifiers off, stop anything playing"
 	sh_ "pkill tinyplay; pkill tinycap; true"; amps_off; echo "  $(get 'Speaker Amp Switch' | tr '\n' ' ')"
 	;;
-a1)	echo "== a1: Android image with patch 0005, speakers still disabled (read only, plus whatever you play)"
+a1)	echo "== a1: Android image with the card's audio policy, speakers still disabled (read only, plus whatever you play)"
 	sh_ 'getprop persist.vendor.cappu.audio.speaker; logcat -d -s cappu-audio:* | tail -5; logcat -d | grep -E "proxy_open|AHAL_Stream|pcm_is_ready" | tail -10'
 	expect "property empty; 'cappu-audio: routes set, speaker amplifiers left off (...)'; no 'tinymix ... failed' lines"
 	fail "'init: Could not start service vendor.cappu-audio-setup ... no domain transition': the sepolicy part of 0005 is not in the image"

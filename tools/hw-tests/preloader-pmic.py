@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PMIC registers (through the MT8173 PMIC wrapper, WACS2) from the preloader's download
 protocol. usage: preloader-pmic.py [ADDR | ADDR=VALUE] ...   (16-bit, in order)"""
-import subprocess, sys, re, time
-T = '/mnt/aosp/tmp/work/hw/usb-role/diag/preloader-peek.py'
+import os, subprocess, sys, re, time
+T = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'preloader-peek.py')
 B = 0x1000d000; CMD, RDATA, VLDCLR = B + 0xa0, B + 0xa4, B + 0xa8
 def peek(*a):
     o = subprocess.run(['python3', '-I', '-u', T] + list(a), capture_output=True, text=True).stdout

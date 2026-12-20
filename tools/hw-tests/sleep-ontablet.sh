@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # Tablet side of the sleep tests (LineageOS 24 on the mainline kernel, as root).
 # Started detached by sleep-test.sh on the host; everything goes to $LOG, which the
-# host reads when the USB link is back. NOT RUN YET: written from the sources.
+# host reads when the USB link is back.
 #
 #   sleep-ontablet.sh pre                    state report + RTC alarm interrupt while awake
 #   sleep-ontablet.sh pmtest LEVEL           LEVEL = freezer | devices | platform (pm_test)
@@ -10,7 +10,7 @@
 #   sleep-ontablet.sh drain MINUTES [1cpu]   battery drain asleep, charger input off
 #
 # Needs in the kernel: CONFIG_PM_DEBUG (pm_test, pm_print_times, pm_debug_messages),
-# mtk_wdt.suspend_guard (kernel/0001), the mtu3 fix (kernel/0002).
+# mtk_wdt.suspend_guard and the mtu3 suspend fix (both in the kernel branch).
 #
 # Every stage that suspends arms a dead-man first: if the host has not created $OK
 # within DEADMAN seconds of awake time (time asleep does not count), the tablet

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Host side of the staged sleep tests for the Mi Pad 3 (LineageOS 24, mainline kernel).
-# NOT RUN YET. Written from the sources; every expectation below is a prediction.
+# Written from the sources before the first run, so every expectation below is a
+# prediction; what happened is in the README ("The rest of the hardware", Sleep).
 #
 #   sleep-test.sh STAGE [ARGS]      one stage; prints RESULT: PASS | FAIL | RESET | LOST
 #
@@ -20,7 +21,7 @@
 # A2 pmtest devices   Every driver's suspend and resume callbacks, no sleep. Expect rc 0.
 #                     Link: DROPS for about 6 s (mtu3 takes the pull-up off D+ in its
 #                     suspend callback) and re-enumerates. Failures: rc != 0 with the
-#                     driver in suspend_stats/last_failed_dev (without kernel/0002 it is
+#                     driver in suspend_stats/last_failed_dev (without the mtu3 fix it is
 #                     11271000.usb, errno -16, "ip sleep failed!!!"); a callback that hangs
 #                     ends in a DPM watchdog panic after 20 s or the hardware watchdog after
 #                     30 s, both a restart into LineageOS 24 with the log in pstore.

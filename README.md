@@ -2,9 +2,16 @@
 
 Bring-up notes and tools for running mainline Linux on the Mi Pad 3 (MediaTek MT8176,
 MT8173 family) from its stock bootloader. The kernel changes are in
-`github.com/t-chamb/linux`, branch `cappu-mainline` (v7.4-rc3 plus 16 commits).
+`github.com/t-chamb/linux`, branch `cappu-mainline` (v7.4-rc3 plus 108 commits). A second
+branch, `cappu-ashmem`, adds Android's ashmem driver to it; that one has only run in a
+virtual machine so far.
 
-## Status (2026-11-23)
+See also `github.com/Neur-alx/nura-xiaomi-cappu`, Nura Linux (with postmarketOS
+packaging) for the same tablet on v7.4-rc7. It has deep sleep through the SPM (Ryan
+Brue's driver) and a driver for the lens focus motor (DW9763), both missing here; its
+cameras run on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
+
+## Status (2026-11-29)
 
 | Area | State |
 |------|-------|
@@ -13,48 +20,109 @@ MT8173 family) from its stock bootloader. The kernel changes are in
 | Storage | eMMC, HS400 |
 | Console | LK's framebuffer until the display driver binds; USB serial gadget; pstore |
 | Display | mediatek-drm, dual-link DSI, 1536x2048 at 59.97 Hz, panel power (reset, bias at 5.6 V) and backlight; survives blanking and Android's display sleep |
-| GPU | PowerVR GX6250 with drm/imagination and Mesa's Vulkan driver; presents to the panel through VK_KHR_display at 60.3 frames per second. OpenGL ES 2.0 through zink: kmscube at 60 fps, glmark2 score 59 at 1536x2048 |
-| Power | bq24297 charger and bq27520 gauge; charges at about 1.4 A from a 3 A USB-C port |
-| Wi-Fi | BCM4356 over SDIO (brcmfmac). Under Android: on, scans both bands through wificond and wpa_supplicant; connecting not tried yet |
-| Touch | FT5426 multi-touch works under Android (taps, swipes); the three keys below the panel are mapped (Recents, Home, Back) and lit, not yet confirmed by hand |
+| GPU | PowerVR GX6250 with drm/imagination and Mesa's Vulkan driver; presents to the panel through VK_KHR_display at the panel's rate. OpenGL ES 2.0 through zink: kmscube at 60 fps, glmark2 score 59 at 1536x2048 |
+| Power | bq24297 charger and bq27520 gauge; charges at about 1.4 A from a 3 A USB-C port. Under Android a health HAL of the tablet's own keeps a battery that sags under load from shutting the system down |
+| Wi-Fi | BCM4356 over SDIO (brcmfmac). Under Android through wificond and wpa_supplicant: scans both bands, connects |
+| Touch | FT5426 multi-touch works under Android (taps, swipes); the three keys below the panel are mapped (Recents, Home, Back) and lit |
 | IOMMU | M4U with all six larbs; the display runs behind it from the first modeset |
-| Android | LineageOS 24 (Android 17), built from an own device tree, runs standalone from image files on the eMMC next to LineageOS 19.1 (or from images served over USB): home screen in about 100 s, usable by hand, all 4 GB of RAM, Google apps built in. Rendering on the GPU by default (zink on the PowerVR Vulkan driver, Mesa 26.3.1, OpenGL ES 3.1), or on ANGLE over SwiftShader (about half the speed) with `persist.vendor.cappu.gfx=sw` |
+| Android | LineageOS 24 (Android 17), built from an own device tree, runs standalone from image files on the eMMC next to LineageOS 19.1 (or from images served over USB): home screen in 75 to 100 s, usable by hand, all 4 GB of RAM, Google apps built in. Rendering on the GPU by default (zink on the PowerVR Vulkan driver, Mesa 26.3.1, OpenGL ES 3.1), or on ANGLE over SwiftShader (about half the speed) with `persist.vendor.cappu.gfx=sw` |
 | USB | serial and network gadget; the high-speed receive side cannot take long runs of 0xCC (see "a packet the tablet cannot receive"): a PHY termination setting and dm-crypt on the block devices keep it out of the way, cause open |
 | Bluetooth | BCM4356 over UART1 (hci_bcm, patch RAM from the stock blob); under Android the generic AIDL HAL on hci0's user channel: on, own address, scans. Pairing and profiles with audio not tried |
 | Audio | card "cappu": MT8173 AFE, RT5659, two TFA9891. Speakers and built-in microphone work (measured with a tone and the microphone), under Android through the generic AIDL HAL; the amplifiers have no speaker protection, so their level is capped. Headphones not tried |
 | Sleep | suspend-to-idle works and Android suspends by itself when told it may (`persist.vendor.cappu.sleep`); 172 mA asleep against about 370 mA awake with the panel off. Deep sleep (SPM) not tried |
 | USB host | works: the port changes role (xHCI, the charger's boost as VBUS, or the hub's own power), opt-in with `persist.vendor.cappu.usbhost=1`. Tried with a USB 2.0 hub that passes a charger's power through and a card reader with a 478 GiB exFAT card: found by itself after boot, mounted, battery charging meanwhile. Not tried: a bare stick or keyboard (the boost), unplugging while mounted |
-| Not yet | cameras (no mainline driver for the sensors or for the MT8173 sensor interface and capture path; see the section of 2026-11-26) |
+| Sensors | BMI160 accelerometer and gyroscope, AK09916 compass and CM3232 light sensor through IIO; under Android an AIDL sensors HAL of the tablet's own, with AOSP's fusion sensors on top |
+| Cameras | both work through new drivers: S5K3L8 (rear, up to 4208x3120) and S5K5E8 (front, 2592x1944) at 30 fps through the MT8173 sensor interface and CAMSV. Under Android through libcamera and its software ISP: preview, photos and video in the LineageOS camera app, slowly (preview about 15 fps in a dim room, recording 13 to 15 fps with the hardware encoder) |
+| Video | the MT8173 hardware codecs with the VPU firmware of linux-firmware: H.264 and VP9 decode up to 4K, VP8 decode (tried at 720p), H.264 and VP8 encode. Under Android as Codec2 components through v4l2_codec2, offered up to 1080p |
+| Lights | panel brightness from Android, notification and battery LED (KTD2026), the light of the keys |
+| Not yet | deep sleep (SPM) and cpuidle; headphones and Bluetooth pairing are untried; WebView pages stay blank (the fix, the ashmem kernel and a change to the vendor image, has not run on the tablet) |
 
 ## Layout
 
 | Path | What |
 |------|------|
-| `mt8176-xiaomi-cappu.dts` | working copy of the board device tree (ahead of the kernel branch) |
+| `mt8176-xiaomi-cappu.dts` | working copy of the board device tree; the kernel branch has the same file |
 | `cappu-spike.config` | kernel config fragment on top of the arm64 defconfig: the board and the bring-up aids |
 | `cappu-trim.config` | takes out what a Mi Pad 3 cannot use (other SoC families, PCI, SCSI, ...), to stay under LK's 28 MB |
 | `cappu-android.config` | what Android needs: Rust binder, dma-heaps, f2fs, zram, the netfilter set of AOSP's base fragment, userfaultfd, tracepoints for BPF |
-| `android/` | the LineageOS 24 device tree (`device/xiaomi/cappu_ml`), the minigbm patch, and the recipe for Mesa on Android |
+| `cappu-camera.config`, `cappu-sensors.config`, `cappu-vcodec.config` | one fragment each for the cameras, the IIO sensors and the video codecs |
+| `cappu-sleep.config` | the debug options used for the work on suspend |
+| `android/` | the LineageOS 24 device tree (`device/xiaomi/cappu_ml`), the changes to other projects of the Android tree (`source-patches/`), and the recipes and patches for Mesa on Android |
 | `panel-nt35523-sharp.md` | the panel, as the vendor driver describes it |
 | `lk-display-registers.txt`, `los-display-registers.txt` | display registers as LK hands them over, and under the stock kernel |
 | `i2c-devices.txt` | I2C devices bound under the stock kernel (bus-address, name, driver) |
 | `canary/` | bare-metal payloads used to find out what LK does before any kernel ran |
-| `tools/` | build, pack and test-loop scripts, and `cappu-helper.c`, the init and test helper of the boot image |
+| `tools/` | build, pack and test-loop scripts, and `cappu-helper.c`, the init and test helper of the boot image; `hw-tests/` has the scripts of the hardware tests |
 | `userspace/` | scripts that assemble the Vulkan userspace of the boot image from Alpine packages, and the triangle test |
 
-The scripts carry the paths of the machine they were written on (`/mnt/aosp/...`); treat
-them as a record of the method rather than as something to run unchanged. They take the
-tablet's serial number from `ANDROID_SERIAL`.
+The scripts carry the paths of the machine they were written on (`/mnt/aosp/...`,
+`/ssd/projects/...`); treat them as a record of the method rather than as something to
+run unchanged. They take the tablet's serial number from `ANDROID_SERIAL`.
+
+The kernel builds are numbered in these notes. The ones that are named:
+
+| Build | Commit | In the kernel repository |
+|---|---|---|
+| #107 | `ee58a1b573a9` | in `cappu-mainline` |
+| #108 | `cf6b4c7e8bac` | in `cappu-mainline` |
+| #111 | `72146b556ba4` | in `cappu-mainline` |
+| #117 | `e623b44c7025` | in `cappu-mainline`, five commits below its head; the last one that ran on the tablet |
+
+The five commits after #117 bring the board file and the config fragments of this
+repository into the branch, name the sources of the camera sensor drivers, tidy
+comments, and let a kernel for another platform link. They change nothing the tablet
+runs; the branch head itself has not been booted.
 
 ## Build and run, in short
 
-    make ARCH=arm64 defconfig cappu_spike.config       # in the kernel branch
-    tools/mkspike-bootimg.sh                            # kernel + DTB + initramfs as a boot image
-    tools/spike-loop.sh                                 # write it to recovery, boot it, run a session
+    tools/build-cappu.sh         # the kernel branch: arm64 defconfig plus the seven fragments
+    tools/mkspike-bootimg.sh     # kernel + DTB + initramfs as a boot image
+    tools/spike-loop.sh          # write it to recovery, boot it, run a session
+
+The board file and the fragments are in the kernel branch as well
+(`arch/arm64/boot/dts/mediatek/mt8176-xiaomi-cappu.dts` and
+`arch/arm64/configs/cappu_*.config`, merged in the order spike, trim, android, sleep,
+camera, sensors, vcodec); the copies here are the ones the scripts use.
+
+What the pack scripts take from outside this repository:
+
+- `cappu-helper`, built from `tools/cappu-helper.c` with
+  `aarch64-linux-gnu-gcc -static -O2 -Wall -D_GNU_SOURCE -o cappu-helper cappu-helper.c`;
+- a static aarch64 toybox: AOSP's `external/toybox` with `tools/toybox.config` as its
+  `.config`;
+- `mkbootimg.py` of an Android tree (`system/tools/mkbootimg`);
+- the GPU firmware `rogue_4.40.2.51_v1.fw` from
+  `gitlab.freedesktop.org/imagination/linux-firmware`, branch `powervr`;
+- the Wi-Fi firmware, its NVRAM file and the Bluetooth patch RAM of the stock system,
+  under the names `tools/mkspike-bootimg.sh` gives them.
 
 The image goes into the recovery partition (keep a copy of the original), and LK is asked
 for a one-off recovery boot with `fastboot oem reboot-recovery`. A kernel that fails
-falls back to the normal boot, and its console can be read from the next boot's pstore.
+falls back to the normal boot, and its console can be read from the next boot's pstore
+(LineageOS 19.1 with a boot image that reserves the same memory:
+`tools/los-boot-ramoops.py`).
+
+## LineageOS 24, in short
+
+1. A LineageOS 24 tree: `repo init -u https://github.com/LineageOS/android.git -b
+   lineage-24.0`, then `repo sync`.
+2. `android/device-xiaomi-cappu_ml/` goes to `device/xiaomi/cappu_ml/`.
+3. The changes to other projects, the six binaries this repository leaves out (Mesa
+   libraries and VPU firmware) and the Google apps: `android/source-patches/README`.
+4. Mesa is built outside the tree: `android/mesa-26.3-BUILD-NOTES.txt` with the series in
+   `android/mesa-26.3-cappu/`. (`android/mesa-BUILD-NOTES.txt` and
+   `android/mesa-pvr-android.patch` are the earlier 26.1.6, kept for the record.)
+5. Build with `out` inside the tree: `source build/envsetup.sh; lunch
+   lineage_cappu_ml-cp2a-userdebug; export LINEAGE_BUILD=cappu_ml; m`
+   (`tools/los24-build.sh`).
+6. The kernel as above, then the boot image: `CONF=tools/android-boot-local.conf
+   tools/mkandroid-bootimg.sh`.
+7. Install. The tablet keeps LineageOS 19.1, with an unencrypted ext4 userdata. The first
+   start is from images served over USB (`tools/android-host.sh` with
+   `tools/android-boot.conf`); from there `tools/android-install-local.sh` puts the
+   images into `/data/los24`. The boot image goes into the recovery partition, and
+   "restart to recovery" in LineageOS 19.1 or `fastboot oem reboot-recovery` starts it.
+   See "Out of LineageOS 24 without a host" and the section after it.
 
 The rest of this file is the notebook: findings in the order they were made. Sections
 near the top describe early plans; where a later section says otherwise, the later one
@@ -79,7 +147,7 @@ is right (for one thing, this LK has no `fastboot boot`).
 | Backlight LP8556 | i2c2 0x2c, enable GPIO103 | stock |
 | Panel bias TPS65132 | i2c2 0x3e, enables GPIO8/GPIO13 | stock lcm |
 | Fuel gauge / charger | bq27520 0x55; bq24297 0x6b, irq EINT105 falling | stock |
-| Sensors (i2c4) | ak09912 0x0c, cm3232 0x10, ktd2026 0x30, bmi160 0x68 (irq GPIO14), 3x tmp103 0x70-72 | stock + i2c list |
+| Sensors (i2c4) | ak09916 0x0c (stock says ak09912), cm3232 0x10, ktd2026 0x30, bmi160 0x68 (irq GPIO14, chip ID 0xd3), 3x tmp103 0x70-72 | stock + i2c list + chip ID registers |
 | Audio (i2c6) | rt5659 0x1b, tfa98xx 0x34/0x37 | stock |
 | USB-C | tusb320 at 0x47 (the stock tree says 0x60), irq GPIO88 | i2c list |
 | Hall sensors | GPIO116 cover (SW_LID); GPIO70 back, Xiaomi-only code 0x12 | stock gpio_keys |
@@ -96,6 +164,10 @@ bus number is N + 4.
   - DA9212 binding requires an interrupt; the stock board wires none (the driver runs
     without one).
   - `mmsys` assigned-clocks: comes from `mt8173.dtsi`, not this board.
+- Sensors (2026-11-27): the i2c4 nodes (`imu@68`, `magnetometer@c`, `led-controller@30`)
+  add no warning to `dtc` or `dt-validate`, which does check them (a bogus property and
+  `interrupt-names = "INT3"` are caught); every option of `cappu-sensors.config`
+  survives `olddefconfig` with and without `cappu-camera.config`.
 - Kernel (7.4-rc3 `c44104f36`, defconfig + `cappu-spike.config`): the Image is 26.6 MB
   against LK's 28 MB limit; its footprint ends at 0x41a80000.
   `spike/boot-spike.img` (11.8 MB) passes every LK check in the packer.
@@ -199,8 +271,9 @@ scanout as soon as it probes, which freezes the overlay. So stage 1 here keeps `
 - **Audio:** an RT5659 + TFA98xx machine driver.
 - **Smaller items:** TUSB320 role switching; KTD2026 LED channels.
 - **GPU:** `powervr.exp_hw_support=1` and firmware `rogue_4.40.2.51_v1.fw` from
-  `../firmware/`. The suez tree also has `385943d589d6` drm/imagination: wait for the
-  firmware's interrupts before stopping it.
+  `gitlab.freedesktop.org/imagination/linux-firmware` (branch `powervr`). The suez tree
+  also has `385943d589d6` drm/imagination: wait for the firmware's interrupts before
+  stopping it.
 
 ## First boot results (2026-11-21)
 
@@ -395,8 +468,7 @@ fixed MT8173 path:
 
     OVL0 -> COLOR0 -> AAL -> OD -> RDMA0 -> UFOE (left/right mode) -> SPLIT1 -> DSI0 + DSI1
 
-Kernel changes (working tree; a copy is in `patches/display-dual-dsi-wip.diff` and
-`patches/panel-novatek-nt35523.c`):
+Kernel changes (in the kernel branch since):
 
 - `mtk-mmsys`: `DDP_COMPONENT_SPLIT0/1`, MT8173 routes UFOE -> SPLIT1 -> DSI0/DSI1.
 - `mtk_ddp_comp`: a SPLIT component (clock, enable); UFOE left/right mode when the
@@ -1041,7 +1113,8 @@ only as long as nobody reset the panel.
 on I2C, and when it wakes its two voltage registers are back at 0x0a (5.0 V). While
 either enable is high they hold. The mainline regulator driver programs the voltage
 once, so every panel power cycle after the first ran at 5.0 V. It now writes the
-voltage again after raising an enable (`patches/linux-uncommitted.diff`). The chip
+voltage again after raising an enable (`regulator: tps65132: write the voltage again
+after enabling an output`). The chip
 does not acknowledge straight after the edge, less so the longer it was off: a write
 with no delay worked after 0.5 s of blanking in the spike and failed with -ENXIO after
 5 s under Android, which took the panel down with it. The write is retried for up to
@@ -1074,7 +1147,7 @@ value goes back. Two things stood between the prebuilt libraries and a first fra
   the extension: a call through a null pointer in
   `zink_screen_export_dmabuf_semaphore`, in SurfaceFlinger's first frame. The
   extension comes from Mesa's common runtime and works on the driver's sync objects;
-  `android/mesa-pvr-external-semaphore-fd.patch` enables it.
+  `android/mesa-pvr-android.patch` enables it (upstream since Mesa 26.2).
 
 `userspace/tests/android/vk_enum.c` lists what the system's Vulkan loader hands out and
 was enough to find the first; the second came from the tombstone.
@@ -1217,7 +1290,8 @@ come on.
   outside the display, always at y = 2108 and x = 90, 270 or 450 (the stock driver
   compares for exactly these values and sends MENU, HOME, BACK). The kernel has had a
   generic description for this since 6.13, a `touch-overlay` node with one segment per
-  button, but edt-ft5x06 did not use it. It does now (`patches/linux-uncommitted.diff`):
+  button, but edt-ft5x06 did not use it. It does now (`Input: edt-ft5x06 - support
+  buttons described as a touch overlay`):
   contacts go through `touch_overlay_process_contact()` first, a lift-off in a slot
   that is not a touch leaves the slot alone, and the driver counts frames, which is
   how the overlay code tells a held button from a released one. The board file maps
@@ -1448,11 +1522,10 @@ LineageOS 19.1 has not been tried.
 
 ### The rest of the hardware (2026-11-26, afternoon)
 
-Five things at once, each prepared from the vendor tree by a separate pass and then
-integrated and tried on the tablet one at a time. The preparation of each (facts with
-file and line, patches, test plans) is not in this repository; what was applied is in
-the device tree, the config fragments, `tools/cappu-helper.c`, the kernel branch and
-`android/device-xiaomi-cappu_ml/`.
+Several things, each worked out from the vendor tree first and then tried on the tablet
+one at a time. What was applied is in the device tree, the config fragments,
+`tools/cappu-helper.c`, the kernel branch and `android/device-xiaomi-cappu_ml/`; the
+test scripts are in `tools/hw-tests/`.
 
 **Bluetooth.** The node was there since the first DTS; missing were the UART1 pin mux
 (GPIO96-99, RTS/CTS wired), `CONFIG_BT`/`BT_HCIUART` built in, and the patch RAM in the
@@ -1595,6 +1668,13 @@ a clean check), so the volume was "unmountable"; the limit is 300 s here
 (`android/source-patches/system-vold-fsck-timeout.diff`, a patch to system/vold). With
 `android.hardware.usb.host` the volume shows up in the Files app, not under /storage.
 
+**Cameras.** S5K3L8 (rear, 4 lanes) and S5K5E8 (front), i2c3, MCLK from the sensor
+interface. Mainline has no driver for either sensor and nothing for the MT8173 sensor
+interface, CAMSV or ISP; on the stock system the sensor interface and the ISP are set
+up from closed user space. A raw frame from one sensor is about 4000 lines of new
+kernel code, most of it reverse engineering. Not started at this point; see "Cameras"
+below.
+
 ### A watchdog reset that did not come back (2026-11-26)
 
 After the hang above the tablet restarted and then looped: the preloader on USB every
@@ -1628,7 +1708,7 @@ stopping the process that feeds the watchdog:
 | 0x7f (put back for the test, `lk_dump=1`) | the loop: preloader at +32, +71, +110 s |
 
 The way out of the loop, should it ever be needed again: the preloader's download
-protocol answers on this tablet (`tools/hw-tests/preloader-peek.py`: start sequence,
+protocol answers on this tablet (`tools/preloader-peek.py`: start sequence,
 read32, write32), and a read outside the peripheral range makes the preloader reset
 by software (status 2). The boot ROM's download mode shows for about 30 s (0e8d:0003)
 and the start after it is a normal one. `tools/exit-test.sh` does that by itself when
@@ -1645,11 +1725,58 @@ Left over from that evening:
 - A read of a USB MAC register with the port's MAC in reset hangs the whole SoC:
   mainline has no bus-timeout tracker here.
 
-**Cameras.** S5K3L8 (rear, 4 lanes) and S5K5E8 (front), i2c3, MCLK from the sensor
-interface. Mainline has no driver for either sensor and nothing for the MT8173 sensor
-interface, CAMSV or ISP; on the stock system the sensor interface and the ISP are set
-up from closed user space. A raw frame from one sensor is about 4000 lines of new
-kernel code, most of it reverse engineering. Not started.
+### Sensors (2026-11-27)
+
+Accelerometer, gyroscope (BMI160), magnetometer (AK09916) and ambient light (CM3232),
+built in (`cappu-sensors.config`), with an AIDL sensors HAL of the tablet's own in
+`android/device-xiaomi-cappu_ml/sensors` that polls the IIO devices through sysfs. First
+tried with the drivers loaded as modules into the running kernel. Since kernel #101 they
+are built in and the HAL runs on the tablet: six sensors and AOSP's fusion sensors on
+top, gravity with the right sign and a magnetic field of the right size.
+
+- **Mount matrices.** Stock applies them in two places. The accelerometer and the
+  gyroscope are turned by the stock kernel (`cust_accel`/`cust_gyro` direction 5,
+  hwmsen_helper.c `out[map[i]] = sign[i] * raw[i]`): x' = Y, y' = X, z' = -Z. The
+  compass is turned by the stock HAL: `sensors.mt8173.so` offers Bosch's sensor list
+  (bstSensorList; MTK's own MagneticSensor is built but never listed), whose sensord
+  reads the AK's raw "rawdata" and applies `hw_remap_sensor_data` with g_place_m = 7
+  (swap, then negate all three): x' = -HY, y' = -HX, z' = -HZ. `cust_mag` direction 6
+  is never used. Both are proper rotations; the frame is Android's portrait natural
+  orientation (`wm size` 1536x2048, rotation 0).
+- **The parts are not what stock calls them.** The compass answers WIA2 = 0x09, an
+  AK09916; its "ASA" registers read 0xff, which the ak8975 driver turned into a scale of
+  0.2244 uT/LSB instead of the AK09916's fixed 0.15 (at rest: 347 LSB, 52 uT with
+  0.15). The device tree now says `asahi-kasei,ak09916`, and the kernel needs the ak8975
+  change that keeps the AK09916 off the fuse ROM (`iio: magnetometer: ak8975: AK09916 has
+  no fuse ROM`). The IMU's CHIP_ID is 0xd3: a BMI120 to mainline, a BMI160 "C3" to
+  Bosch's stock driver; the driver takes either.
+- **BMI160 accelerometer below 12.5 Hz.** The driver offers 0.78125 to 12.5 Hz but
+  never sets undersampling (acc_us); set through sysfs, 6.25 Hz and below froze the
+  data. The HAL never picks a rate below 12.5 Hz.
+- **Noise at rest** (400 samples, the tablet flat): gyroscope variance 0.7e-6 to
+  1.3e-6 (rad/s)^2 per axis, bias 0.4 degree/s per axis; accelerometer variance 1e-4
+  to 3.5e-4 (m/s^2)^2. Reads through sysfs take about 0.25 ms per BMI160 axis and 12 ms
+  per AK axis (the driver measures for every read), hence the HAL's floors of 200 Hz
+  and 20 Hz.
+- **Calibration** (CDD 7.3.4 and 7.3.2): gyroscope bias from five seconds of
+  stillness (variance of gyroscope and accelerometer, gravity not drifting), the
+  magnetometer's hard-iron offset from a sphere fitted to readings spread over many
+  orientations, both kept in `/data/vendor/sensors/calibration`; uncalibrated
+  gyroscope and magnetic field sensors report the bias beside the reading. The file is
+  written at most every 10 s, and once more when init's SIGTERM at shutdown comes, so
+  the last estimate survives a reboot. Unit tests of the polling, both estimators and
+  the store ran on the host (ASan, UBSan, TSan).
+- The KTD2026 LED node is used by the light HAL, see "Brightness and lights" below.
+
+### CPU idle states (2026-11-27, read but not tried)
+
+The board file has no idle states, and plain PSCI cpuidle would most likely hang the
+tablet. The stock BL31 takes CPU_SUSPEND to a power-down state, runs its suspend path and
+leaves the core in WFI with its power domain on. The stock kernel only makes that call
+after loading an SPM program that cuts and restores the core's power. The Fire HD 10
+port, on the same generation of vendor firmware, tried it: nothing wakes such a core
+again, and the port disables the state. Idle states here wait for the SPM work, with deep
+sleep.
 
 ### One umount that takes the data partition away (2026-11-25)
 
@@ -1717,7 +1844,7 @@ framework, and then 2 hours 15 minutes and 483 rounds of `android-ui-stress.sh` 
 libraries bind-mounted over the installed ones, no recovery and no hang. The fault is
 not explained. `hwr-watch.sh` writes down the process should it happen again, and the
 way back is one vendor image: the 26.1.6 libraries, `init.cappu.rc` and the image built
-from them are in `/mnt/aosp/mainline/mesa-android/prebuilt-26.1.6-installed`.
+from them are kept beside the Mesa build.
 
 26.1.6 with the non-blocking submit on the fixed kernel, for comparison: 18.7 hours and
 3918 rounds of the same without a hang, a stall, a recovery or a restart.
@@ -1737,6 +1864,182 @@ The time until the frame is on the panel is 50 ms either way: with the non-block
 submit the wait moves from the application to the queue. On 26.1.6 it ran 90 minutes and
 310 rounds of `android-ui-stress.sh` on the fixed kernel without a hang and without a
 GPU recovery.
+
+### Cameras (2026-11-26 to 2026-11-27)
+
+Both cameras work on mainline, through drivers written for this: the Samsung S5K3L8
+(rear) and S5K5E8 (front), the MT8173 sensor interface (seninf) with its CSI-2 receiver
+and analog PHY, and CAMSV as the capture unit. They are in the kernel branch (`phy:
+mediatek: add the MT8173 MIPI CSI-2 receiver analog PHY` and the three commits after
+it); `cappu-camera.config` builds them in.
+
+- **The path.** Sensor, CSI-2 receiver (NCSI2), seninf mux, CAMSV, memory. The stock
+  system runs the sensors into pass 1 of the ISP, which closed user space sets up.
+  CAMSV is the plain capture unit beside it, and a driver for the MT8365's has been
+  posted upstream (in the ISP 3.0 series) to model one on. The register programming
+  comes from the stock camera HAL libraries and the GPL ISP driver.
+- **Two stock values keep CAMSV's DMA from writing anything.** The stock HAL never runs
+  CAMSV on this SoC, so its values for it were never tried: FB_NUM 0 makes the unit drop
+  every frame, and its IMGO_SV_CON leaves MAX_BURST_LEN [31:28] at 0, with which the DMA
+  issues nothing. The driver gives the DMA one buffer credit per frame and a burst of 8.
+- **Formats.** The 10-bit samples arrive in bits [13:4] of a 16-bit word, so the video
+  node offers 14-bit Bayer; the black level is 64. Above a certain pixel rate the sensor
+  interface hands the capture unit two pixels per clock, and the driver decides that by
+  the stock HAL's rule.
+- **Modes.** S5K3L8 at 2048x1536 and 4208x3120, S5K5E8 at 2592x1944, all at 30 frames
+  per second, and both sensors at once. The sensors' colour bars come out right.
+- The device tree gives the rear sensor a rotation of 270 degrees and the front one 90.
+
+Under Android the cameras run through libcamera: its simple pipeline handler with the
+software ISP, and its Android HAL, built with Soong for the vendor partition. That took
+44 commits on top of libcamera (`android/source-patches/hardware-libcamera.diff`):
+14-bit Bayer input and NV12 output for the software ISP, the properties of the two
+sensors, buffers from gralloc, streams produced by scaling when the camera has too few,
+and a number of fixes to the HAL's handling of requests and fences. The camera service
+sees two cameras of hardware level LIMITED. In the LineageOS camera app both give a
+preview, photos and video. The camera VTS passes 44 of 46 cases (the two failures are in
+LineageOS's AIDL wrapper around the provider, not in the HAL). Of CTS, CameraDeviceTest
+passes 26 of 26 and StaticMetadataTest 6 of 7 (testHwSupportedLevel fails on the rear
+camera).
+
+It is slow. The software ISP debayers on the CPU and the provider keeps three cores and
+more busy. The preview ran at about 15 frames per second, measured in a dim room where
+the exposure time sets the rate (with the sensors' test patterns the streams run at 21 to
+30). A recording ran at 5 to 9 frames per second with the software encoder and runs at
+13 to 15 with the hardware H.264 encoder (a ten-minute recording: 14.7, with the A72
+cores throttled most of the time). The ISP hardware is not used at all.
+
+### Hardware video: the VPU, the decoder, the encoders, the MDP (2026-11-27 to 2026-11-28)
+
+Mainline has the drivers (mtk-vpu, mtk-vcodec, mtk-mdp), written for the MT8173
+Chromebooks. On this tablet none of them worked at first. `cappu-vcodec.config` builds
+them in; the firmware is `mediatek/mt8173/vpu_d.bin` and `vpu_p.bin` of linux-firmware
+(version 1.2.0), which this repository does not carry.
+
+- **"wait vpu initialization timeout".** The VPU's TCM is an SRAM that the system power
+  manager powers, one bit per 32 KB bank in MD32_SRAM_CON (SPM 0x2c8). The Chromebooks'
+  firmware leaves it on; this bootloader leaves all four banks off (the register reads
+  0xfff). Writes to the TCM are lost, reads return zero, the firmware download
+  "succeeds" and the VPU runs through zeros. The stock kernel clears the bits when its
+  MD32 driver probes; mtk-vpu now does the same through the SCPSYS syscon.
+- **The MDP completes its jobs and writes nothing.** The firmware runs every job on the
+  second pipe (RDMA1, RSZ2, WROT1), whose DMA engines sit behind SMI larb4, and mtk-mdp
+  powers only the larb of the MDP device itself, larb0. RDMA1 waits for the SMI for
+  ever, the firmware gives up after half a second and reports success. With larb4
+  powered the same jobs take 10 to 20 ms and the output is right.
+- **A late reply taken for the next one.** When a message to the VPU timed out, its late
+  reply satisfied the wait of the next message on the same IPI id, and the MDP then
+  dereferenced a NULL pointer (a kernel panic on 2026-11-27). mtk-vpu now keeps the
+  state of each id and drops a reply that is owed to a sender that gave up.
+- **H.264 access units.** The firmware handles one NAL unit, or the slices of one
+  picture, per call, and ChromeOS fed it that way. Android's v4l2_codec2 queues whole
+  access units, as the stateful decoder interface documents. The driver now splits the
+  buffer and passes the firmware each SPS and PPS on its own, then the slices of the
+  picture together.
+- Further decoder fixes: drain and end of stream, resolution changes, VP9 super frames
+  from cached DMABUFs (2 of 110 frames came out right before), the wait for a key frame
+  after a flush, `data_offset`, and room behind a bitstream for the hardware's reader,
+  which reads past the end. Encoders: `data_offset` and `bytesperline` of the input, the
+  end of a drain, and portrait frames for H.264, which took landscape sizes only.
+
+On the fixed kernel the decoder is bit-exact against FFmpeg for H.264 (Baseline, Main,
+High) and VP9 up to 4K and for VP8 at 720p: 161 runs, 18,089 frames. Both encoders work
+up to 1920x1088, H.264 in portrait as well (1088x1920).
+
+The decoder writes MT21C, MediaTek's compressed frame format, which only the MDP and a
+CPU converter can read. Under Android the converter is `libmt21c`
+(`android/device-xiaomi-cappu_ml/mt21c`), a C port of Chromium's MT21 decompressor with
+two fixes that upstream lacks (raw chroma half-blocks, and the sign of large values in
+the Neon path). v4l2_codec2 with 23 patches (`android/source-patches/external-v4l2_codec2/`)
+offers `c2.v4l2.avc.decoder`, `c2.v4l2.vp8.decoder`, `c2.v4l2.vp9.decoder`,
+`c2.v4l2.avc.encoder` and `c2.v4l2.vp8.encoder` through the AIDL Codec2 service. 79 of 82
+runs of a test corpus through MediaCodec are bit-exact; the three misses are odd picture
+sizes in byte-buffer mode, which the software decoders miss too. The hardware VP8 codecs
+are ranked behind libvpx. The codec list offers decoding up to 1920x1920: 4K decodes but
+does not keep up (about 24 frames per second).
+
+### Brightness and lights (2026-11-27)
+
+The brightness slider did nothing: the composer was refused the backlight (a TI LP8556
+on i2c2), and drm_hwcomposer could not tell what scale a backlight has whose driver
+reports none. The composer now has access, and a property tells it the scale
+(`android/source-patches/external-drm_hwcomposer.diff`). The notification and battery
+light is the KTD2026 through LineageOS's light HAL, which needed the brightness set
+before the timer trigger (`android/source-patches/hardware-lineage-interfaces.diff`); the
+light of the keys is
+a GPIO LED.
+
+### Video through the GPU stack, and GPU faults when an app is killed (2026-11-28)
+
+Status at the end of 2026-11-28.
+
+- Installed: kernel #117 (`7.4.0-rc3-ge623b44c7025`) and the vendor image of 15:59
+  (Mesa 26.3.1 with `android/mesa-26.3-cappu/0001-0006`; 0007 followed at 22:14, see the
+  next section). GPU stack by default.
+- Video in the GPU stack: right colours for every decoder (scored against the layer's
+  dataspace: 54 of 54 in-gamut cases, mean error 0.2), 1080p30 at full rate (1785-1799 of
+  1801 frames), hardware decoders writing NV12. `debug.sf.treat_170m_as_sRGB=1` is on
+  (Pixel's setting; SDR mid-tones slightly darker); `setprop
+  persist.vendor.cappu.sdr_video_convert 1` and a reboot turn it off. Still short: 720p60
+  (3260 of 3601 frames shown in one run, down to half in others), 4K composition (81 ms
+  per frame).
+- The kernel can be rolled back on its own again: `cappu-venc-probe` asks the H.264
+  encoder at boot whether it takes portrait frames, and init picks
+  `media_codecs_portrait.xml` or `media_codecs.xml`. Tested on #108 with this vendor
+  image.
+- GPU recoveries when an app is killed while it draws (the unexplained fault of
+  2026-11-25 above): the kernel unmapped a dying process's GPU address space under its
+  running jobs. 140 of 200 force-stops of a scrolling Settings caused a recovery before,
+  none of 250 with `drm/imagination: let a closing file's jobs finish before unmapping
+  their VM` (in #117). Mesa was not involved.
+- Open: a compute shader's store is lost in 0.2 % of runs of a test program (taken for
+  a race with the non-blocking submit, `mesa.pvr.async.submit`, at this point; the next
+  section has the cause); WebView pages stay blank
+  (no ashmem on the mainline kernel, the renderer cannot use memfd shared memory); the
+  camera preview crashes SurfaceFlinger on the SwiftShader stack (format 34; it did before
+  these changes too); 1080p30 on the SwiftShader stack starves System UI; rendering into a plane
+  view of a multi-planar image locks up the GPU (unused path).
+- Long soak on this image: 2 hours 16 minutes, 487 rounds of
+  `android-ui-stress.sh` (18:11-20:27): no GPU recovery (`hwr` counter 0 throughout),
+  SurfaceFlinger and system_server never restarted, no stall or hang capture.
+
+### Shared memory (ashmem), lost compute stores, and a battery that shut Android down (2026-11-29)
+
+Status on 2026-11-29.
+
+- Kernel branch `cappu-ashmem` (`cappu-mainline` plus six commits; built as #121): the
+  Android common kernel's C ashmem driver,
+  plus fixes for 7.4's mmap rules. 7.4 refuses an mmap hook that clears VM_MAYWRITE on a
+  page-backed mapping. ashmem needs that for read-only regions (every app maps
+  system_server's ApplicationSharedMemory read-only), so mm/vma.c gets a local exception
+  for a shared mapping whose hook put a shmem file of its own in place. Private mappings
+  are now copy-on-write (they faulted with SIGBUS), and the backing file has one mmap hook,
+  not two (a WARN). Tested in an x86_64 KVM guest built from the same tree: the unfixed
+  driver shows each problem, the fixed one passes the unit test with no kernel warning.
+  Built, not flashed yet. `CONFIG_ASHMEM=y` is in `cappu-android.config`; it has no
+  effect on `cappu-mainline`, which lacks the driver.
+- The vendor side is not done: the device tree sets `sys.use_memfd=true` for every
+  kernel, and would have to keep it only where the kernel has no ashmem. That ashmem is
+  what the blank WebView pages lack is the reading of the logs, not yet shown on the
+  tablet.
+- Mesa 0007 (installed since 2026-11-28 22:14): shader stores write through again on the
+  GX6250. Write-back stores lose 32-byte segments when other processes' fragment work
+  runs. That, not the non-blocking submit, was the lost store of the list above
+  (`android/mesa-26.3-cappu/NOTES.txt`).
+- Battery: at low charge, LineageOS 24 on mainline turned itself off, even while
+  charging (`shutdown,battery`), 30 s into a boot at 18 to 24 % and once while idle.
+  Android 17 shuts down as soon as the health HAL reports the capacity level CRITICAL,
+  charger or not. A boot draws 1.0 to 1.5 A, more than a PC's 500 mA port gives; the
+  battery sags to about 3.44 V and the bq27520 raises its SOC1 and SOCF flags for some
+  seconds while its state of charge stays at 18 %. Mainline's bq27xxx driver reports
+  SOCF as capacity level Critical and either flag as health Dead. The stock system never
+  read those flags and shut down at 0 %.
+- The fix is a health HAL of the tablet's own (`android/device-xiaomi-cappu_ml/health`):
+  AOSP's default service with one override, Critical becomes Low and Dead becomes Good
+  while the level is above 0. With it a boot at 19 % stayed up through Critical and Dead
+  from the kernel, and a load test at 18 % through 50 s of them. The shutdown at 0 % is not tried.
+- LK's fastboot does not charge the battery (two and a half hours at 18 % without a
+  change). A tablet that is low is charged from LineageOS 19.1.
 
 ### The control channel must survive its own changes (second lesson of 2026-11-22)
 
