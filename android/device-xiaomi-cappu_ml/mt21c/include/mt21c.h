@@ -5,8 +5,8 @@
  *
  * Copyright 2023 The Chromium Authors (decompression algorithm, from
  *   media/gpu/v4l2/mt21/mt21_decompressor.h)
- * Copyright (C) 2026 The LineageOS Project (this interface; modified from the
- *   upstream file, see the change list in src/mt21c.c)
+ * This interface is modified from the upstream file; see the change list in
+ *   src/mt21c.c.
  * Use of this source code is governed by a BSD-style license that can be
  * found in the LICENSE file.
  *

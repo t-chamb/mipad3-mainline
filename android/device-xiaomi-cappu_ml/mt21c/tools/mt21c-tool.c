@@ -31,7 +31,6 @@
 // that holds both planes. The plane length defaults to the file size (or to
 // the bytes after OFFSET up to --y-len/--uv-len).
 //
-// Copyright (C) 2026 The LineageOS Project
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 

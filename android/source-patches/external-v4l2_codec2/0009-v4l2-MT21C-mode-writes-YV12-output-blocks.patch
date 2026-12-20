@@ -56,10 +56,10 @@ index e3247db..624ef40 100644
              const ui::Size& size, HalPixelFormat pixelFormat, size_t numOutputBuffers,
              uint64_t extraUsage)>;
 diff --git a/v4l2/Mt21Converter.cpp b/v4l2/Mt21Converter.cpp
-index f49411b..685d196 100644
+index 24e70ae..a65003b 100644
 --- a/v4l2/Mt21Converter.cpp
 +++ b/v4l2/Mt21Converter.cpp
-@@ -143,11 +143,27 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
+@@ -142,11 +142,27 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
      uint8_t* const* data = view.data();
      const C2PlaneInfo& yInfo = layout.planes[C2PlanarLayout::PLANE_Y];
      const C2PlaneInfo& uInfo = layout.planes[C2PlanarLayout::PLANE_U];
@@ -92,7 +92,7 @@ index f49411b..685d196 100644
          return false;
      }
  
-@@ -155,8 +171,6 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
+@@ -154,8 +170,6 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
      // rectangle (the visible rectangle normally starts at 0,0).
      const unsigned width = std::min<unsigned>(mVisibleRect.right, view.width());
      const unsigned height = std::min<unsigned>(mVisibleRect.bottom, view.height());

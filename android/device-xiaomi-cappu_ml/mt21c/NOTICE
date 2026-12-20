@@ -10,8 +10,7 @@ upstream files are in upstream/. Exact upstream revisions are in UPSTREAM.
 
 Both upstream projects are distributed under the BSD-style licence reproduced in
 LICENSE (Chromium) and upstream/LICENSE.chromiumos (ChromiumOS drm-tests); this
-port is distributed under the same terms. Changes and new files are
-Copyright (C) 2026 The LineageOS Project.
+port, with its changes and new files, is distributed under the same terms.
 
 Files derived from upstream are marked "MODIFIED FILE" at the top, with the list of
 changes. The algorithm and the scalar and Neon code of src/mt21c_util.h are

@@ -21,13 +21,13 @@ Change-Id: Ib48f59f8dae61df9d4be9d0615704d4a1a1ccc61
  .../v4l2_codec2/components/VideoFramePool.h   |   3 +-
  .../android.hardware.media.c2-service-v4l2.rc |   2 +-
  v4l2/Android.bp                               |   6 +
- v4l2/Mt21Converter.cpp                        | 178 +++++++++
+ v4l2/Mt21Converter.cpp                        | 177 +++++++++
  v4l2/V4L2Decoder.cpp                          | 353 +++++++++++++++++-
  v4l2/V4L2Device.cpp                           |  29 +-
- v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h |  70 ++++
+ v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h |  69 ++++
  v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h   |  57 ++-
  v4l2/include/v4l2_codec2/v4l2/V4L2Device.h    |  11 +-
- 14 files changed, 703 insertions(+), 25 deletions(-)
+ 14 files changed, 701 insertions(+), 25 deletions(-)
  create mode 100644 v4l2/Mt21Converter.cpp
  create mode 100644 v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
 
@@ -172,11 +172,10 @@ index fe8043b..518e9be 100644
          "libc2plugin_store",
 diff --git a/v4l2/Mt21Converter.cpp b/v4l2/Mt21Converter.cpp
 new file mode 100644
-index 0000000..f49411b
+index 0000000..24e70ae
 --- /dev/null
 +++ b/v4l2/Mt21Converter.cpp
-@@ -0,0 +1,178 @@
-+// Copyright (C) 2026 The LineageOS Project
+@@ -0,0 +1,177 @@
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
@@ -955,11 +954,10 @@ index f8df182..d84b46b 100644
  
 diff --git a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
 new file mode 100644
-index 0000000..9d36abd
+index 0000000..893b49d
 --- /dev/null
 +++ b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
-@@ -0,0 +1,70 @@
-+// Copyright (C) 2026 The LineageOS Project
+@@ -0,0 +1,69 @@
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +

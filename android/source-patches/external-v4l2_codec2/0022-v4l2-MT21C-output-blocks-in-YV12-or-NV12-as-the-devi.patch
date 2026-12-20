@@ -23,10 +23,10 @@ Change-Id: Ib2b632af87dd1ba898bfb31bcdf1cb3b735f990d
  3 files changed, 25 insertions(+), 8 deletions(-)
 
 diff --git a/v4l2/Mt21Converter.cpp b/v4l2/Mt21Converter.cpp
-index 685d196..4970e01 100644
+index a65003b..7467098 100644
 --- a/v4l2/Mt21Converter.cpp
 +++ b/v4l2/Mt21Converter.cpp
-@@ -145,8 +145,8 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
+@@ -144,8 +144,8 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
      const C2PlaneInfo& uInfo = layout.planes[C2PlanarLayout::PLANE_U];
      const C2PlaneInfo& vInfo = layout.planes[C2PlanarLayout::PLANE_V];
      // libmt21c writes NV12 (CbCr interleaved, Cb first) or planar chroma.
@@ -81,10 +81,10 @@ index 3027215..4502417 100644
              isMt21Mode() ? mMinNumOutputBuffers : mOutputQueue->allocatedBuffersCount();
      mVideoFramePool = mGetPoolCb.Run(mCodedSize, outputFormat, numPoolBuffers,
 diff --git a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
-index 7eb9527..f38496f 100644
+index efa65e7..da30a97 100644
 --- a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
 +++ b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
-@@ -18,8 +18,8 @@ namespace android {
+@@ -17,8 +17,8 @@ namespace android {
  
  // Converts the CAPTURE buffers of a decoder that can only produce
  // V4L2_PIX_FMT_MT21C (MediaTek MT8173: compressed, 16x32-tiled, two planes)

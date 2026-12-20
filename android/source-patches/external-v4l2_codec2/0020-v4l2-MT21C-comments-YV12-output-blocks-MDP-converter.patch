@@ -37,10 +37,10 @@ index 0d39cbd..ca8585a 100644
            converter, mMt21Cached ? "cached" : "uncached");
      return true;
 diff --git a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
-index 9d36abd..7eb9527 100644
+index 893b49d..efa65e7 100644
 --- a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
 +++ b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
-@@ -18,7 +18,8 @@ namespace android {
+@@ -17,7 +17,8 @@ namespace android {
  
  // Converts the CAPTURE buffers of a decoder that can only produce
  // V4L2_PIX_FMT_MT21C (MediaTek MT8173: compressed, 16x32-tiled, two planes)
@@ -50,7 +50,7 @@ index 9d36abd..7eb9527 100644
  //
  // V4L2Decoder switches to this mode when the decoder lists no format from
  // kSupportedOutputFourccs but lists MT21C. In this mode the decoder CAPTURE
-@@ -31,9 +32,10 @@ namespace android {
+@@ -30,9 +31,10 @@ namespace android {
  // the mtk-mdp mem2mem device would implement the same interface (EXPBUF the
  // MT21C buffer, queue it to the MDP OUTPUT queue, use the block's dmabuf as the
  // MDP CAPTURE buffer) and would need the asynchronous variant noted in

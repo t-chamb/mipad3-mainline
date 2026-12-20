@@ -2,7 +2,7 @@
 
 Bring-up notes and tools for running mainline Linux on the Mi Pad 3 (MediaTek MT8176,
 MT8173 family) from its stock bootloader. The kernel changes are in
-`github.com/t-chamb/linux`, branch `cappu-mainline` (v7.4-rc3 plus 108 commits). A second
+`github.com/t-chamb/linux`, branch `cappu-mainline` (v7.4-rc3 plus 109 commits). A second
 branch, `cappu-ashmem`, adds Android's ashmem driver to it; that one has only run in a
 virtual machine so far.
 
@@ -66,12 +66,13 @@ The kernel builds are numbered in these notes. The ones that are named:
 | #107 | `ee58a1b573a9` | in `cappu-mainline` |
 | #108 | `cf6b4c7e8bac` | in `cappu-mainline` |
 | #111 | `72146b556ba4` | in `cappu-mainline` |
-| #117 | `e623b44c7025` | in `cappu-mainline`, five commits below its head; the last one that ran on the tablet |
+| #117 | `e623b44c7025` | in `cappu-mainline`, six commits below its head; the last one that ran on the tablet |
 
-The five commits after #117 bring the board file and the config fragments of this
-repository into the branch, name the sources of the camera sensor drivers, tidy
-comments, and let a kernel for another platform link. They change nothing the tablet
-runs; the branch head itself has not been booted.
+The six commits after #117 bring the board file and the config fragments of this
+repository into the branch, name the sources of the camera sensor drivers, credit Ryan
+Brue for the H.264 access unit handling, tidy comments, and let a kernel for another
+platform link. They change nothing the tablet runs; the branch head itself has not been
+booted.
 
 ## Build and run, in short
 
@@ -123,6 +124,22 @@ falls back to the normal boot, and its console can be read from the next boot's 
    images into `/data/los24`. The boot image goes into the recovery partition, and
    "restart to recovery" in LineageOS 19.1 or `fastboot oem reboot-recovery` starts it.
    See "Out of LineageOS 24 without a host" and the section after it.
+
+## Licence
+
+Apache License 2.0 (`LICENSE`) for everything here that does not say otherwise: the
+notes, the scripts in `tools/` and `userspace/`, the config fragments and the Android
+device tree in `android/device-xiaomi-cappu_ml/`. What says otherwise:
+
+- `mt8176-xiaomi-cappu.dts` and `tools/cappu-helper.c` are GPL-2.0-only (their SPDX
+  lines);
+- `android/device-xiaomi-cappu_ml/mt21c/` is a port of BSD-licensed code from Chromium
+  and ChromiumOS and stays under those terms (its `LICENSE`, `NOTICE` and `UPSTREAM`);
+- `android/device-xiaomi-cappu_ml/firmware/LICENCE.mediatek` is the licence of the VPU
+  firmware, which is not in this repository;
+- the patches and diffs under `android/` are changes to other projects (Mesa, libcamera,
+  v4l2_codec2, minigbm, drm_hwcomposer, libyaml, vold, LineageOS's hardware interfaces),
+  each under the licence of the project it changes.
 
 The rest of this file is the notebook: findings in the order they were made. Sections
 near the top describe early plans; where a later section says otherwise, the later one
@@ -1935,7 +1952,9 @@ them in; the firmware is `mediatek/mt8173/vpu_d.bin` and `vpu_p.bin` of linux-fi
   picture, per call, and ChromeOS fed it that way. Android's v4l2_codec2 queues whole
   access units, as the stateful decoder interface documents. The driver now splits the
   buffer and passes the firmware each SPS and PPS on its own, then the slices of the
-  picture together.
+  picture together. Ryan Brue's tree for the Fire HD 10 (`github.com/ryanabx/linux`,
+  "media: mediatek: vcodec: Decode H.264 access units on MT8173") did this first, and in
+  the same way.
 - Further decoder fixes: drain and end of stream, resolution changes, VP9 super frames
   from cached DMABUFs (2 of 110 frames came out right before), the wait for a key frame
   after a flush, `data_offset`, and room behind a bitstream for the hardware's reader,
