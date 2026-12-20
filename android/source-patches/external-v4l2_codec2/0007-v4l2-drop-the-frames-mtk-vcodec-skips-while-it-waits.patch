@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 01:26:49 -0600
+Subject: [PATCH 07/23] v4l2: drop the frames mtk-vcodec skips while it waits
+ for a key frame
+
+mtk-vcodec skips frames up to a key frame at the start of a stream and after
+every firmware reset (drain, flush): VP9 and H.264 in the driver, VP8 in the
+firmware, and at the start of a stream VP8 takes an inter frame for a header
+with a bogus size (7168x7823). The OUTPUT buffers of skipped frames come back
+and no frame follows, but DecodeComponent waits for a frame for every input,
+so the works of skipped frames filled the pipeline and decoding stalled (a
+stream starting in the middle of a GOP, a drain before the first key frame).
+
+In MT21C mode, drop the same frames in V4L2Decoder before they are queued, and
+finish their works without output (new DecodeStatus::kDropped, the work marked
+FLAG_DROP_FRAME). H.264 follows the driver's rule: an IDR or I picture ends the
+wait, and after an I picture that is not an IDR B pictures are skipped up to
+the next P or I picture.
+
+Change-Id: I04f04c164b0a334d8b30b553554eb5c0ea011076
+---
+ components/DecodeComponent.cpp                |  11 ++
+ components/VideoDecoder.cpp                   |   2 +
+ .../v4l2_codec2/components/VideoDecoder.h     |   1 +
+ v4l2/V4L2Decoder.cpp                          | 152 ++++++++++++++++++
+ v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h   |   7 +
+ 5 files changed, 173 insertions(+)
+
+diff --git a/components/DecodeComponent.cpp b/components/DecodeComponent.cpp
+index 578dfa2..ad12040 100644
+--- a/components/DecodeComponent.cpp
++++ b/components/DecodeComponent.cpp
+@@ -521,6 +521,16 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
+         reportError(C2_CORRUPTED);
+         return;
+ 
++    case VideoDecoder::DecodeStatus::kDropped:
++        // No frame will come for this input: finish the work without output.
++        work->input.buffers.front().reset();
++        work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(
++                work->worklets.front()->output.flags | C2FrameData::FLAG_DROP_FRAME);
++        mOutputBitstreamIds.push(bitstreamId);
++
++        pumpReportWork();
++        return;
++
+     case VideoDecoder::DecodeStatus::kOk:
+         // Release the input buffer.
+         work->input.buffers.front().reset();
+@@ -833,6 +843,7 @@ void DecodeComponent::onDrainDone(VideoDecoder::DecodeStatus status) {
+         return;
+ 
+     case VideoDecoder::DecodeStatus::kError:
++    case VideoDecoder::DecodeStatus::kDropped:  // only for decode(), not drain()
+         reportError(C2_CORRUPTED);
+         return;
+ 
+diff --git a/components/VideoDecoder.cpp b/components/VideoDecoder.cpp
+index 6e48169..44f60bc 100644
+--- a/components/VideoDecoder.cpp
++++ b/components/VideoDecoder.cpp
+@@ -15,6 +15,8 @@ const char* VideoDecoder::DecodeStatusToString(VideoDecoder::DecodeStatus status
+         return "ABORTED";
+     case VideoDecoder::DecodeStatus::kError:
+         return "ERROR";
++    case VideoDecoder::DecodeStatus::kDropped:
++        return "DROPPED";
+     }
+ }
+ 
+diff --git a/components/include/v4l2_codec2/components/VideoDecoder.h b/components/include/v4l2_codec2/components/VideoDecoder.h
+index 9bcd908..e3247db 100644
+--- a/components/include/v4l2_codec2/components/VideoDecoder.h
++++ b/components/include/v4l2_codec2/components/VideoDecoder.h
+@@ -23,6 +23,7 @@ public:
+         kOk = 0,   // Everything went as planned.
+         kAborted,  // Read aborted due to Flush() during pending read.
+         kError,    // Decoder returned decode error.
++        kDropped,  // The input was consumed and gives no frame (the decoder skipped it).
+     };
+     static const char* DecodeStatusToString(DecodeStatus status);
+ 
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 7e351fe..cb18f71 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -96,6 +96,94 @@ void syncInputForDevice(int fd) {
+     }
+ }
+ 
++// Reads the Exp-Golomb codes of an H.264 slice header, dropping emulation
++// prevention bytes (00 00 03) on the way.
++class RbspReader {
++public:
++    RbspReader(const uint8_t* data, size_t size) : mData(data), mSize(size) {}
++
++    bool readUe(uint32_t* value) {
++        int zeros = 0;
++        int bit;
++        while ((bit = readBit()) == 0) {
++            if (++zeros > 31) return false;
++        }
++        if (bit < 0) return false;
++        uint32_t v = 0;
++        for (int i = 0; i < zeros; i++) {
++            if ((bit = readBit()) < 0) return false;
++            v = (v << 1) | bit;
++        }
++        *value = (1u << zeros) - 1 + v;
++        return true;
++    }
++
++private:
++    int readBit() {
++        if (mBitsLeft == 0) {
++            if (mPos >= mSize) return -1;
++            uint8_t byte = mData[mPos++];
++            if (mZeros >= 2 && byte == 3) {
++                mZeros = 0;
++                if (mPos >= mSize) return -1;
++                byte = mData[mPos++];
++            }
++            mZeros = byte ? 0 : mZeros + 1;
++            mByte = byte;
++            mBitsLeft = 8;
++        }
++        mBitsLeft--;
++        return (mByte >> mBitsLeft) & 1;
++    }
++
++    const uint8_t* mData;
++    size_t mSize;
++    size_t mPos = 0;
++    int mZeros = 0;
++    uint8_t mByte = 0;
++    int mBitsLeft = 0;
++};
++
++// What an H.264 access unit holds: an IDR picture, or the type of its first slice
++// (I includes SI, P includes SP), or no slice at all (parameter sets, SEI).
++enum class H264Picture { kNone, kIdr, kI, kP, kB };
++
++H264Picture classifyH264(const uint8_t* data, size_t size) {
++    for (size_t i = 0; i + 3 < size; i++) {
++        if (data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1) continue;
++        const size_t nal = i + 3;
++        const uint8_t type = data[nal] & 0x1f;
++        if (type == 5) return H264Picture::kIdr;
++        if (type == 1) {
++            RbspReader reader(data + nal + 1, size - nal - 1);
++            uint32_t firstMb, sliceType;
++            if (!reader.readUe(&firstMb) || !reader.readUe(&sliceType)) return H264Picture::kP;
++            switch (sliceType % 5) {
++            case 2:
++            case 4:
++                return H264Picture::kI;
++            case 1:
++                return H264Picture::kB;
++            default:
++                return H264Picture::kP;
++            }
++        }
++        i = nal;
++    }
++    return H264Picture::kNone;
++}
++
++// A VP9 key frame (the first frame of a super frame counts): frame_marker,
++// profile (with a reserved bit for profile 3), show_existing_frame = 0,
++// frame_type = 0. The same test as mtk-vcodec's vp9_is_key_frame().
++bool isVp9KeyFrame(const uint8_t* data, size_t size) {
++    if (size == 0 || (data[0] >> 6) != 2) return false;
++    int bit = 4;
++    if (((data[0] >> 4) & 3) == 3) bit++;
++    if (data[0] & (1 << (7 - bit))) return false;  // show_existing_frame
++    return !(data[0] & (1 << (6 - bit)));
++}
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -585,6 +673,14 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB
+         setState(State::Decoding);
+     }
+ 
++    if (isMt21Mode() && !mIsSecure && mMt21KeyState != Mt21KeyState::kNormal &&
++        !passMt21Input(*buffer)) {
++        ALOGV("%s(): dropping frame %d, the decoder waits for a key frame", __func__, buffer->id);
++        mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(decodeCb),
++                                                          VideoDecoder::DecodeStatus::kDropped));
++        return;
++    }
++
+     // To determine if the DRC is pending, the access to the frame data is
+     // required. It's not possible to access the frame directly for the secure
+     // playback, so this check must be skipped. b/279834186
+@@ -609,6 +705,9 @@ void V4L2Decoder::drain(DecodeCB drainCb) {
+ 
+     case State::Decoding:
+         mDecodeRequests.push(DecodeRequest(nullptr, std::move(drainCb)));
++        // mtk-vcodec resets the firmware at the end of a drain: what comes after it
++        // (decode() queues behind the drain) starts at a key frame again.
++        if (isMt21Mode()) mMt21KeyState = Mt21KeyState::kNeedKey;
+         pumpDecodeRequest();
+         return;
+ 
+@@ -621,6 +720,57 @@ void V4L2Decoder::drain(DecodeCB drainCb) {
+     }
+ }
+ 
++bool V4L2Decoder::passMt21Input(const ConstBitstreamBuffer& buffer) {
++    // mtk-vcodec skips frames up to a key frame at the start of a stream and after
++    // every firmware reset (drain, flush): it returns their OUTPUT buffers and no
++    // frame (VP9 and H.264 skip them in the driver, the VP8 firmware drops them
++    // itself, and at the start of a stream VP8 takes an inter frame for a header
++    // with a bogus size). DecodeComponent waits for a frame for every input, so the
++    // works of skipped frames would fill the pipeline and stall it. Drop the same
++    // frames here, before they are queued. H.264 also follows the driver's rule
++    // for open GOPs: after an I picture that is not an IDR, B pictures are skipped
++    // up to the next P or I picture.
++    C2ReadView view = buffer.dmabuf.map().get();
++    if (view.error() != C2_OK) return true;
++    const uint8_t* data = view.data();
++    const size_t size = view.capacity();
++
++    switch (mCodec) {
++    case VideoCodec::VP8:
++        if (size == 0 || (data[0] & 1)) return false;
++        mMt21KeyState = Mt21KeyState::kNormal;
++        return true;
++    case VideoCodec::VP9:
++        if (!isVp9KeyFrame(data, size)) return false;
++        mMt21KeyState = Mt21KeyState::kNormal;
++        return true;
++    case VideoCodec::H264:
++        switch (classifyH264(data, size)) {
++        case H264Picture::kNone:
++            return true;  // parameter sets and SEI pass
++        case H264Picture::kIdr:
++            mMt21KeyState = Mt21KeyState::kNormal;
++            return true;
++        case H264Picture::kI:
++            if (mMt21KeyState == Mt21KeyState::kNeedKey) {
++                mMt21KeyState = Mt21KeyState::kSkipB;
++            } else {
++                mMt21KeyState = Mt21KeyState::kNormal;
++            }
++            return true;
++        case H264Picture::kP:
++            if (mMt21KeyState == Mt21KeyState::kNeedKey) return false;
++            mMt21KeyState = Mt21KeyState::kNormal;
++            return true;
++        case H264Picture::kB:
++            return false;  // kNeedKey or kSkipB
++        }
++        return true;
++    default:
++        return true;
++    }
++}
++
+ void V4L2Decoder::pumpDecodeRequest() {
+     ATRACE_CALL();
+     ALOGV("%s()", __func__);
+@@ -827,6 +977,8 @@ void V4L2Decoder::flush() {
+     if (mDrainCb) {
+         std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
+     }
++    // mtk-vcodec resets the firmware: the next frame it decodes is a key frame.
++    if (isMt21Mode()) mMt21KeyState = Mt21KeyState::kNeedKey;
+ 
+     // Streamon both V4L2 queues.
+     mInputQueue->streamon();
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index df03dd2..6473a88 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -116,6 +116,9 @@ private:
+     // completed at once; a drain after a keyframe waits in pumpDecodeRequest()
+     // until the first resolution change has set up the CAPTURE queue.
+     bool isMt21Mode() const { return mMt21Converter != nullptr; }
++    // MT21C mode: whether |buffer| goes to the decoder, or is dropped because
++    // mtk-vcodec would skip it while it waits for a key frame (mMt21KeyState).
++    bool passMt21Input(const ConstBitstreamBuffer& buffer);
+     // Selects MT21C mode if the CAPTURE queue offers MT21C and a converter can
+     // be created. Called when no format of kSupportedOutputFourccs is offered.
+     bool maybeEnableMt21Mode();
+@@ -156,6 +159,10 @@ private:
+     bool mMt21Cached = false;
+     // The first resolution change has been handled (CAPTURE queue set up).
+     bool mMt21FirstDrcSeen = false;
++    // MT21C mode: where the decoder stands in its wait for a key frame, which
++    // starts at the start of the stream and after a drain or a flush.
++    enum class Mt21KeyState { kNeedKey, kSkipB, kNormal };
++    Mt21KeyState mMt21KeyState = Mt21KeyState::kNeedKey;
+     // Decoded MT21C buffers waiting for an output block, in display order.
+     std::queue<PendingMt21Frame> mPendingMt21Frames;
+     // Output block fetched ahead of time for the next conversion.

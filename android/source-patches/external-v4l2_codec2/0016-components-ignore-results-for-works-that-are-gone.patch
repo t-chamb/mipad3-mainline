@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 05:58:57 -0600
+Subject: [PATCH 16/23] components: ignore results for works that are gone
+
+onDecodeDone() asserted that the work of a decode result exists, and the
+assert is compiled out: a result for an abandoned work (after a flush, or after
+reportEOSWork() gave up the works a drain left behind) dereferenced
+mWorksAtDecoder.end(). A drain completion after a flush reported a missing EOS
+work as C2_CORRUPTED. Ignore both, with a warning.
+
+Change-Id: Ibef254cb55211fff888b3b89197faa7d42176cd8
+---
+ components/DecodeComponent.cpp | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/components/DecodeComponent.cpp b/components/DecodeComponent.cpp
+index ad12040..48265a8 100644
+--- a/components/DecodeComponent.cpp
++++ b/components/DecodeComponent.cpp
+@@ -504,7 +504,13 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
+     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+ 
+     auto it = mWorksAtDecoder.find(bitstreamId);
+-    ALOG_ASSERT(it != mWorksAtDecoder.end());
++    if (it == mWorksAtDecoder.end()) {
++        // Abandoned already (a flush, or reportEOSWork() giving up the works left
++        // behind by a drain): nothing to finish.
++        ALOGW("%s(): work with bitstreamId=%d not found (status=%s), already abandoned?",
++              __func__, bitstreamId, VideoDecoder::DecodeStatusToString(status));
++        return;
++    }
+     C2Work* work = it->second.get();
+ 
+     switch (status) {
+@@ -848,6 +854,11 @@ void DecodeComponent::onDrainDone(VideoDecoder::DecodeStatus status) {
+         return;
+ 
+     case VideoDecoder::DecodeStatus::kOk:
++        if (!mIsDraining) {
++            // The drain was given up by a flush, which also abandoned its EOS work.
++            ALOGW("%s(): drain done, but no drain in progress (flushed?), ignored", __func__);
++            return;
++        }
+         mIsDraining = false;
+         if (!reportEOSWork()) {
+             reportError(C2_CORRUPTED);

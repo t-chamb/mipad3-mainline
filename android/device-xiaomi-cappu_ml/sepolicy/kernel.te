@@ -1,0 +1,7 @@
+# The VPU firmware (/vendor/firmware/mediatek/mt8173/vpu_{p,d}.bin) is read by the
+# kernel's direct firmware loader with kernel credentials, on the first open of a codec
+# node by the codec service (the loader's LSM hook checks firmware_load on the file).
+allow kernel vendor_cappu_firmware_file:dir search;
+allow kernel vendor_cappu_firmware_file:file r_file_perms;
+allow kernel vendor_cappu_firmware_file:system firmware_load;
+allow kernel vendor_file:dir search;

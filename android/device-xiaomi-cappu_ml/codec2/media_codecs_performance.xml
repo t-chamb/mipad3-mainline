@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Measured rates of the v4l2 decoders on cappu: flat-out decoding through MediaCodec
+     to a Surface (an NDK test program, synthetic content with grain, 2026-11-28,
+     kernel 7.4.0-rc3-gcf6b4c7e8bac). Each range is 0.75 x the slowest to 1.25 x the
+     fastest of the runs, for the thermal state; replace with CTS
+     VideoDecoderPerfTest results when they are available. -->
+<MediaCodecs>
+    <Decoders>
+        <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9" update="true">
+            <Limit name="measured-frame-rate-320x180" range="160-365" />
+            <Limit name="measured-frame-rate-640x360" range="150-270" />
+            <Limit name="measured-frame-rate-1280x720" range="105-185" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-105" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.vp8.decoder" type="video/x-vnd.on2.vp8" update="true">
+            <Limit name="measured-frame-rate-320x180" range="195-400" />
+            <Limit name="measured-frame-rate-640x360" range="145-265" />
+            <Limit name="measured-frame-rate-1280x720" range="105-190" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-105" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc" update="true">
+            <Limit name="measured-frame-rate-320x240" range="215-400" />
+            <Limit name="measured-frame-rate-720x480" range="140-240" />
+            <Limit name="measured-frame-rate-1280x720" range="110-190" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-105" />
+        </MediaCodec>
+    </Decoders>
+    <!-- Encoders: flat-out ByteBuffer encoding through MediaCodec (an NDK test
+         program, testsrc2/mandelbrot/noise content, 2026-11-28, same kernel), the same
+         0.75 x slowest to 1.25 x fastest rule. -->
+    <Encoders>
+        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc" update="true">
+            <Limit name="measured-frame-rate-176x144" range="430-720" />
+            <Limit name="measured-frame-rate-640x480" range="235-455" />
+            <Limit name="measured-frame-rate-1280x720" range="130-230" />
+            <Limit name="measured-frame-rate-1920x1080" range="62-105" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.vp8.encoder" type="video/x-vnd.on2.vp8" update="true">
+            <Limit name="measured-frame-rate-176x144" range="415-940" />
+            <Limit name="measured-frame-rate-640x480" range="185-335" />
+            <Limit name="measured-frame-rate-1280x720" range="80-135" />
+            <Limit name="measured-frame-rate-1920x1080" range="37-63" />
+        </MediaCodec>
+    </Encoders>
+</MediaCodecs>

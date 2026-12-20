@@ -1,0 +1,12 @@
+// The AOSP default health service with the Mi Pad 3's gauge rule (see main.cpp).
+cc_binary {
+    name: "android.hardware.health-service.cappu",
+    vendor: true,
+    relative_install_path: "hw",
+    vintf_fragments: ["android.hardware.health-service.cappu.xml"],
+    init_rc: ["android.hardware.health-service.cappu.rc"],
+    defaults: ["libhealth_aidl_impl_user"],
+    static_libs: ["libhealth_aidl_impl"],
+    srcs: ["main.cpp"],
+    overrides: ["charger"],
+}

@@ -1,0 +1,34 @@
+Upstream sources of this port (fetched 2026-11-27 from chromium.googlesource.com)
+
+Chromium  https://chromium.googlesource.com/chromium/src
+  commit  1b3e08dd6212673aa849ead034b8420206bdd30b  (refs/heads/main, 2026-11-27)
+  tree    media/gpu/v4l2/mt21  ef2dea26b3443502b111ba3b9de18ab9771b980d
+  blobs (git blob ids):
+    mt21_util.h                     b2ea51d4ad56ab03ff9aa168acae8056a6714fce  -> src/mt21c_util.h
+    mt21_decompressor.cc            e73a356084686071915b2f64be3246dadbb22c2a  -> src/mt21c.c
+    mt21_decompressor.h             c7d97de1e547f5c4a7ed7358ee7c51d7c23aad22  -> include/mt21c.h, src/mt21c.c
+    mt21_util_unittest.cc           06bb57e008cf126f769236dcf16e16cf894b0a3d  -> test/mt21c_test.c (MT21UtilTest.*)
+    mt21_decompressor_unittest.cc   cae680fa82a49725330d381a9db897e68bd96c3d  -> test/mt21c_test.c, test/mt21c_synth.c
+  LICENSE (Chromium)                                                         -> LICENSE
+  First commit of the directory: 2805ffa "Add MT21 Decompressor" (b:284994884).
+
+ChromiumOS drm-tests  https://chromium.googlesource.com/chromiumos/platform/drm-tests
+  commit  6a72340c80ae550b726fc939cb6efbc7a7976eef  (refs/heads/main, 2026-11-27)
+  blobs:
+    pixel_formats/mt21_converter.c  9592526b60ae274cb0890fb3e98dddff4a329fda  -> upstream/drm-tests_mt21_converter.c (unmodified)
+    pixel_formats/mt21_converter.h  4589cca2022891d4158475bc49e2f6b0fa852bb1  -> upstream/drm-tests_mt21_converter.h,
+                                                                                test/ref/pixel_formats/mt21_converter.h
+  LICENSE                                                                    -> upstream/LICENSE.chromiumos
+
+The unmodified Chromium files are kept in upstream/ for diffing; their blob ids can be
+checked with `git hash-object upstream/<file>`.
+
+Local derivatives used by the tests:
+  upstream/drm-tests_mt21_converter-k7-raw.patch  k=7 raw chroma-half fix (2026-11-27)
+  test/ref/drm-tests_mt21_converter_k7raw.c       = upstream drm-tests_mt21_converter.c + that patch
+                                                  + a header note marking it modified (2026-11-27)
+  test/mt21c_real_vectors.h                       subblocks cut from real decoder output
+
+Fixes in this port that upstream does not have (src/mt21c_util.h, grep FIX):
+  FIX(k7-raw)  raw chroma half-subblocks (k = 7), scalar and Neon (Chromium and drm-tests both lack it)
+  FIX(sym256)  Neon sign mapping kept bit 8 of unsigned Golomb-Rice values >= 256 (Chromium Neon only)

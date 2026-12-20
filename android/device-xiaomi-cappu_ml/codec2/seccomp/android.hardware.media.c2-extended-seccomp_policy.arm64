@@ -1,0 +1,23 @@
+# v4l2_codec2 (V4L2Device poll interrupt, libchrome message loops and timers)
+eventfd2: 1
+epoll_create1: 1
+epoll_ctl: 1
+epoll_pwait: 1
+pselect6: 1
+getcwd: 1
+sysinfo: 1
+statfs: 1
+fcntl: 1
+dup3: 1
+uname: 1
+sched_getaffinity: 1
+# debuggerd's in-process crash dump, which a no_new_privs process takes (the
+# crash_dump_fallback(mediacodec) path): without these a crash ends in SIGSYS and
+# leaves no tombstone. The calls were listed with strace on a crashing no_new_privs
+# process; socket, connect, sendto and writev come from minijail's logging set.
+# On Android minijail traps blocked calls (SECCOMP_RET_TRAP: it does not use
+# SECCOMP_RET_LOG there), so a call missing here kills the service.
+getppid: 1
+setsockopt: 1
+recvfrom: 1
+rt_sigsuspend: 1

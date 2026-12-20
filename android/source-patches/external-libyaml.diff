@@ -1,0 +1,15 @@
+diff --git a/Android.bp b/Android.bp
+index 71c291d..992985e 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -1,6 +1,9 @@
+ cc_library_static {
+     name: "libyaml",
+-    visibility: ["//external/libcamera"],
++    visibility: [
++        "//external/libcamera",
++        "//hardware/libcamera",
++    ],
+ 
+     export_include_dirs: [
+         "include",

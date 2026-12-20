@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 02:04:55 -0600
+Subject: [PATCH 08/23] components: 4MB input buffers up to 1080p
+
+Every input block is a buffer of the decoder's max input size from the system
+dma-buf heap, the decoder holds one per input slot in flight, and before each
+QBUF the whole buffer is cleaned for the device (syncInputForDevice()). At 16MB
+a 1080p VP9 stream held 7 of them, 112MB, and the clean took about 11% of the
+service's cycles (2.4ms per frame) on MT8173. Use 4MB up to 1080p and 16MB
+above: a larger max-input-size from the client (MP4 gives its largest sample)
+still wins, and the software decoders ask for about 1.5MB at 1080p.
+
+Change-Id: Icac0620f87d831090493023f99a5e011a1b32d45
+---
+ components/DecodeInterface.cpp | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/components/DecodeInterface.cpp b/components/DecodeInterface.cpp
+index 5d9f34a..843e1c1 100644
+--- a/components/DecodeInterface.cpp
++++ b/components/DecodeInterface.cpp
+@@ -26,13 +26,20 @@ constexpr size_t k4KArea = 3840 * 2160;
+ // when using higher bitrates, like 1Mb/s on slower devices. Also, this brings up compability
+ // with the Chrome browser as it is using 2MB buffer size for a 1080p stream, ref:
+ // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
+-constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
++//
++// 4MB here (16MB upstream). Every input block is a buffer of this size from the
++// system dma-buf heap, the decoder holds one per input slot in flight (7 of them,
++// 112MB, for a 1080p VP9 stream at 16MB), and before each QBUF the whole buffer is
++// cleaned for the device (syncInputForDevice(): about 2.4ms of CPU per frame at 16MB
++// on MT8173). The client's max-input-size, when larger (MP4 gives the largest
++// sample), still wins; the software decoders ask for about 1.5MB at 1080p.
++constexpr size_t kInputBufferSizeFor1080p = 4 * 1024 * 1024;  // 4MB
+ // Input bitstream buffer size for up to 4k streams. CCodec caps every linear input
+-// block at kMaxLinearBufferSize (7680 * 4320 * 2 bytes, CCodecBuffers.h), less than
+-// 4 * 16MB: with that, the blocks it hands over are smaller than the buffer size the
+-// decoder was given, and the first QBUF fails (vb2 refuses a DMABUF shorter than the
+-// format's sizeimage). Twice the 1080p size stays below the cap.
+-constexpr size_t kInputBufferSizeFor4K = 2 * kInputBufferSizeFor1080p;
++// block at kMaxLinearBufferSize (7680 * 4320 * 2 bytes, CCodecBuffers.h): a size above
++// it makes the blocks it hands over smaller than the buffer size the decoder was
++// given, and the first QBUF fails (vb2 refuses a DMABUF shorter than the format's
++// sizeimage).
++constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
+ 
+ size_t calculateInputBufferSize(size_t area) {
+     if (area > k4KArea) {

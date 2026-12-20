@@ -1,0 +1,23 @@
+# libcamera's software ISP IPA (ipa_softisp.so) in its proxy process,
+# /vendor/bin/libcamera/softisp_ipa_proxy, started by the camera provider
+# (hal_camera_default.te). It talks to the provider over the socketpair it inherits
+# (AF_UNIX, SOCK_DGRAM) and gets the software ISP's parameters and statistics as memfds.
+# It loads the IPA module and its tuning file from /vendor, which vendor domains may.
+type hal_camera_ipa, domain;
+type hal_camera_ipa_exec, exec_type, vendor_file_type, file_type;
+
+# Known gap: AOSP lets every domain except a fixed list execute /system/bin/sh and
+# toolbox without a transition (system/sepolicy/private/domain.te), and the list has
+# hal_camera_server but cannot name this vendor domain, so this domain inherits
+# execute_no_trans on shell_exec and toolbox_exec. Vendor policy can't take a platform
+# allow away (a neverallow here would break the build), and giving this domain the
+# hal_camera_server attribute to get the exclusion would also give it all the camera
+# HAL's rights. Accepted: the IPA is a fixed binary from /vendor, in its own user and
+# network namespace, and it cannot create inet or netlink sockets.
+
+allow hal_camera_ipa hal_camera_default:fd use;
+allow hal_camera_ipa hal_camera_default:unix_dgram_socket { read write getattr };
+# memfd_class off (this policy): tmpfs files of the provider
+allow hal_camera_ipa hal_camera_default_tmpfs:file { read write getattr map };
+# memfd_class on
+allow hal_camera_ipa hal_camera_default:memfd_file { read write getattr map };

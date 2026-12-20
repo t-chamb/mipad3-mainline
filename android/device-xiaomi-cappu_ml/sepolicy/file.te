@@ -1,0 +1,28 @@
+# IIO devices of the sensors that the sensors HAL reads (see file_contexts): the
+# directory /sys/bus/iio/devices, the device names, and the sensor chips' devices.
+type sysfs_cappu_iio, fs_type, sysfs_type;
+# the few of their attributes the sensors HAL writes: sampling frequency, range,
+# calibration scale
+type sysfs_cappu_iio_ctrl, fs_type, sysfs_type;
+
+# /data/vendor/sensors: the sensors HAL's run-time calibration of the gyroscope and the
+# magnetometer, kept across reboots (sensors/Calibration.cpp)
+type sensors_vendor_data_file, file_type, data_file_type;
+
+# Cameras: what libcamera (in the camera provider) reads in sysfs to find the media
+# graph and to name the sensors (genfs_contexts): /sys/bus/media, the seninf and CAMSV
+# devices, the camera I2C controller with the two sensors, and the sensors' device
+# tree nodes, which their of_node links point to.
+type sysfs_camera, fs_type, sysfs_type;
+
+# the panel backlight (TI LP8556 on i2c2 0x2c), written by the composer for display brightness
+type sysfs_cappu_backlight, fs_type, sysfs_type;
+
+# The MT8173 video codec nodes: /dev/video3 (H.264 encoder), /dev/video4 (VP8 encoder),
+# /dev/video5 (decoder). Only the codec service (mediacodec) uses them.
+type cappu_vcodec_device, dev_type;
+# The MDP (mtk-mdp, /dev/video2): no user. On kernels before #108 (without the MDP fixes) it
+# writes nothing on this board and a slow job can crash the kernel.
+type cappu_mdp_device, dev_type;
+# /vendor/firmware: the VPU firmware, read by the kernel's firmware loader
+type vendor_cappu_firmware_file, vendor_file_type, file_type;

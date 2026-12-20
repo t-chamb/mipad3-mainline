@@ -1,0 +1,37 @@
+// MT8173 VPU firmware (mtk-vpu), from linux-firmware (mediatek/mt8173/, version
+// string 1.2.0; the copies here are those of linux-firmware 20260319, git 217ca6e4,
+// uncompressed). The kernel loads it on the first open of a codec node, from
+// firmware_class.path=/vendor/firmware. LICENCE.mediatek is a byte copy of
+// linux-firmware's LICENSES/LICENCE.mediatek and WHENCE.mt8173-vpu the mtk-vpu entry
+// of its WHENCE, both from the main branch on 2026-11-28, whose two binaries are
+// identical to these (sha256 checked).
+package {
+    default_applicable_licenses: ["cappu_mt8173_vpu_firmware_license"],
+}
+
+license {
+    name: "cappu_mt8173_vpu_firmware_license",
+    visibility: [":__subpackages__"],
+    // Redistributable binary, not open source: see LICENCE.mediatek.
+    license_kinds: ["legacy_by_exception_only"],
+    license_text: [
+        "LICENCE.mediatek",
+        "WHENCE.mt8173-vpu",
+    ],
+}
+
+prebuilt_firmware {
+    name: "mt8173_vpu_p.bin",
+    vendor: true,
+    src: "mediatek/mt8173/vpu_p.bin",
+    filename: "vpu_p.bin",
+    relative_install_path: "mediatek/mt8173",
+}
+
+prebuilt_firmware {
+    name: "mt8173_vpu_d.bin",
+    vendor: true,
+    src: "mediatek/mt8173/vpu_d.bin",
+    filename: "vpu_d.bin",
+    relative_install_path: "mediatek/mt8173",
+}

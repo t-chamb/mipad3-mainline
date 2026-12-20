@@ -1,0 +1,101 @@
+diff --git a/utils/SysfsBacklightController.cpp b/utils/SysfsBacklightController.cpp
+index 4135785..c93f1be 100644
+--- a/utils/SysfsBacklightController.cpp
++++ b/utils/SysfsBacklightController.cpp
+@@ -25,6 +25,7 @@
+ #include <android-base/strings.h>
+ 
+ #include "utils/log.h"
++#include "utils/properties.h"
+ 
+ // NOLINTNEXTLINE(cert-err58-cpp,warnings-as-errors)
+ static const std::string kBasePath = "/sys/class/backlight";
+@@ -131,6 +132,15 @@ auto SysfsBacklightController::CreateInstanceFromName(
+   }
+   file_contents = ::android::base::Trim(file_contents);
+ 
++  // A driver that sets no scale reports "unknown". The device can say what its
++  // backlight is with ro.vendor.hwc.drm.backlight_scale.
++  const std::string scale_override = Properties::BacklightScale();
++  if (!scale_override.empty()) {
++    ALOGI("Backlight scale %s from ro.vendor.hwc.drm.backlight_scale (sysfs: %s)",
++          scale_override.c_str(), file_contents.c_str());
++    file_contents = scale_override;
++  }
++
+   // If the scale is "linear", the hardware handles the perceptual encoding.
+   // Otherwise (unknown or "non-linear"), the hardware is "passthrough" and we must
+   // apply the HLG OETF in the HAL.
+@@ -180,6 +190,11 @@ auto SysfsBacklightController::SetBrightness(std::optional<float> brightness)
+   float val = hw_handles_encoding_ ? *brightness : HlgOetf(*brightness);
+ 
+   int normalized = static_cast<int>(max_ * val);
++  // 0.0 is the lowest brightness, not off: off is std::nullopt, which turns
++  // bl_power off above. Most backlights are dark at 0, so stay at 1 or above.
++  if (normalized < 1 && max_ >= 1.0F) {
++    normalized = 1;
++  }
+   ALOGV("Set brightness to %f (signal=%f/value=%d)", *brightness, val,
+         normalized);
+   std::string brightness_path(sysfs_path_);
+diff --git a/utils/SysfsBacklightControllerTest.cpp b/utils/SysfsBacklightControllerTest.cpp
+index 661d057..d82ec0b 100644
+--- a/utils/SysfsBacklightControllerTest.cpp
++++ b/utils/SysfsBacklightControllerTest.cpp
+@@ -213,10 +213,11 @@ TEST_F(SysfsBacklightControllerTest, TurnOnBacklightWithMinBrightness) {
+ 
+   EXPECT_TRUE(bl.bl_->SetBrightness(0.0F));
+   EXPECT_EQ(bl.fake_->power_val(), std::to_string(FB_BLANK_UNBLANK));
+-  EXPECT_EQ(bl.fake_->brightness_val(), "0");
++  // the lowest brightness is 1: 0 would be dark on most backlights
++  EXPECT_EQ(bl.fake_->brightness_val(), "1");
+ }
+ 
+-// Reduce the brightness to zero, but remain powered.
++// Reduce the brightness to the minimum, but remain powered.
+ TEST_F(SysfsBacklightControllerTest, UpdateToZeroBrightness) {
+   TestSysfsBacklightController bl = TestSysfsBacklightController("bl-0", true,
+                                                                  4096, 100,
+@@ -226,7 +227,8 @@ TEST_F(SysfsBacklightControllerTest, UpdateToZeroBrightness) {
+ 
+   EXPECT_TRUE(bl.bl_->SetBrightness(0.0F));
+   EXPECT_EQ(bl.fake_->power_val(), std::to_string(FB_BLANK_UNBLANK));
+-  EXPECT_EQ(bl.fake_->brightness_val(), "0");
++  // the lowest brightness is 1: 0 would be dark on most backlights
++  EXPECT_EQ(bl.fake_->brightness_val(), "1");
+ }
+ 
+ // If the hardware handles encoding (scale: linear), the Linear brightness
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index f8063a9..90b5bba 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -168,4 +168,16 @@ auto Properties::DropDrmMasterAfterInit() -> bool {
+   return (property_get_bool("ro.vendor.hwc.drop_drm_master", 0) != 0);
+ }
+ 
++/**
++ * Overrides the scale that the backlight reports in sysfs ("linear" or
++ * "non-linear"), for drivers that report "unknown" (they set no scale).
++ *
++ * @return the scale to assume, or an empty string to use sysfs
++ */
++auto Properties::BacklightScale() -> std::string {
++  char scale[PROPERTY_VALUE_MAX] = {};
++  property_get("ro.vendor.hwc.drm.backlight_scale", scale, "");
++  return {scale};
++}
++
+ }  // namespace android::drm_hwcomposer
+diff --git a/utils/properties.h b/utils/properties.h
+index 1c9b182..5d944a9 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -38,6 +38,7 @@ class Properties {
+   static auto GetDevicePath() -> std::string;
+   static auto UseColorPipeline() -> bool;
+   static auto DropDrmMasterAfterInit() -> bool;
++  static auto BacklightScale() -> std::string;
+   static auto ForcedHolePunchingEnabled() -> bool;
+   static auto ForceP3Support() -> bool;
+ };

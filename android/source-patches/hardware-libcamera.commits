@@ -1,0 +1,44 @@
+29db3986 apps: common: Add the libevent dependency to the apps library
+7acc9885 libcamera: software_isp: Support unpacked 14-bit Bayer input
+a3fb90ed pipeline: simple: Allow the software ISP on MediaTek seninf platforms
+6dcaab5e pipeline: simple: Support the TestPatternMode control
+15e21ae6 libcamera: sensor: Add Samsung S5K3L8 and S5K5E8 properties
+1955c466 ipa: libipa: camera_sensor_helper: Add S5K3L8 and S5K5E8 helpers
+ee1a9703 libcamera: software_isp: Add NV12 output to the CPU debayer
+6ac4bd4f pipeline: simple: Register cameras in a stable order
+9db533b2 android: mm: generic: Get the buffer layout from gralloc
+bd6cf2bf android: mm: generic: Allocate buffers with GraphicBufferAllocator
+67c5b311 libcamera: software_isp: Align the CPU debayer output lines to 64 bytes
+3f310ddf android: camera_device: Copy frames when buffer and stream strides differ
+ad74d2e5 android: camera_hal_manager: Number the cameras by location
+2151498d android: camera_device: Configure streams in the sensor mounting orientation
+2a16ba0e android: camera_device: Request the default buffer count
+eb45aa9c android: jpeg: Support source frames with padded lines
+cf71d1d4 android: camera_device: Return internal buffers when requests complete
+5e3c5aee android: camera_device: Wait for post-processing before stopping
+7e49e476 android: camera_device: Keep the request settings when starting the camera
+6dcbc65f ipa: softisp: Update the sensor information at configure time
+ba272f24 android: Produce streams by scaling when the camera has too few streams
+8c75caa5 android: Advertise the stream sizes produced from native streams
+e26ada0c android: Add a Soong build for the vendor partition
+49aaccbb android: Link the HAL with libui for the gralloc buffer handling
+cacad24f android: camera_device: Translate only the controls the camera supports
+56886c03 android: Produce IMPLEMENTATION_DEFINED streams in the format gralloc picks
+e0e40ac0 pipeline: simple: Complete requests whose converted buffers are cancelled
+cf5a85d8 android: camera_device: Complete requests the camera refuses or delivers without a frame
+89909ab0 libcamera: software_isp: Drop the processing queued while stopping
+82a7635d android: camera_device: Leave the fences of rejected requests to the framework
+1a341382 android: camera_device: Return the fences and buffers of requests never queued
+4dd2a708 android: camera_device: Don't destroy requests still being post-processed
+c898fda4 android: camera_stream: Wait for acquire fences in the post-processing thread
+b61b1215 android: camera_capabilities: List a variable range for the largest YUV size
+3845c941 android: camera_stream: Lay internal buffers out like the camera stream
+5fd2debb android: Check the buffer format of streams with their final usage
+5ec2cd08 pipeline: simple: Mark the outputs of failed captures
+a05facfd libcamera: framebuffer: Initialise the frame metadata
+a4f473fa android: camera_device: Log cancelled requests at the debug level
+52412696 android: camera_hal_manager: Report that cameras take all the resources
+095a1ad0 android: Report the stream combinations the camera supports
+34450b4f android: camera_device: Refuse streams the camera doesn't list
+80a192c8 android: camera_capabilities: Report that readout timestamps are unsupported
+9bc54a2e android: Update the Android camera headers to Android 17

@@ -3,9 +3,9 @@
 # the property persist.vendor.cappu.gfx (set it with adb, then reboot):
 #
 #   gpu   Mesa: the PowerVR Vulkan driver, and GLES through zink on top of it
-#         (prebuilt, see mesa-prebuilt/ and graphics-common.mk)
-#   swr   ANGLE for GLES on SwiftShader's Vulkan ("pastel"): slow, but it needs nothing
-#         from the GPU. The default, and the way back when the other one does not start.
+#         (prebuilt, see mesa-prebuilt/ and graphics-common.mk). The default.
+#   sw    ANGLE for GLES on SwiftShader's Vulkan ("pastel"): slow, but it needs nothing
+#         from the GPU. The way back when the other one does not start.
 #
 # The choice is a matter of read-only properties (ro.hardware.egl, ro.hardware.vulkan),
 # so they are set by init, once, and not in build.prop: a property file would fix them

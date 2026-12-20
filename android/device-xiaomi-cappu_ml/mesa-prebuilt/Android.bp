@@ -1,6 +1,7 @@
 //
-// Mesa 26.3.1 built outside the tree for the Mi Pad 3 (see mesa-android-26.3/BUILD-NOTES.txt
-// in the bring-up notes): the PowerVR Vulkan driver, and GLES through zink on top of it.
+// Mesa 26.3.1 built outside the tree for the Mi Pad 3 (see android/mesa-26.3-BUILD-NOTES.txt
+// in the bring-up notes, github.com/t-chamb/mipad3-mainline): the PowerVR Vulkan driver,
+// and GLES through zink on top of it.
 // The tree's own external/mesa3d is generated for gfxstream only.
 //
 

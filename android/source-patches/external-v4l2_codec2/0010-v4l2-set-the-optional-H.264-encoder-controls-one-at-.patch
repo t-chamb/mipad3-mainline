@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 03:39:18 -0600
+Subject: [PATCH 10/23] v4l2: set the optional H.264 encoder controls one at a
+ time
+
+configureH264() set B-frames, the maximum QP, the level and the header
+mode in one S_EXT_CTRLS call and ignored its result. That call applies
+none of the controls when the driver refuses one of them, and
+mtk-vcodec-enc refuses any level above 4.2 when its firmware has no 4K
+support: such a level, which the component's interface allows, then
+also lost the header mode. The driver's default header mode puts the SPS
+and PPS in a buffer of their own, so the first output buffer held no
+frame.
+
+Set each optional control on its own and log the ones the device
+refuses.
+
+Change-Id: I5e7366df282174e3105db7f6e494b2b5cb897ed9
+---
+ v4l2/V4L2Encoder.cpp | 36 ++++++++++++++++++++++--------------
+ 1 file changed, 22 insertions(+), 14 deletions(-)
+
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+index 730827c..3a46f0f 100644
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <stdint.h>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
+ #include <base/bind.h>
+@@ -646,24 +647,31 @@ bool V4L2Encoder::configureH264(C2Config::profile_t outputProfile,
+         return false;
+     }
+ 
+-    std::vector<V4L2ExtCtrl> h264Ctrls;
+-
+-    // No B-frames, for lowest decoding latency.
+-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
+-    // Quantization parameter maximum value (for variable bitrate control).
+-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 51);
+-
+     // Set H.264 output level. Use Level 4.0 as fallback default.
+     int32_t h264Level =
+             static_cast<int32_t>(outputH264Level.value_or(V4L2_MPEG_VIDEO_H264_LEVEL_4_0));
+-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_H264_LEVEL, h264Level);
+-
+-    // Ask not to put SPS and PPS into separate bitstream buffers.
+-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+-                           V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+ 
+-    // Ignore return value as these controls are optional.
+-    mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, std::move(h264Ctrls));
++    const std::pair<uint32_t, int32_t> h264Ctrls[] = {
++            // No B-frames, for lowest decoding latency.
++            {V4L2_CID_MPEG_VIDEO_B_FRAMES, 0},
++            // Quantization parameter maximum value (for variable bitrate control).
++            {V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 51},
++            {V4L2_CID_MPEG_VIDEO_H264_LEVEL, h264Level},
++            // Ask not to put SPS and PPS into separate bitstream buffers.
++            {V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME},
++    };
++
++    // These controls are optional, so a failure is not an error. Set them one at a time: an
++    // S_EXT_CTRLS call applies none of its controls when one of them is refused, and a driver
++    // refuses a level above the ones it supports (mtk-vcodec-enc: 4.2 without its 4K
++    // firmware), which would also lose the header mode. With the SPS and PPS in a buffer of
++    // their own (the default of mtk-vcodec-enc) the first output buffer holds no frame.
++    for (const auto& [id, value] : h264Ctrls) {
++        if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, {V4L2ExtCtrl(id, value)})) {
++            ALOGW("The device refused optional H.264 control 0x%" PRIx32 " = %" PRId32, id,
++                  value);
++        }
++    }
+ 
+     return true;
+ }

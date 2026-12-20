@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      The LEDs, as lineage-sdk (LightsCapabilities) sees them: one white notification
+      light (KTD2026, white:status) that also serves as the battery light. Sum of:
+        8   LIGHTS_PULSATING_LED: it blinks with any on and off time (timer trigger,
+            the chip's own blink)
+        32  LIGHTS_ADJUSTABLE_NOTIFICATION_LED_BRIGHTNESS and
+        128 LIGHTS_ADJUSTABLE_BATTERY_LED_BRIGHTNESS: the lights HAL scales the colour
+            by its alpha, and the LED has 192 levels
+        64  LIGHTS_BATTERY_LED: without it BatteryService never asks for the battery
+            light (LineageBatteryLights.isSupported())
+      Not RGB: the HAL drives the one LED with the luminance of the colour.
+    -->
+    <integer name="config_deviceLightCapabilities">232</integer>
+</resources>

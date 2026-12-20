@@ -1,0 +1,14 @@
+# Sensors HAL. It reads the IIO devices through sysfs; the attributes it writes
+# (sampling frequency, range, calibration scale) are given to system by ueventd, see
+# ueventd.cappu.rc. SCHED_FIFO at the lowest priority for the polling threads, as the
+# example HAL of hardware/interfaces has it.
+service vendor.sensors-cappu /vendor/bin/hw/android.hardware.sensors-service.cappu
+    class hal
+    user system
+    group system
+    rlimit rtprio 10 10
+
+# The gyroscope's bias and the magnetometer's hard-iron offset, kept across reboots
+# (Calibration.cpp). post-fs-data comes before class hal starts.
+on post-fs-data
+    mkdir /data/vendor/sensors 0770 system system

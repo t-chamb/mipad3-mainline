@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 01:26:49 -0600
+Subject: [PATCH 03/23] v4l2: make CPU writes to the input DMABUFs visible to
+ the decoder
+
+CCodec's input blocks come from the cached system dma-buf heap, and it writes
+the bitstream through a CPU mapping without DMA_BUF_IOCTL_SYNC. vb2 maps an
+imported DMABUF once and keeps it mapped while the same buffer comes back at
+the same index, so nothing cleans the CPU caches before the device reads the
+memory. A decoder that is not cache coherent then decodes stale bytes: on
+MT8173 VP9 and H.264 lost frames, gave wrong pixels and timed out (from heap
+DMABUFs without the sync 10 of 119 VP9 and 11 of 109 H.264 frames right, 11
+decode timeouts; with it 120 of 120).
+
+End a CPU write access on every input DMABUF before it is queued: the exporter
+then syncs it for each mapped attachment. On a coherent device that does
+nothing.
+
+Change-Id: Ie6fa17743c0af6292d60c1ce49d58464879eb148
+---
+ v4l2/V4L2Decoder.cpp | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index c3eb7e4..d722ea1 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -8,8 +8,12 @@
+ 
+ #include <v4l2_codec2/v4l2/V4L2Decoder.h>
+ 
++#include <errno.h>
++#include <linux/dma-buf.h>
+ #include <stdint.h>
+ #include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
+ 
+ #include <algorithm>
+ #include <vector>
+@@ -71,6 +75,27 @@ bool mt21CachedCapture(VideoCodec codec) {
+     return codec != VideoCodec::VP9;
+ }
+ 
++// Makes what the CPU wrote into an input DMABUF visible to the decoder. The
++// framework's input blocks come from the cached system dma-buf heap, and CCodec
++// writes the bitstream through a CPU mapping without DMA_BUF_IOCTL_SYNC; vb2 maps
++// an imported DMABUF once and keeps it mapped while the same buffer is queued again,
++// so nothing cleans the CPU caches before the decoder reads the memory. On a decoder
++// that is not cache coherent (MT8173) it then decodes stale bytes: frames lost, wrong
++// pixels, H.264 decode timeouts. The END of a write access makes the exporter sync the
++// buffer for every mapped attachment; on a coherent device that costs nothing.
++void syncInputForDevice(int fd) {
++    ATRACE_NAME("syncInputForDevice");
++    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
++    if (TEMP_FAILURE_RETRY(ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) != 0) {
++        ALOGW("DMA_BUF_IOCTL_SYNC START on input fd %d failed: %s", fd, strerror(errno));
++        return;
++    }
++    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
++    if (TEMP_FAILURE_RETRY(ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) != 0) {
++        ALOGW("DMA_BUF_IOCTL_SYNC END on input fd %d failed: %s", fd, strerror(errno));
++    }
++}
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -736,6 +761,7 @@ void V4L2Decoder::pumpDecodeRequest() {
+         inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
+         std::vector<int> fds;
+         fds.push_back(std::move(request.buffer->dmabuf.handle()->data[0]));
++        if (!mIsSecure) syncInputForDevice(fds[0]);
+         if (!std::move(*inputBuffer).queueDMABuf(fds)) {
+             ALOGE("%s(): Failed to QBUF to input queue, bitstreamId=%d", __func__, bitstreamId);
+             onError();

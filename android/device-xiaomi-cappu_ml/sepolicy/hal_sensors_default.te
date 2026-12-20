@@ -1,0 +1,12 @@
+# The sensors HAL, android.hardware.sensors-service.cappu (sensors/ in this tree). It
+# finds the IIO devices by name under /sys/bus/iio/devices, polls their raw values and
+# sets their sampling frequency, the range of the accelerometer and the gyroscope and
+# the light sensor's calibration scale. ueventd gives those attributes to system
+# (ueventd.cappu.rc).
+r_dir_file(hal_sensors_default, sysfs_cappu_iio)
+allow hal_sensors_default sysfs_cappu_iio_ctrl:file rw_file_perms;
+
+# Its calibration file in /data/vendor/sensors, which it replaces by writing a new file
+# and renaming it over the old one.
+allow hal_sensors_default sensors_vendor_data_file:dir rw_dir_perms;
+allow hal_sensors_default sensors_vendor_data_file:file create_file_perms;

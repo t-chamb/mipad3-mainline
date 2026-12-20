@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+     The hardware codecs for a kernel whose H.264 encoder takes portrait frames
+     (#111, 7.4.0-rc3-g72146b556ba4, and later: up to the landscape limits turned by 90 degrees,
+     1088x1920, and down to 128x160): the landscape list of media_codecs_v4l2_c2.xml
+     with the H.264 encoder ranked first and able to swap width and height. Picked by
+     init.cappu.rc when cappu-venc-probe finds that the running kernel takes 720x1280
+     (ro.media.xml_variant.codecs=_portrait, so media_codecs_portrait.xml).
+
+     rank 128 is the component's own (kComponentRank, 0x80, in v4l2_codec2's
+     ComponentStore.cpp), the rank it has without a rank attribute; the software codecs
+     have 512.
+-->
+<MediaCodecs>
+    <Include href="media_codecs_v4l2_c2.xml" />
+    <Encoders>
+        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc" update="true" rank="128">
+            <Feature name="can-swap-width-height" />
+        </MediaCodec>
+    </Encoders>
+</MediaCodecs>

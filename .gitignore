@@ -21,8 +21,15 @@ canary/*.gz
 canary/*.elf
 canary/*.gz-dtb
 canary/*.o
+# editor and patch leftovers
+*.orig
+*.rej
 # reference trees that have their own homes (vendor kernel source, Fire HD 10 port)
 downstream-xiaomi8176_tb_c9_n.dts
 ref-mt8173-amazon-suez.dts
 # Mesa libraries built for Android: binaries, rebuilt from the recipe in BUILD-NOTES
-android/mesa-prebuilt/lib64/
+android/device-xiaomi-cappu_ml/mesa-prebuilt/lib64/*.so
+# the VPU firmware of the Android device tree: binaries, from linux-firmware
+android/device-xiaomi-cappu_ml/firmware/mediatek/mt8173/*.bin
+# Mesa libraries of an earlier layout, kept locally
+android/mesa-prebuilt/

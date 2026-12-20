@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 01:26:49 -0600
+Subject: [PATCH 05/23] v4l2: give the input buffers back only after STREAMOFF
+ in flush()
+
+flush() ran the pending decode callbacks before the STREAMOFFs. An aborted
+callback gives the input buffer back to the client, which refills it at once
+with the bitstream of the new position, while the device may still be reading
+it until the OUTPUT queue is stopped. On MT8173 seeks in H.264 made the picture
+being decoded time out (1 s each). Run the callbacks after both STREAMOFFs.
+
+Change-Id: I75f27960750879f594db6406e15c965045f382e1
+---
+ v4l2/V4L2Decoder.cpp | 24 ++++++++++++++----------
+ 1 file changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index d722ea1..7e351fe 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -786,16 +786,11 @@ void V4L2Decoder::flush() {
+         return;
+     }
+ 
+-    // Call all pending callbacks.
+-    for (auto& item : mPendingDecodeCbs) {
+-        std::move(item.second).Run(VideoDecoder::DecodeStatus::kAborted);
+-    }
+-    mPendingDecodeCbs.clear();
+-    if (mDrainCb) {
+-        std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
+-    }
+-
+-    // Streamoff both V4L2 queues to drop input and output buffers.
++    // Streamoff both V4L2 queues to drop input and output buffers. The pending
++    // callbacks run only after that: an aborted decode callback gives the input
++    // buffer back to the client, which refills it at once (for the new position
++    // of a seek), and until the OUTPUT STREAMOFF the device may still be reading
++    // it. On mtk-vcodec that made the H.264 picture being decoded time out.
+     const bool isOutputStreaming = mOutputQueue->isStreaming();
+     mDevice->stopPolling();
+     if (isMt21Mode()) {
+@@ -824,6 +819,15 @@ void V4L2Decoder::flush() {
+ 
+     mInputQueue->streamoff();
+ 
++    // Call all pending callbacks.
++    for (auto& item : mPendingDecodeCbs) {
++        std::move(item.second).Run(VideoDecoder::DecodeStatus::kAborted);
++    }
++    mPendingDecodeCbs.clear();
++    if (mDrainCb) {
++        std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
++    }
++
+     // Streamon both V4L2 queues.
+     mInputQueue->streamon();
+     if (isMt21Mode()) {

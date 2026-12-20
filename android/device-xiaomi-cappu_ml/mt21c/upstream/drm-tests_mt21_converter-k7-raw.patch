@@ -1,0 +1,23 @@
+--- pixel_formats/mt21_converter.c.orig	2026-11-27 17:05:25.394923401 -0600
++++ pixel_formats/mt21_converter.c	2026-11-27 17:05:25.421588194 -0600
+@@ -286,6 +286,20 @@
+     return bitstream.bit_idx;
+   }
+ 
++  if (k == 7 && width == MT21_SUBBLOCK_WIDTH / 2) {
++    // LOCAL FIX (cappu decode-test, 2026-11-27; not in drm-tests): a chroma
++    // half-subblock (V or U, 8x4) whose k field is 6 (k = 7) is stored raw: after
++    // the 8-bit top-right pixel come 31 more 8-bit pixel values in the same
++    // right-to-left, top-to-bottom order, no prediction (3 + 8 + 31 * 8 = 259
++    // bits). Found on MT8173 with noisy chroma; Golomb-decoding it corrupted
++    // exactly one 8x4 chroma subblock. A luma subblock cannot use this (515 bits
++    // > 64 bytes; it becomes a passthrough subblock instead).
++    for (int y = 0; y < height; y++)
++      for (int x = (y == 0 ? width - 2 : width - 1); x >= 0; x--)
++        dest[y * width + x] = read_n_bits(&bitstream, 8);
++    return bitstream.bit_idx;
++  }
++
+   // We process pixels right to left, top to bottom. This is why we use a
+   // right-handed variant of the JPEG-LS prediction algorithm, because we only
+   // have the right neighbor available, not the left.

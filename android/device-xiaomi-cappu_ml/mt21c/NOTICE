@@ -1,0 +1,19 @@
+libmt21c - MT21C to linear YUV (NV12, YV12, I420) converter
+
+This library is a port of the MT21 decompressor from the Chromium project
+(media/gpu/v4l2/mt21/, Copyright 2023 The Chromium Authors) and contains test
+helpers derived from its unit tests. The tests also use a copy of the ChromiumOS
+drm-tests reference converter (pixel_formats/mt21_converter.{c,h}, Copyright 2023
+The ChromiumOS Authors) with one local change, the k=7 raw chroma fix
+(test/ref/drm-tests_mt21_converter_k7raw.c, patch in upstream/); the unmodified
+upstream files are in upstream/. Exact upstream revisions are in UPSTREAM.
+
+Both upstream projects are distributed under the BSD-style licence reproduced in
+LICENSE (Chromium) and upstream/LICENSE.chromiumos (ChromiumOS drm-tests); this
+port is distributed under the same terms. Changes and new files are
+Copyright (C) 2026 The LineageOS Project.
+
+Files derived from upstream are marked "MODIFIED FILE" at the top, with the list of
+changes. The algorithm and the scalar and Neon code of src/mt21c_util.h are
+Chromium's; the port's changes include two decoding fixes (FIX(k7-raw),
+FIX(sym256)), listed at the top of that file.

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 01:26:49 -0600
+Subject: [PATCH 04/23] components: keep the 4K input buffer size below
+ CCodec's cap
+
+CCodec caps every linear input block at kMaxLinearBufferSize (7680 * 4320 *
+2 bytes), less than the 4 * 16 MiB asked for streams above 1080p. The blocks it
+hands over are then smaller than the buffer size the decoder was given, and the
+first QBUF fails: vb2 refuses a DMABUF shorter than sizeimage. Ask for 32 MiB.
+
+Change-Id: I271956688b36d026c565dea3ecd30e08ff4ceb45
+---
+ components/DecodeInterface.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/components/DecodeInterface.cpp b/components/DecodeInterface.cpp
+index db560db..5d9f34a 100644
+--- a/components/DecodeInterface.cpp
++++ b/components/DecodeInterface.cpp
+@@ -27,8 +27,12 @@ constexpr size_t k4KArea = 3840 * 2160;
+ // with the Chrome browser as it is using 2MB buffer size for a 1080p stream, ref:
+ // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
+ constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
+-// Input bitstream buffer size for up to 4k streams.
+-constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
++// Input bitstream buffer size for up to 4k streams. CCodec caps every linear input
++// block at kMaxLinearBufferSize (7680 * 4320 * 2 bytes, CCodecBuffers.h), less than
++// 4 * 16MB: with that, the blocks it hands over are smaller than the buffer size the
++// decoder was given, and the first QBUF fails (vb2 refuses a DMABUF shorter than the
++// format's sizeimage). Twice the 1080p size stays below the cap.
++constexpr size_t kInputBufferSizeFor4K = 2 * kInputBufferSizeFor1080p;
+ 
+ size_t calculateInputBufferSize(size_t area) {
+     if (area > k4KArea) {

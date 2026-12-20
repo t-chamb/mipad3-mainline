@@ -1,0 +1,16 @@
+# Cameras: what libcamera reads in sysfs (file.te, sysfs_camera). It lists
+# /sys/bus/media/devices, reads the uevent file of each entity's device node through
+# /sys/dev/char, and resolves each sensor's of_node link into /sys/firmware/devicetree
+# for the camera ID (bionic's realpath() stats the target). The I2C controller
+# 11010000.i2c carries only the two sensors; its bus number (i2c-3) comes from the
+# probe order, as there is no i2c alias in the device tree, so the label is on the
+# controller.
+# The class directory of the panel backlight: drm_hwcomposer lists it to find the
+# backlight (hal_graphics_composer_default.te). Its links stay sysfs.
+genfscon sysfs /class/backlight                                      u:object_r:sysfs_cappu_backlight:s0
+genfscon sysfs /bus/media                                            u:object_r:sysfs_camera:s0
+genfscon sysfs /devices/platform/soc/15008000.seninf                 u:object_r:sysfs_camera:s0
+genfscon sysfs /devices/platform/soc/15009000.camsv                  u:object_r:sysfs_camera:s0
+genfscon sysfs /devices/platform/soc/15009800.camsv                  u:object_r:sysfs_camera:s0
+genfscon sysfs /devices/platform/soc/11010000.i2c                    u:object_r:sysfs_camera:s0
+genfscon sysfs /firmware/devicetree/base/soc/i2c@11010000            u:object_r:sysfs_camera:s0

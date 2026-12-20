@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="org.lineageos.cappu.lineagesdk.overlay">
+    <application android:hasCode="false"/>
+    <overlay android:targetPackage="lineageos.platform"
+             android:priority="0"
+             android:isStatic="true" />
+</manifest>

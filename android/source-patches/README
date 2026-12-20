@@ -1,0 +1,61 @@
+Changes to other projects of the LineageOS 24 tree
+==================================================
+
+The device tree (../device-xiaomi-cappu_ml) builds against LineageOS 24
+(android-17.0.0_r1, manifest branch lineage-24.0) with these changes.
+tools/sync-from-work.sh writes the files.
+
+  external-v4l2_codec2/       a series of 23 patches on 6685af1c6546 (the revision of the
+                              manifest): the MT8173 decoder and encoders as Codec2
+                              components. Apply with "git am". README, "Hardware video".
+  hardware-libcamera.diff     libcamera is not a project of the tree. Upstream libcamera
+                              (git.libcamera.org/libcamera/libcamera.git) at 7ae183f58d7c
+                              (v0.8.0-63), cloned to hardware/libcamera, plus this diff
+                              ("git apply"). The branch it comes from has merges, so it is
+                              one diff; hardware-libcamera.commits lists the subjects of
+                              its 44 commits. README, "Cameras".
+  external-minigbm.diff       against ce79bbee67b3. Give up DRM master after opening the
+                              card node (the composer needs it), no scanout flag for
+                              buffers the composer asks for (the display has no planes
+                              for them and the composer draws them with the GPU), NV12
+                              buffers padded for the video encoders, camera preview
+                              buffers as RGBX, no padding to 64 lines for one-line BLOB
+                              buffers, and a colour info query that fails for an
+                              unregistered handle.
+  external-drm_hwcomposer.diff
+                              against 87daba89b05f. The backlight's scale from a property
+                              (ro.vendor.hwc.drm.backlight_scale), which replaces what
+                              sysfs reports whenever it is set (the tablet's driver
+                              reports none), and 1 as the lowest brightness.
+  hardware-lineage-interfaces.diff
+                              against 4f6225db0d3c. The camera provider ignores SIGPIPE
+                              (a dumpsys that stops reading killed it), and the light HAL
+                              sets the brightness before the timer trigger.
+  external-libyaml.diff       against 318d5470782b. Visible to hardware/libcamera.
+  system-vold-fsck-timeout.diff
+                              against 11d8982f824d. 300 s for the check of an untrusted
+                              volume, 45 s in AOSP.
+
+The five plain diffs of projects of the tree are against the revision the manifest
+gave when the tree was last synced (drm_hwcomposer and libyaml: the tag
+android-17.0.0_r1) and apply with "git apply" in the project's directory.
+
+Files the device tree needs and this repository does not carry
+--------------------------------------------------------------
+
+Six binaries are left out. The build fails without them: they are the sources of
+modules in mesa-prebuilt/Android.bp and firmware/Android.bp.
+
+  device/xiaomi/cappu_ml/mesa-prebuilt/lib64/
+    vulkan.powervr.so        Mesa's libvulkan_powervr_mesa.so
+    libgallium_dri.so        Mesa's libgallium_dri.so
+    libEGL_mesa.so           Mesa's libEGL.so
+    libGLESv2_mesa.so        Mesa's libGLESv2.so
+                             Mesa 26.3.1 with ../mesa-26.3-cappu/0001 to 0007, built as
+                             ../mesa-26.3-BUILD-NOTES.txt says.
+  device/xiaomi/cappu_ml/firmware/mediatek/mt8173/
+    vpu_d.bin, vpu_p.bin     the MT8173 VPU firmware of linux-firmware
+                             (mediatek/mt8173/, release 20260319).
+
+The Google apps are MindTheGapps (gitlab.com/MindTheGapps/vendor_gapps, branch
+cinnamonbun, cloned to vendor/gapps), unchanged; WITH_GMS=false builds without them.

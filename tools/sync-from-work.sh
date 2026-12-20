@@ -17,7 +17,9 @@ cp -p $W/cappu-init/cappu-helper.c $W/spike-shell.py $W/mkspike-bootimg.sh $W/bu
       $W/android-sleepwake-soak.sh $W/android-sleepwake-loop.sh $W/hangwatch.sh \
       $W/gputrace-setup.sh $W/stallcap.sh $W/disp-regs.sh $W/ovl-watch.sh \
       $W/android-try-libs.sh $W/android-coldstart-loop.sh $W/hwr-watch.sh \
-      $W/exit-test.sh $W/soak-monitor.sh $W/preloader-peek.py $T/
+      $W/exit-test.sh $W/soak-monitor.sh $W/preloader-peek.py $W/los-boot-ramoops.py $T/
+# the configuration the boot image's toybox was built with
+cp -p $W/toybox-build/.config $T/toybox.config
 for f in spike-loop.sh spike-park.sh pull-crashlog.sh wait-then-loop.sh spike-soak.sh \
          boot-recovery-image.sh boot-variant.sh resume-after-reset.sh; do
   sed -E \
@@ -27,18 +29,50 @@ for f in spike-loop.sh spike-park.sh pull-crashlog.sh wait-then-loop.sh spike-so
   chmod +x $T/$f
 done
 
-# the Android device tree, without the prebuilt Mesa libraries (see android/mesa-prebuilt)
-A=${CAPPU_ANDROID:-/mnt/aosp/lineage-24.0}/device/xiaomi/cappu_ml
-[ -d $A ] && rsync -a --delete --exclude 'mesa-prebuilt/lib64/*.so' $A/ $T/../android/device-xiaomi-cappu_ml/
-[ -d $A/../../../external/minigbm ] && git -C $A/../../../external/minigbm diff > $T/../android/minigbm-drop-master.patch
+# the Android device tree, without its binaries: the prebuilt Mesa libraries (built as
+# android/mesa-26.3-BUILD-NOTES.txt says) and the VPU firmware (from linux-firmware, see
+# firmware/Android.bp); android/source-patches/README lists the six files
+R=${CAPPU_ANDROID:-/mnt/aosp/lineage-24.0}
+A=$R/device/xiaomi/cappu_ml
+[ -d $A ] && rsync -a --delete --exclude 'mesa-prebuilt/lib64/*.so' \
+  --exclude 'firmware/mediatek/mt8173/*.bin' --exclude '*.orig' \
+  $A/ $T/../android/device-xiaomi-cappu_ml/
+# the changes to other projects of the Android tree (android/source-patches/README)
+P=$T/../android/source-patches
+if [ -d $R/external/minigbm ]; then
+  mkdir -p $P
+  # working-tree changes against the revision of the manifest
+  git -C $R/system/vold diff > $P/system-vold-fsck-timeout.diff
+  git -C $R/external/drm_hwcomposer diff > $P/external-drm_hwcomposer.diff
+  git -C $R/external/libyaml diff > $P/external-libyaml.diff
+  git -C $R/hardware/lineage/interfaces diff > $P/hardware-lineage-interfaces.diff
+  # minigbm: two commits and the working tree
+  git -C $R/external/minigbm diff ce79bbee67b3e2ea7abb110e1415e9ceceaa6471 > $P/external-minigbm.diff
+  # v4l2_codec2: a series
+  rm -rf $P/external-v4l2_codec2
+  git -C $R/external/v4l2_codec2 format-patch -q --no-signature --zero-commit \
+    6685af1c65467d0b550d7b904418f65059bc3cbb..cappu-2b -o $P/external-v4l2_codec2
+  # libcamera is not a project of the tree, and its branch has merges: one diff against
+  # upstream, and the list of the commits
+  L=7ae183f58d7c2ee8643f002560d3a616e2a77726
+  git -C $R/hardware/libcamera diff $L cappu-android-soong > $P/hardware-libcamera.diff
+  git -C $R/hardware/libcamera log --reverse --no-merges --format='%h %s' $L..cappu-android-soong \
+    > $P/hardware-libcamera.commits
+fi
 # Mesa for Android: the recipe, the cross file and the one source change
 M=${CAPPU_MESA:-/mnt/aosp/mainline/mesa-android}
 [ -d $M ] && cp -p $M/BUILD-NOTES.txt $T/../android/mesa-BUILD-NOTES.txt \
   && cp -p $M/android-aarch64.cross $T/../android/mesa-android-aarch64.cross \
   && cp -p $M/pvr-android.patch $T/../android/mesa-pvr-android.patch
 M3=${CAPPU_MESA3:-/mnt/aosp/mainline/mesa-android-26.3}
-[ -d $M3 ] && cp -p $M3/BUILD-NOTES.txt $T/../android/mesa-26.3-BUILD-NOTES.txt \
-  && cp -p $M3/pvr-android.patch $T/../android/mesa-26.3-pvr-android.patch
+[ -d $M3 ] && cp -p $M3/BUILD-NOTES.txt $T/../android/mesa-26.3-BUILD-NOTES.txt
+# the Mesa 26.3 source changes as a series (NOTES.txt beside them is written by hand)
+MS=${CAPPU_MESA_SRC:-/mnt/aosp/mainline/mesa-26.3.1}
+if git -C $MS rev-parse -q --verify cappu-26.3-wt >/dev/null 2>&1; then
+  rm -f $T/../android/mesa-26.3-cappu/0*.patch
+  git -C $MS format-patch -q --no-signature --zero-commit \
+    fec8830e9c94b1d67f3d8469467d5529fb2978cd..cappu-26.3-wt -o $T/../android/mesa-26.3-cappu
+fi
 # the kernel's working tree against its branch head, and the panel driver in full
 K=${CAPPU_KERNEL:-/mnt/aosp/mainline/src/linux}
 [ -d $K/.git ] && git -C $K diff > $T/../patches/linux-uncommitted.diff \

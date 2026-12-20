@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 03:39:41 -0600
+Subject: [PATCH 11/23] v4l2: keep the encoder bitrate inside the range of the
+ device
+
+The encoder interface takes up to 50 Mbit/s for every codec, but a
+driver refuses a bitrate outside the range of its bitrate control, and
+V4L2Encoder then fails to initialize (or reports an error on a bitrate
+change). The MT8173 VP8 encoder takes at most 9 Mbit/s.
+
+Clamp the bitrate to the control's range and log it.
+
+Change-Id: I9854e20d4656084fc4c79425f9513beda8a05102
+---
+ v4l2/V4L2Encoder.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+index 3a46f0f..1d7cd4b 100644
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -8,6 +8,9 @@
+ #include <v4l2_codec2/v4l2/V4L2Encoder.h>
+ 
+ #include <stdint.h>
++#include <string.h>
++
++#include <algorithm>
+ #include <optional>
+ #include <utility>
+ #include <vector>
+@@ -155,6 +158,24 @@ bool V4L2Encoder::setBitrate(uint32_t bitrate) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+ 
++    // The component's interface takes up to 50 Mbit/s for every codec, while a driver refuses
++    // a bitrate outside the range of its control (the MT8173 VP8 encoder takes at most
++    // 9 Mbit/s), and a refused bitrate fails the encoder. Encode at the nearest bitrate the
++    // driver takes instead.
++    struct v4l2_queryctrl query;
++    memset(&query, 0, sizeof(query));
++    query.id = V4L2_CID_MPEG_VIDEO_BITRATE;
++    if (mDevice->ioctl(VIDIOC_QUERYCTRL, &query) == 0 && query.minimum >= 0 &&
++        query.maximum >= query.minimum) {
++        uint32_t clamped = std::clamp(bitrate, static_cast<uint32_t>(query.minimum),
++                                      static_cast<uint32_t>(query.maximum));
++        if (clamped != bitrate) {
++            ALOGW("Bitrate %u is outside the range of the device (%d-%d), using %u", bitrate,
++                  query.minimum, query.maximum, clamped);
++            bitrate = clamped;
++        }
++    }
++
+     if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
+                               {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, bitrate)})) {
+         ALOGE("Setting bitrate to %u failed", bitrate);

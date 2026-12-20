@@ -1,0 +1,7 @@
+# minigbm's stable-C mapper (mapper.minigbm.so, AIDL IMapper version 5), declared as
+# "mapper/minigbm" in /vendor/etc/vintf/manifest/mapper.minigbm.xml. Every gralloc user
+# looks it up with isDeclared() before loading it (libui's Gralloc5): without a label it
+# is default_android_service, which no client may find, and in enforcing mode libui
+# falls back to the HIDL mapper, which this vendor does not have. Cuttlefish labels its
+# minigbm mapper the same way.
+mapper/minigbm      u:object_r:hal_graphics_mapper_service:s0

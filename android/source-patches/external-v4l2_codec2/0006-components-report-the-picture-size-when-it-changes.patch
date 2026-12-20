@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 01:26:49 -0600
+Subject: [PATCH 06/23] components: report the picture size when it changes
+
+The component never updated C2StreamPictureSizeInfo::output, so after a
+resolution change CCodec only learned the new crop. In byte buffer mode it
+sizes its buffers by the output format's width and height: after a change to
+a larger size every frame failed to be copied ("grabBuffer failed") and the
+codec stopped with an error. Send the picture size as a config update with the
+first frame and whenever the visible size changes.
+
+Change-Id: I0553eb470c0e2bb74ba81510489d6f65b8613edf
+---
+ components/DecodeComponent.cpp                      | 13 +++++++++++++
+ .../v4l2_codec2/components/DecodeComponent.h        |  3 +++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/components/DecodeComponent.cpp b/components/DecodeComponent.cpp
+index fd3351e..578dfa2 100644
+--- a/components/DecodeComponent.cpp
++++ b/components/DecodeComponent.cpp
+@@ -548,6 +548,19 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
+     }
+     C2Work* work = it->second.get();
+ 
++    // Tell the client the picture size when it changes (and with the first frame):
++    // CCodec takes the output format's width and height from it, and in byte
++    // buffer mode it sizes its buffers by them, so after a resolution change to a
++    // larger size every frame failed to be copied ("grabBuffer failed") and the
++    // codec stopped with an error. The crop alone does not update them.
++    const Rect& visibleRect = frame->getVisibleRect();
++    if (visibleRect.width() != mLastOutputSize.width ||
++        visibleRect.height() != mLastOutputSize.height) {
++        mLastOutputSize.set(visibleRect.width(), visibleRect.height());
++        C2StreamPictureSizeInfo::output size(0u, visibleRect.width(), visibleRect.height());
++        work->worklets.front()->output.configUpdate.push_back(C2Param::Copy(size));
++    }
++
+     C2ConstGraphicBlock constBlock = std::move(frame)->getGraphicBlock();
+     std::shared_ptr<C2Buffer> buffer = C2Buffer::CreateGraphicBuffer(std::move(constBlock));
+     if (mPendingColorAspectsChange &&
+diff --git a/components/include/v4l2_codec2/components/DecodeComponent.h b/components/include/v4l2_codec2/components/DecodeComponent.h
+index c86deb0..c6fe61f 100644
+--- a/components/include/v4l2_codec2/components/DecodeComponent.h
++++ b/components/include/v4l2_codec2/components/DecodeComponent.h
+@@ -106,6 +106,9 @@ protected:
+     // Output block pool of the component's own, used when the client configured the
+     // basic graphic pool (see getVideoFramePool()). Accessed on the decoder thread.
+     std::shared_ptr<C2BlockPool> mLocalOutputPool;
++    // The visible size of the last output frame, reported to the client as the
++    // picture size (C2StreamPictureSizeInfo::output) whenever it changes.
++    ui::Size mLastOutputSize;
+     // The queue of works that haven't processed and sent to |mDecoder|.
+     std::queue<std::unique_ptr<C2Work>> mPendingWorks;
+     // The works whose input buffers are sent to |mDecoder|. The key is the

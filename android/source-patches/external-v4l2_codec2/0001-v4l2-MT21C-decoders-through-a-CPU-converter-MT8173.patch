@@ -1,0 +1,1161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 00:16:31 -0600
+Subject: [PATCH 01/23] v4l2: MT21C decoders through a CPU converter (MT8173)
+
+The MT8173 decoder (mtk-vcodec-dec) writes only V4L2_PIX_FMT_MT21C, a
+compressed 16x32-tiled format. When the decoder offers MT21C and no linear
+format, V4L2Decoder owns MMAP CAPTURE buffers (cached unless the
+mt21c.cached_capture property says otherwise), converts each dequeued frame
+into the C2 block with libmt21c and requeues the buffer.
+
+The service runs as user mediacodec, as AOSP's Codec2 services do.
+
+Change-Id: Ib48f59f8dae61df9d4be9d0615704d4a1a1ccc61
+---
+ components/DecodeComponent.cpp                |   5 +-
+ components/VideoFramePool.cpp                 |   3 +-
+ .../v4l2_codec2/components/DecodeComponent.h  |   2 +-
+ .../v4l2_codec2/components/VideoDecoder.h     |   5 +-
+ .../v4l2_codec2/components/VideoFrame.h       |   4 +
+ .../v4l2_codec2/components/VideoFramePool.h   |   3 +-
+ .../android.hardware.media.c2-service-v4l2.rc |   2 +-
+ v4l2/Android.bp                               |   6 +
+ v4l2/Mt21Converter.cpp                        | 178 +++++++++
+ v4l2/V4L2Decoder.cpp                          | 353 +++++++++++++++++-
+ v4l2/V4L2Device.cpp                           |  29 +-
+ v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h |  70 ++++
+ v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h   |  57 ++-
+ v4l2/include/v4l2_codec2/v4l2/V4L2Device.h    |  11 +-
+ 14 files changed, 703 insertions(+), 25 deletions(-)
+ create mode 100644 v4l2/Mt21Converter.cpp
+ create mode 100644 v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
+
+diff --git a/components/DecodeComponent.cpp b/components/DecodeComponent.cpp
+index 00880d7..0386e3d 100644
+--- a/components/DecodeComponent.cpp
++++ b/components/DecodeComponent.cpp
+@@ -175,7 +175,8 @@ c2_status_t DecodeComponent::start() {
+ 
+ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Size& size,
+                                                                    HalPixelFormat pixelFormat,
+-                                                                   size_t numBuffers) {
++                                                                   size_t numBuffers,
++                                                                   uint64_t extraUsage) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+ 
+@@ -206,7 +207,7 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
+     }
+ 
+     return VideoFramePool::Create(std::move(blockPool), numBuffers, size, pixelFormat, mIsSecure,
+-                                  mDecoderTaskRunner);
++                                  mDecoderTaskRunner, extraUsage);
+ }
+ 
+ c2_status_t DecodeComponent::stop() {
+diff --git a/components/VideoFramePool.cpp b/components/VideoFramePool.cpp
+index ae5cd34..e99a025 100644
+--- a/components/VideoFramePool.cpp
++++ b/components/VideoFramePool.cpp
+@@ -95,7 +95,7 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
+ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
+         std::shared_ptr<C2BlockPool> blockPool, const size_t numBuffers, const ui::Size& size,
+         HalPixelFormat pixelFormat, bool isSecure,
+-        scoped_refptr<::base::SequencedTaskRunner> taskRunner) {
++        scoped_refptr<::base::SequencedTaskRunner> taskRunner, uint64_t extraUsage) {
+     ALOG_ASSERT(blockPool != nullptr);
+ 
+     uint64_t usage = static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
+@@ -105,6 +105,7 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
+         // CPU access to buffers is only required in byte buffer mode.
+         usage |= C2MemoryUsage::CPU_READ;
+     }
++    usage |= extraUsage;
+     const C2MemoryUsage memoryUsage(usage);
+ 
+     std::unique_ptr<VideoFramePool> pool =
+diff --git a/components/include/v4l2_codec2/components/DecodeComponent.h b/components/include/v4l2_codec2/components/DecodeComponent.h
+index 27905c7..0b66b55 100644
+--- a/components/include/v4l2_codec2/components/DecodeComponent.h
++++ b/components/include/v4l2_codec2/components/DecodeComponent.h
+@@ -72,7 +72,7 @@ protected:
+     // Get the buffer pool.
+     std::unique_ptr<VideoFramePool> getVideoFramePool(const ui::Size& size,
+                                                       HalPixelFormat pixelFormat,
+-                                                      size_t numBuffers);
++                                                      size_t numBuffers, uint64_t extraUsage);
+     // Detect and report works with no-show frame, only used at VP8 and VP9.
+     void detectNoShowFrameWorksAndReportIfFinished(const C2WorkOrdinalStruct& currOrdinal);
+ 
+diff --git a/components/include/v4l2_codec2/components/VideoDecoder.h b/components/include/v4l2_codec2/components/VideoDecoder.h
+index 3e3fec4..9bcd908 100644
+--- a/components/include/v4l2_codec2/components/VideoDecoder.h
++++ b/components/include/v4l2_codec2/components/VideoDecoder.h
+@@ -26,8 +26,11 @@ public:
+     };
+     static const char* DecodeStatusToString(DecodeStatus status);
+ 
++    // |extraUsage| holds C2MemoryUsage bits the decoder needs on top of the
++    // default decoder usage (e.g. CPU_WRITE when it fills the blocks itself).
+     using GetPoolCB = ::base::RepeatingCallback<std::unique_ptr<VideoFramePool>(
+-            const ui::Size& size, HalPixelFormat pixelFormat, size_t numOutputBuffers)>;
++            const ui::Size& size, HalPixelFormat pixelFormat, size_t numOutputBuffers,
++            uint64_t extraUsage)>;
+     using DecodeCB = ::base::OnceCallback<void(DecodeStatus)>;
+     using OutputCB = ::base::RepeatingCallback<void(std::unique_ptr<VideoFrame>)>;
+     using ErrorCB = ::base::RepeatingCallback<void()>;
+diff --git a/components/include/v4l2_codec2/components/VideoFrame.h b/components/include/v4l2_codec2/components/VideoFrame.h
+index b5d7b99..6691e48 100644
+--- a/components/include/v4l2_codec2/components/VideoFrame.h
++++ b/components/include/v4l2_codec2/components/VideoFrame.h
+@@ -35,6 +35,10 @@ public:
+     // Get the read-only C2GraphicBlock, should be called after calling setVisibleRect().
+     C2ConstGraphicBlock getGraphicBlock();
+ 
++    // Get the underlying writable block, for decoders that fill it on the CPU (MT21C
++    // conversion). The block must not be written after the frame was output.
++    std::shared_ptr<C2GraphicBlock> getWritableBlock() const { return mGraphicBlock; }
++
+ private:
+     VideoFrame(std::shared_ptr<C2GraphicBlock> block, std::vector<int> fds);
+ 
+diff --git a/components/include/v4l2_codec2/components/VideoFramePool.h b/components/include/v4l2_codec2/components/VideoFramePool.h
+index 6bebc37..41f4bc7 100644
+--- a/components/include/v4l2_codec2/components/VideoFramePool.h
++++ b/components/include/v4l2_codec2/components/VideoFramePool.h
+@@ -33,7 +33,8 @@ public:
+     static std::unique_ptr<VideoFramePool> Create(
+             std::shared_ptr<C2BlockPool> blockPool, const size_t numBuffers, const ui::Size& size,
+             HalPixelFormat pixelFormat, bool isSecure,
+-            scoped_refptr<::base::SequencedTaskRunner> taskRunner);
++            scoped_refptr<::base::SequencedTaskRunner> taskRunner,
++            uint64_t extraUsage = 0);
+     ~VideoFramePool();
+ 
+     // Get a VideoFrame instance, which will be passed via |cb|.
+diff --git a/service/android.hardware.media.c2-service-v4l2.rc b/service/android.hardware.media.c2-service-v4l2.rc
+index f42824b..31ccbfa 100644
+--- a/service/android.hardware.media.c2-service-v4l2.rc
++++ b/service/android.hardware.media.c2-service-v4l2.rc
+@@ -1,6 +1,6 @@
+ service android-hardware-media-c2-v4l2-hal /vendor/bin/hw/android.hardware.media.c2-service-v4l2
+     class hal
+-    user media
++    user mediacodec
+     group mediadrm drmrpc
+     ioprio rt 4
+     task_profiles ProcessCapacityHigh
+diff --git a/v4l2/Android.bp b/v4l2/Android.bp
+index fe8043b..518e9be 100644
+--- a/v4l2/Android.bp
++++ b/v4l2/Android.bp
+@@ -16,6 +16,7 @@ cc_library {
+     ],
+ 
+     srcs: [
++        "Mt21Converter.cpp",
+         "V4L2ComponentCommon.cpp",
+         "V4L2ComponentFactory.cpp",
+         "V4L2ComponentStore.cpp",
+@@ -33,6 +34,11 @@ cc_library {
+     header_libs: [
+         "libcodec2_internal",
+     ],
++    // MT21C -> NV12 CPU converter (port of Chromium's MT21 decompressor), see
++    // Mt21Converter.h. Provided by the device tree (device/xiaomi/cappu_ml/mt21c).
++    static_libs: [
++        "libmt21c",
++    ],
+     shared_libs: [
+         "android.hardware.graphics.common@1.0",
+         "libc2plugin_store",
+diff --git a/v4l2/Mt21Converter.cpp b/v4l2/Mt21Converter.cpp
+new file mode 100644
+index 0000000..f49411b
+--- /dev/null
++++ b/v4l2/Mt21Converter.cpp
+@@ -0,0 +1,178 @@
++// Copyright (C) 2026 The LineageOS Project
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//#define LOG_NDEBUG 0
++#define ATRACE_TAG ATRACE_TAG_VIDEO
++#define LOG_TAG "Mt21Converter"
++
++#include <v4l2_codec2/v4l2/Mt21Converter.h>
++
++#include <algorithm>
++
++#include <C2Buffer.h>
++#include <cutils/properties.h>
++#include <log/log.h>
++#include <utils/Trace.h>
++
++#include <mt21c.h>
++#include <v4l2_codec2/common/Common.h>
++
++namespace android {
++namespace {
++
++constexpr unsigned kMaxThreads = 6;  // MT8173/MT8176 core count
++
++// Threads per conversion (the decoder thread included) by coded area, for
++// the advertised frame rates with headroom on a thermally throttled SoC.
++// Measured on cappu (MT8176) with natural content: the conversion runs on the decoder
++// thread, so it must stay well inside the frame slot. Below 720p one thread is
++// enough for a cached source. From 720p up two: a 720p frame takes about 6 ms
++// on one A72 at full speed but about 24 ms with the A72s capped at 507 MHz
++// (seen at 62 C), which misses the 16.7 ms slot of 720p60.
++unsigned threadsForArea(size_t codedArea, bool cachedSource) {
++    if (codedArea < 1280 * 720) return cachedSource ? 1 : 2;
++    if (codedArea <= 2048 * 1088) return 2;
++    return 4;
++}
++
++class CpuMt21Converter : public Mt21Converter {
++public:
++    CpuMt21Converter() = default;
++    ~CpuMt21Converter() override {
++        if (mConverter) mt21c_destroy(mConverter);
++    }
++
++    // MMAP buffers. Whether they are cached is V4L2Decoder's decision (the
++    // cached-capture property and the VP9 kernel caveat); this converter only
++    // reads them.
++    enum v4l2_memory captureMemory() const override { return V4L2_MEMORY_MMAP; }
++    bool readsOnCpu() const override { return true; }
++    uint64_t outputUsage() const override { return C2MemoryUsage::CPU_WRITE; }
++
++    bool configure(const struct v4l2_format& format, const Rect& visibleRect,
++                   bool cachedSource) override;
++    bool convert(const V4L2ReadableBuffer& src, VideoFrame& dst) override;
++
++private:
++    mt21c_converter* mConverter = nullptr;
++    unsigned mThreads = 0;
++    struct v4l2_pix_format_mplane mPix = {};
++    Rect mVisibleRect;
++};
++
++bool CpuMt21Converter::configure(const struct v4l2_format& format, const Rect& visibleRect,
++                                 bool cachedSource) {
++    const struct v4l2_pix_format_mplane& pix = format.fmt.pix_mp;
++    if (pix.pixelformat != V4L2_PIX_FMT_MT21C || pix.num_planes != 2 ||
++        pix.plane_fmt[0].bytesperline == 0 || pix.plane_fmt[0].sizeimage == 0 ||
++        pix.plane_fmt[1].sizeimage == 0) {
++        ALOGE("%s(): not a 2-plane MT21C format", __func__);
++        return false;
++    }
++    mPix = pix;
++    mVisibleRect = visibleRect;
++
++    unsigned threads = property_get_int32("ro.vendor.v4l2_codec2.mt21c.threads", 0);
++    if (threads == 0) {
++        threads = threadsForArea(static_cast<size_t>(pix.plane_fmt[0].bytesperline) * pix.height,
++                                 cachedSource);
++    }
++    threads = std::clamp(threads, 1u, kMaxThreads);
++    if (!mConverter || threads != mThreads) {
++        if (mConverter) mt21c_destroy(mConverter);
++        mConverter = mt21c_create(threads);
++        if (!mConverter) {
++            ALOGE("%s(): mt21c_create(%u) failed", __func__, threads);
++            mThreads = 0;
++            return false;
++        }
++        mThreads = threads;
++    }
++    ALOGI("%s(): MT21C %ux%u (stride %u, sizeimage %u/%u), visible %s, %s source, "
++          "%u thread(s), %s",
++          __func__, pix.width, pix.height, pix.plane_fmt[0].bytesperline,
++          pix.plane_fmt[0].sizeimage, pix.plane_fmt[1].sizeimage, toString(visibleRect).c_str(),
++          cachedSource ? "cached" : "uncached", mThreads, mt21c_have_neon() ? "Neon" : "scalar");
++    return true;
++}
++
++bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
++    ATRACE_CALL();
++    if (!mConverter) {
++        ALOGE("%s(): not configured", __func__);
++        return false;
++    }
++    if (src.planesCount() != 2) {
++        ALOGE("%s(): not a 2-plane buffer", __func__);
++        return false;
++    }
++
++    // The footer basis is the format's sizeimage: the firmware is given
++    // picinfo.fb_sz (= sizeimage) and puts each plane's footer against it.
++    // The buffer must be at least that long; a longer buffer (CREATE_BUFS,
++    // DMABUF) must not move the footer.
++    struct mt21c_src in = {};
++    in.y = static_cast<const uint8_t*>(src.getPlaneMapping(0));
++    in.uv = static_cast<const uint8_t*>(src.getPlaneMapping(1));
++    in.y_len = mPix.plane_fmt[0].sizeimage;
++    in.uv_len = mPix.plane_fmt[1].sizeimage;
++    in.y_buf_len = src.getPlaneSize(0);
++    in.uv_buf_len = src.getPlaneSize(1);
++    in.stride = mPix.plane_fmt[0].bytesperline;
++    in.coded_height = mPix.height;
++    in.y_footer = MT21C_FOOTER_AUTO;
++    in.uv_footer = MT21C_FOOTER_AUTO;
++    if (!in.y || !in.uv) {
++        ALOGE("%s(): failed to map the MT21C buffer", __func__);
++        return false;
++    }
++    if (in.y_buf_len < in.y_len || in.uv_buf_len < in.uv_len) {
++        ALOGE("%s(): buffer planes %zu/%zu are smaller than sizeimage %zu/%zu", __func__,
++              in.y_buf_len, in.uv_buf_len, in.y_len, in.uv_len);
++        return false;
++    }
++
++    std::shared_ptr<C2GraphicBlock> block = dst.getWritableBlock();
++    C2GraphicView view = block->map().get();
++    if (view.error() != C2_OK) {
++        ALOGE("%s(): failed to map the output block: %d", __func__, view.error());
++        return false;
++    }
++    const C2PlanarLayout layout = view.layout();
++    uint8_t* const* data = view.data();
++    const C2PlaneInfo& yInfo = layout.planes[C2PlanarLayout::PLANE_Y];
++    const C2PlaneInfo& uInfo = layout.planes[C2PlanarLayout::PLANE_U];
++    // libmt21c writes NV12 (CbCr interleaved, Cb first), which is what minigbm
++    // allocates for YCBCR_420_888 with video decoder usage.
++    if (layout.type != C2PlanarLayout::TYPE_YUV || yInfo.colInc != 1 || uInfo.colInc != 2 ||
++        data[C2PlanarLayout::PLANE_V] != data[C2PlanarLayout::PLANE_U] + 1) {
++        ALOGE("%s(): output block is not NV12", __func__);
++        return false;
++    }
++
++    // Convert from the frame origin to the bottom-right corner of the visible
++    // rectangle (the visible rectangle normally starts at 0,0).
++    const unsigned width = std::min<unsigned>(mVisibleRect.right, view.width());
++    const unsigned height = std::min<unsigned>(mVisibleRect.bottom, view.height());
++    struct mt21c_dst out = {data[C2PlanarLayout::PLANE_Y], static_cast<size_t>(yInfo.rowInc),
++                            data[C2PlanarLayout::PLANE_U], static_cast<size_t>(uInfo.rowInc)};
++    const int ret = mt21c_convert(mConverter, &in, &out, width, height);
++    if (ret != 0) {
++        ALOGE("%s(): mt21c_convert(%ux%u, coded %ux%u, sizeimage %zu/%zu, buffer %zu/%zu) "
++              "failed: %d",
++              __func__, width, height, in.stride, in.coded_height, in.y_len, in.uv_len,
++              in.y_buf_len, in.uv_buf_len, ret);
++        return false;
++    }
++    return true;
++}
++
++}  // namespace
++
++// static
++std::unique_ptr<Mt21Converter> Mt21Converter::createCpu() {
++    return std::make_unique<CpuMt21Converter>();
++}
++
++}  // namespace android
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 52b63b1..c3eb7e4 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -9,6 +9,7 @@
+ #include <v4l2_codec2/v4l2/V4L2Decoder.h>
+ 
+ #include <stdint.h>
++#include <string.h>
+ 
+ #include <algorithm>
+ #include <vector>
+@@ -16,6 +17,7 @@
+ #include <base/bind.h>
+ #include <base/files/scoped_file.h>
+ #include <base/memory/ptr_util.h>
++#include <cutils/properties.h>
+ #include <log/log.h>
+ #include <utils/Trace.h>
+ 
+@@ -31,6 +33,44 @@ namespace {
+ // Extra buffers for transmitting in the whole video pipeline.
+ constexpr size_t kNumExtraOutputBuffers = 4;
+ 
++// MT21C mode: CAPTURE buffers beyond V4L2_CID_MIN_BUFFERS_FOR_CAPTURE (the
++// DPB). They never leave the decoder: one is being converted, one is being
++// decoded into, the rest is slack for frames waiting for an output block and,
++// on kernels without the mtk-vcodec DPB refresh fix (which before it only
++// refreshed the DPB size when both dimensions changed), for a stale DPB size
++// after a mid-stream resolution change. 4K buffers are 12 MiB each, so one
++// fewer there.
++size_t numExtraMt21Buffers(const struct v4l2_format& format) {
++    const size_t area = static_cast<size_t>(format.fmt.pix_mp.width) * format.fmt.pix_mp.height;
++    return area <= 2048 * 1088 ? 4 : 3;
++}
++
++// MT21C mode, ro.vendor.v4l2_codec2.mt21c.cached_capture (overridden by
++// vendor.v4l2_codec2.mt21c.cached_capture if set):
++//   auto (default)  cached CAPTURE buffers for every codec except VP9
++//   all             cached for every codec
++//   none            never cached
++// Cached buffers make the CPU conversion about 20% faster (an uncached source
++// costs +18-23% on a Cortex-A72 and +29-40% on a Cortex-A53, measured on
++// cappu). VP9 is the exception by default: mtk-vcodec kernels before the fix
++// "keep the VP9 show_existing_frame copy coherent" implement
++// show_existing_frame with a kernel memcpy between two CAPTURE buffers through
++// cacheable mappings without cache maintenance (vdec_vp9_if.c
++// vp9_swap_frm_bufs()), which can show stale pixels when the buffers are
++// cached. Set "all" on kernels that have the fix.
++bool mt21CachedCapture(VideoCodec codec) {
++    char value[PROPERTY_VALUE_MAX];
++    if (property_get("vendor.v4l2_codec2.mt21c.cached_capture", value, "") <= 0) {
++        property_get("ro.vendor.v4l2_codec2.mt21c.cached_capture", value, "auto");
++    }
++    if (strcmp(value, "all") == 0) return true;
++    if (strcmp(value, "none") == 0) return false;
++    if (strcmp(value, "auto") != 0) {
++        ALOGW("Unknown mt21c.cached_capture value \"%s\", using auto", value);
++    }
++    return codec != VideoCodec::VP9;
++}
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -94,6 +134,12 @@ V4L2Decoder::~V4L2Decoder() {
+ 
+     mWeakThisFactory.InvalidateWeakPtrs();
+ 
++    // MT21C buffers still referenced would make deallocateBuffers() fail.
++    while (!mPendingMt21Frames.empty()) {
++        mPendingMt21Frames.pop();
++    }
++    mMt21OutputFrame.reset();
++
+     // Streamoff input and output queue.
+     if (mOutputQueue) {
+         mOutputQueue->streamoff();
+@@ -230,6 +276,12 @@ bool V4L2Decoder::setupInitialOutput() {
+         return false;
+     }
+ 
++    if (isMt21Mode()) {
++        // Only the format: no CAPTURE buffer before the first resolution change
++        // (see isMt21Mode() in the header).
++        return true;
++    }
++
+     if (!startOutputQueue(1, V4L2_MEMORY_DMABUF)) {
+         ALOGE("Failed to start initialy output queue");
+         return false;
+@@ -284,17 +336,157 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
+         }
+     }
+ 
++    // No linear format: MT8173 only outputs MT21C, which needs a converter.
++    if (maybeEnableMt21Mode()) {
++        mDevice->getSupportedResolution(V4L2_PIX_FMT_MT21C, &minResolution, &maxResolution);
++        if (minResolution.isEmpty()) {
++            minResolution.set(128, 128);
++        }
++        if (mOutputQueue->setFormat(V4L2_PIX_FMT_MT21C, minResolution, 0) != std::nullopt) {
++            return true;
++        }
++        mMt21Converter.reset();
++    }
++
+     ALOGE("Failed to find supported pixel format");
+     return false;
+ }
+ 
++bool V4L2Decoder::maybeEnableMt21Mode() {
++    if (isMt21Mode()) return true;
++
++    const std::vector<uint32_t> formats =
++            mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++    if (std::find(formats.begin(), formats.end(), V4L2_PIX_FMT_MT21C) == formats.end()) {
++        return false;
++    }
++    if (mIsSecure) {
++        ALOGE("MT21C output cannot be converted for secure playback");
++        return false;
++    }
++
++    // mtk-vcodec-dec (MT8173) waits for the decode-done interrupt only when the
++    // first NAL of an OUTPUT buffer is a slice (vdec_h264_if.c), so whole
++    // access units that start with SPS/PPS/SEI/AUD fail. Until the kernel
++    // handles access units, H.264 needs an explicit opt-in.
++    if (mCodec == VideoCodec::H264 &&
++        !property_get_bool("ro.vendor.v4l2_codec2.mt21c.h264", false)) {
++        ALOGE("H.264 on an MT21C decoder needs a kernel that accepts whole access units; "
++              "set ro.vendor.v4l2_codec2.mt21c.h264=true once it does");
++        return false;
++    }
++
++    // ro.vendor.v4l2_codec2.mt21c.converter: "cpu" (default) or "none". An MDP
++    // (mtk-mdp mem2mem) converter would be selected here as "mdp".
++    char converter[PROPERTY_VALUE_MAX];
++    property_get("ro.vendor.v4l2_codec2.mt21c.converter", converter, "cpu");
++    if (strcmp(converter, "cpu") == 0) {
++        mMt21Converter = Mt21Converter::createCpu();
++    } else {
++        ALOGE("MT21C converter \"%s\" not available", converter);
++    }
++    if (!mMt21Converter) return false;
++
++    mMt21Cached = mMt21Converter->readsOnCpu() && mt21CachedCapture(mCodec);
++    ALOGI("Decoder outputs MT21C only: converting to NV12 with the %s converter, %s CAPTURE "
++          "buffers",
++          converter, mMt21Cached ? "cached" : "uncached");
++    return true;
++}
++
++enum v4l2_memory V4L2Decoder::outputMemory() const {
++    return isMt21Mode() ? mMt21Converter->captureMemory() : V4L2_MEMORY_DMABUF;
++}
++
++bool V4L2Decoder::queueFreeMt21Buffers() {
++    ALOG_ASSERT(isMt21Mode());
++
++    if (!mOutputQueue->isStreaming()) return true;
++    while (std::optional<V4L2WritableBufferRef> buffer = mOutputQueue->getFreeBuffer()) {
++        const size_t bufferId = buffer->bufferId();
++        // The CPU never writes MT21C: skip the cache clean at QBUF. vb2 still
++        // invalidates at DQBUF.
++        if (mMt21Cached) buffer->addFlags(V4L2_BUF_FLAG_NO_CACHE_CLEAN);
++        if (!std::move(*buffer).queueMMap()) {
++            ALOGE("%s(): Failed to QBUF MT21C buffer %zu", __func__, bufferId);
++            return false;
++        }
++    }
++    return true;
++}
++
++void V4L2Decoder::processPendingMt21Frames() {
++    ATRACE_CALL();
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++    ALOG_ASSERT(isMt21Mode());
++
++    if (mState == State::Error) return;
++
++    while (!mPendingMt21Frames.empty()) {
++        if (!mMt21OutputFrame) {
++            // onVideoFrameReady() calls back in here once a block is available.
++            tryFetchVideoFrame();
++            return;
++        }
++
++        PendingMt21Frame pending = std::move(mPendingMt21Frames.front());
++        mPendingMt21Frames.pop();
++        std::unique_ptr<VideoFrame> frame = std::move(mMt21OutputFrame);
++
++        // The CPU converter is synchronous. An asynchronous (MDP) converter would
++        // keep |pending| and |frame| until its completion callback, which would
++        // then run the three steps below.
++        if (!mMt21Converter->convert(*pending.buffer, *frame)) {
++            ALOGE("Failed to convert MT21C frame (bitstreamId=%d)", pending.bitstreamId);
++            onError();
++            return;
++        }
++        // Release the MT21C buffer (back to the free list) and requeue it.
++        pending.buffer.reset();
++        if (!queueFreeMt21Buffers()) {
++            onError();
++            return;
++        }
++
++        ALOGV("Send output frame(bitstreamId=%d) to client", pending.bitstreamId);
++        frame->setBitstreamId(pending.bitstreamId);
++        frame->setVisibleRect(mVisibleRect);
++        mOutputCb.Run(std::move(frame));
++    }
++
++    // Every frame decoded before the LAST buffer is out: the drain is complete
++    // (DECODER_CMD START was sent when the LAST buffer was dequeued).
++    if (mMt21DrainLastSeen) {
++        mMt21DrainLastSeen = false;
++        if (mDrainCb) {
++            ALOGV("All buffers are drained.");
++            std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kOk);
++            setState(State::Idle);
++        }
++    }
++
++    if (mMt21ResolutionChangePending) {
++        mMt21ResolutionChangePending = false;
++        if (!changeResolution()) {
++            onError();
++        }
++        return;  // changeResolution() fetches the next block.
++    }
++
++    // Fetch the block for the next frame ahead of time.
++    tryFetchVideoFrame();
++}
++
+ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+ 
+     const std::optional<struct v4l2_format> format = getFormatInfo();
+-    std::optional<size_t> numOutputBuffers = getNumOutputBuffers();
+-    if (!format || !numOutputBuffers) {
++    if (!format) {
++        return false;
++    }
++    std::optional<size_t> numOutputBuffers = getNumOutputBuffers(*format);
++    if (!numOutputBuffers) {
+         return false;
+     }
+     *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
+@@ -331,14 +523,19 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+         mReuseFrameQueue.pop();
+     }
+ 
+-    const size_t adjustedNumOutputBuffers =
+-            mOutputQueue->allocateBuffers(*numOutputBuffers, memory);
++    const size_t adjustedNumOutputBuffers = mOutputQueue->allocateBuffers(
++            *numOutputBuffers, memory, mMt21Cached ? V4L2_MEMORY_FLAG_NON_COHERENT : 0);
+     if (adjustedNumOutputBuffers == 0) {
+         ALOGE("Failed to allocate output buffer.");
+         return false;
+     }
+ 
+     ALOGV("Allocated %zu output buffers.", adjustedNumOutputBuffers);
++    if (isMt21Mode()) {
++        if (!mMt21Converter->configure(*adjustedFormat, mVisibleRect, mMt21Cached)) {
++            return false;
++        }
++    }
+     if (!mOutputQueue->streamon()) {
+         ALOGE("Failed to streamon output queue.");
+         return false;
+@@ -366,7 +563,7 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB
+     // To determine if the DRC is pending, the access to the frame data is
+     // required. It's not possible to access the frame directly for the secure
+     // playback, so this check must be skipped. b/279834186
+-    if (!mIsSecure && mInitialEosBuffer && !mPendingDRC)
++    if (!mIsSecure && noStreamYet() && !mPendingDRC)
+         mPendingDRC = waitForDRC(buffer->dmabuf, mCodec);
+ 
+     mDecodeRequests.push(DecodeRequest(std::move(buffer), std::move(decodeCb)));
+@@ -425,6 +622,24 @@ void V4L2Decoder::pumpDecodeRequest() {
+                 return;
+             }
+ 
++            // MT21C mode has no initial EOS buffer, so the CAPTURE queue is not
++            // streaming until the first resolution change. mtk-vcodec keeps the
++            // input buffer that carries the stream header queued until CAPTURE
++            // is set up, so with every input buffer dequeued and no stream yet
++            // there was no header: complete the drain now instead of waiting for
++            // a resolution change that will not come. This holds whatever
++            // mPendingDRC says: an input that looked like a keyframe can still
++            // have been refused by the driver (corrupt, or a size or profile it
++            // does not decode), and then no resolution change follows.
++            if (isMt21Mode() && noStreamYet()) {
++                ALOGV("Terminate drain, because there was no stream (MT21C)");
++                auto request = std::move(mDecodeRequests.front());
++                mDecodeRequests.pop();
++                mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(request.decodeCb),
++                                                                  VideoDecoder::DecodeStatus::kOk));
++                return;
++            }
++
+             // If output queue is not streaming, then device is unable to notify
+             // whenever draining is finished. (EOS frame cannot be dequeued).
+             // This is likely to happen in the event of that the first resolution
+@@ -445,7 +660,7 @@ void V4L2Decoder::pumpDecodeRequest() {
+             // may trigger config from host side.
+             // Drain can only be finished if we are sure there was no stream = no
+             // single frame in the stack.
+-            if (mInitialEosBuffer && !mPendingDRC) {
++            if (noStreamYet() && !mPendingDRC) {
+                 ALOGV("Terminate drain, because there was no stream");
+                 mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(request.decodeCb),
+                                                                   VideoDecoder::DecodeStatus::kOk));
+@@ -557,6 +772,13 @@ void V4L2Decoder::flush() {
+     // Streamoff both V4L2 queues to drop input and output buffers.
+     const bool isOutputStreaming = mOutputQueue->isStreaming();
+     mDevice->stopPolling();
++    if (isMt21Mode()) {
++        // Decoded frames that were not converted yet are dropped.
++        while (!mPendingMt21Frames.empty()) {
++            mPendingMt21Frames.pop();
++        }
++        mMt21DrainLastSeen = false;
++    }
+     mOutputQueue->streamoff();
+ 
+     // Extract currently enqueued output picture buffers to be queued later first.
+@@ -578,7 +800,31 @@ void V4L2Decoder::flush() {
+ 
+     // Streamon both V4L2 queues.
+     mInputQueue->streamon();
+-    if (isOutputStreaming) {
++    if (isMt21Mode()) {
++        // A resolution change the driver signalled but that was not handled yet,
++        // either deferred (frames were pending) or still in the event queue:
++        // the CAPTURE STREAMOFF above acknowledged it, and mtk-vcodec now
++        // decodes at the new geometry (vb2ops_vdec_stop_streaming() copies
++        // last_decoded_picinfo), so the old buffers must not be requeued.
++        // Events are dequeued after both STREAMOFFs so that one raised by a job
++        // that finished during them is seen too.
++        const bool resolutionChanged =
++                dequeueResolutionChangeEvent() || mMt21ResolutionChangePending;
++        mMt21ResolutionChangePending = false;
++        if (resolutionChanged) {
++            ALOGV("%s(): handling a pending resolution change", __func__);
++            if (!changeResolution()) {
++                onError();
++                return;
++            }
++        } else if (isOutputStreaming) {
++            mOutputQueue->streamon();
++            if (!queueFreeMt21Buffers()) {
++                onError();
++                return;
++            }
++        }
++    } else if (isOutputStreaming) {
+         mOutputQueue->streamon();
+     }
+ 
+@@ -662,6 +908,35 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+         ALOGV("DQBUF from output queue, bufferId=%zu, bitstreamId=%d, bytesused=%zu, isLast=%d",
+               bufferId, bitstreamId, bytesUsed, isLast);
+ 
++        if (isMt21Mode()) {
++            if (bytesUsed > 0) {
++                // Converted (and requeued) by processPendingMt21Frames() below.
++                mPendingMt21Frames.push({std::move(dequeuedBuffer), bitstreamId});
++            } else {
++                // Empty buffer (LAST, or b/168750131): give it straight back.
++                dequeuedBuffer.reset();
++                if (!queueFreeMt21Buffers()) {
++                    onError();
++                    return;
++                }
++            }
++            if (mDrainCb && isLast) {
++                // Restart the decoder now: after the LAST buffer vb2 reports the
++                // CAPTURE queue readable and DQBUF fails with EPIPE until
++                // DECODER_CMD START, so waiting for the conversions would make the
++                // device poller spin. No input is queued until the drain callback
++                // has run (pumpDecodeRequest() waits while Draining), which
++                // processPendingMt21Frames() does once every frame decoded before
++                // LAST is converted.
++                if (!sendV4L2DecoderCmd(true)) {
++                    onError();
++                    return;
++                }
++                mMt21DrainLastSeen = true;
++            }
++            continue;
++        }
++
+         // Get the corresponding VideoFrame of the dequeued buffer.
+         auto it = mFrameAtDevice.find(bufferId);
+         if (it == mFrameAtDevice.end() && isLast) continue;
+@@ -699,9 +974,21 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+         }
+     }
+ 
++    // Convert what was dequeued; this also completes a drain whose LAST buffer
++    // was dequeued.
++    if (isMt21Mode() && outputDequeued) {
++        processPendingMt21Frames();
++        if (mState == State::Error) return;
++    }
++
+     // Handle resolution change event.
+     if (event && dequeueResolutionChangeEvent()) {
+-        if (!changeResolution()) {
++        if (isMt21Mode() && !mPendingMt21Frames.empty()) {
++            // The pending frames still live in the current CAPTURE buffers.
++            ALOGV("Resolution change deferred until %zu frame(s) are converted",
++                  mPendingMt21Frames.size());
++            mMt21ResolutionChangePending = true;
++        } else if (!changeResolution()) {
+             onError();
+             return;
+         }
+@@ -743,8 +1030,14 @@ bool V4L2Decoder::changeResolution() {
+     if (mInitialEosBuffer) {
+         mInitialEosBuffer = nullptr;
+     }
++    if (isMt21Mode()) {
++        mMt21FirstDrcSeen = true;
++    }
+ 
+-    if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_DMABUF)) {
++    // In MT21C mode the CAPTURE buffers are only reference and conversion
++    // buffers: the driver minimum plus numExtraMt21Buffers() is enough. The
++    // client pipeline depth (|mMinNumOutputBuffers|) applies to the pool below.
++    if (!startOutputQueue(isMt21Mode() ? 1 : mMinNumOutputBuffers, outputMemory())) {
+         ALOGE("Failed to start output queue during DRC.");
+         return false;
+     }
+@@ -759,24 +1052,39 @@ bool V4L2Decoder::changeResolution() {
+ 
+     // Release the previous VideoFramePool before getting a new one to guarantee only one pool
+     // exists at the same time.
++    mMt21OutputFrame.reset();
+     mVideoFramePool.reset();
+     // Use flexible pixel 420 format YCBCR_420_888 for 8-bit and P010 for 10-bit.
+     const std::optional<struct v4l2_format> format = getFormatInfo();
+     HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
+                                           ? HalPixelFormat::YCBCR_P010
+                                           : HalPixelFormat::YCBCR_420_888;
+-    mVideoFramePool =
+-            mGetPoolCb.Run(mCodedSize, outputFormat, mOutputQueue->allocatedBuffersCount());
++    const size_t numPoolBuffers =
++            isMt21Mode() ? mMinNumOutputBuffers : mOutputQueue->allocatedBuffersCount();
++    mVideoFramePool = mGetPoolCb.Run(mCodedSize, outputFormat, numPoolBuffers,
++                                     isMt21Mode() ? mMt21Converter->outputUsage() : 0);
+     if (!mVideoFramePool) {
+         ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
+         return false;
+     }
+ 
++    if (isMt21Mode() && !queueFreeMt21Buffers()) {
++        return false;
++    }
++
+     tryFetchVideoFrame();
+     return true;
+ }
+ 
+ bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt) {
++    if (isMt21Mode()) {
++        if (mOutputQueue->setFormat(V4L2_PIX_FMT_MT21C, size, 0) != std::nullopt) {
++            return true;
++        }
++        ALOGE("Failed to set MT21C output format");
++        return false;
++    }
++
+     if (requestedpixfmt != 0) {
+         if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(),
+                       requestedpixfmt) != kSupportedOutputFourccs.end()) {
+@@ -810,6 +1118,17 @@ void V4L2Decoder::tryFetchVideoFrame() {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+ 
++    if (isMt21Mode()) {
++        // Blocks are not queued to the decoder: keep one in hand for the next
++        // conversion. There is no pool before the first resolution change.
++        if (mVideoFramePool && !mMt21OutputFrame &&
++            !mVideoFramePool->getVideoFrame(
++                    ::base::BindOnce(&V4L2Decoder::onVideoFrameReady, mWeakThis))) {
++            ALOGV("%s(): Previous callback is running, ignore.", __func__);
++        }
++        return;
++    }
++
+     if (!mVideoFramePool) {
+         ALOGE("mVideoFramePool is null, failed to get the instance after resolution change?");
+         onError();
+@@ -859,6 +1178,14 @@ void V4L2Decoder::onVideoFrameReady(
+     uint32_t blockId;
+     std::tie(frame, blockId) = std::move(*frameWithBlockId);
+ 
++    if (isMt21Mode()) {
++        mMt21OutputFrame = std::move(frame);
++        if (!mPendingMt21Frames.empty()) {
++            processPendingMt21Frames();
++        }
++        return;
++    }
++
+     std::optional<V4L2WritableBufferRef> outputBuffer;
+     // Find the V4L2 buffer that is associated with this block.
+     auto iter = mBlockIdToV4L2Id.find(blockId);
+@@ -914,7 +1241,7 @@ void V4L2Decoder::onVideoFrameReady(
+     tryFetchVideoFrame();
+ }
+ 
+-std::optional<size_t> V4L2Decoder::getNumOutputBuffers() {
++std::optional<size_t> V4L2Decoder::getNumOutputBuffers(const struct v4l2_format& format) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+ 
+@@ -927,7 +1254,7 @@ std::optional<size_t> V4L2Decoder::getNumOutputBuffers() {
+     }
+     ALOGV("%s() V4L2_CID_MIN_BUFFERS_FOR_CAPTURE returns %u", __func__, ctrl.value);
+ 
+-    return ctrl.value + kNumExtraOutputBuffers;
++    return ctrl.value + (isMt21Mode() ? numExtraMt21Buffers(format) : kNumExtraOutputBuffers);
+ }
+ 
+ std::optional<struct v4l2_format> V4L2Decoder::getFormatInfo() {
+diff --git a/v4l2/V4L2Device.cpp b/v4l2/V4L2Device.cpp
+index f8df182..d84b46b 100644
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -551,6 +551,13 @@ void* V4L2WritableBufferRef::getPlaneMapping(const size_t plane) {
+     return mBufferData->getPlaneMapping(plane);
+ }
+ 
++void V4L2WritableBufferRef::addFlags(uint32_t flags) {
++    DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
++    ALOG_ASSERT(mBufferData);
++
++    mBufferData->mV4l2Buffer.flags |= flags;
++}
++
+ void V4L2WritableBufferRef::setTimeStamp(const struct timeval& timestamp) {
+     DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
+     ALOG_ASSERT(mBufferData);
+@@ -661,6 +668,18 @@ const void* V4L2ReadableBuffer::getPlaneMapping(const size_t plane) const {
+     return mBufferData->getPlaneMapping(plane);
+ }
+ 
++size_t V4L2ReadableBuffer::getPlaneSize(const size_t plane) const {
++    DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
++    ALOG_ASSERT(mBufferData);
++
++    if (plane >= planesCount()) {
++        ALOGE("Invalid plane %zu requested.", plane);
++        return 0;
++    }
++
++    return mBufferData->mV4l2Buffer.m.planes[plane].length;
++}
++
+ size_t V4L2ReadableBuffer::getPlaneBytesUsed(const size_t plane) const {
+     DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
+     ALOG_ASSERT(mBufferData);
+@@ -772,7 +791,7 @@ std::pair<std::optional<struct v4l2_format>, int> V4L2Queue::getFormat() {
+     return std::make_pair(format, 0);
+ }
+ 
+-size_t V4L2Queue::allocateBuffers(size_t count, enum v4l2_memory memory) {
++size_t V4L2Queue::allocateBuffers(size_t count, enum v4l2_memory memory, uint8_t flags) {
+     ATRACE_CALL();
+     DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
+     ALOG_ASSERT(!mFreeBuffers);
+@@ -810,7 +829,8 @@ size_t V4L2Queue::allocateBuffers(size_t count, enum v4l2_memory memory) {
+     reqbufs.count = count;
+     reqbufs.type = mType;
+     reqbufs.memory = memory;
+-    ALOGVQ("Requesting %zu buffers.", count);
++    reqbufs.flags = flags;
++    ALOGVQ("Requesting %zu buffers (flags 0x%x).", count, flags);
+ 
+     ret = mDevice->ioctl(VIDIOC_REQBUFS, &reqbufs);
+     if (ret) {
+@@ -818,6 +838,11 @@ size_t V4L2Queue::allocateBuffers(size_t count, enum v4l2_memory memory) {
+         return 0;
+     }
+     ALOGVQ("Queue %u: got %u buffers.", mType, reqbufs.count);
++    if ((flags & V4L2_MEMORY_FLAG_NON_COHERENT) &&
++        !(reqbufs.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS)) {
++        ALOGW("(%s)Driver ignores V4L2_MEMORY_FLAG_NON_COHERENT, buffers stay uncached",
++              V4L2Device::v4L2BufferTypeToString(mType));
++    }
+ 
+     mMemory = memory;
+ 
+diff --git a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
+new file mode 100644
+index 0000000..9d36abd
+--- /dev/null
++++ b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
+@@ -0,0 +1,70 @@
++// Copyright (C) 2026 The LineageOS Project
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef ANDROID_V4L2_CODEC2_V4L2_MT21_CONVERTER_H
++#define ANDROID_V4L2_CODEC2_V4L2_MT21_CONVERTER_H
++
++#include <linux/videodev2.h>
++#include <stdint.h>
++
++#include <memory>
++
++#include <ui/Rect.h>
++#include <v4l2_codec2/components/VideoFrame.h>
++#include <v4l2_codec2/v4l2/V4L2Device.h>
++
++namespace android {
++
++// Converts the CAPTURE buffers of a decoder that can only produce
++// V4L2_PIX_FMT_MT21C (MediaTek MT8173: compressed, 16x32-tiled, two planes)
++// into the linear YCBCR_420_888 graphic blocks the rest of the pipeline uses.
++//
++// V4L2Decoder switches to this mode when the decoder lists no format from
++// kSupportedOutputFourccs but lists MT21C. In this mode the decoder CAPTURE
++// buffers are owned by V4L2Decoder (captureMemory()), are requeued as soon as
++// they are converted, and the C2 blocks from VideoFramePool are only ever
++// written by the converter.
++//
++// The CPU implementation (libmt21c, a port of Chromium's MT21 decompressor)
++// converts synchronously on the decoder sequence. A hardware implementation on
++// the mtk-mdp mem2mem device would implement the same interface (EXPBUF the
++// MT21C buffer, queue it to the MDP OUTPUT queue, use the block's dmabuf as the
++// MDP CAPTURE buffer) and would need the asynchronous variant noted in
++// V4L2Decoder::processPendingMt21Frames(). It is not implemented: on MT8173 it
++// needs the mtk-mdp single-plane NV12 format, an MDP that actually writes its
++// output on this board, and a fix for the mtk_vpu IPI late-ack race.
++class Mt21Converter {
++public:
++    virtual ~Mt21Converter() = default;
++
++    // Memory type of the decoder CAPTURE queue.
++    virtual enum v4l2_memory captureMemory() const = 0;
++    // True if the converter reads the MT21C buffers with the CPU. Only then
++    // does V4L2Decoder consider cached (V4L2_MEMORY_FLAG_NON_COHERENT) CAPTURE
++    // buffers.
++    virtual bool readsOnCpu() const = 0;
++    // Additional C2MemoryUsage bits for the output blocks.
++    virtual uint64_t outputUsage() const = 0;
++
++    // Called after every (re)allocation of the CAPTURE buffers, with the
++    // CAPTURE format from G_FMT, the visible rectangle and whether the buffers
++    // are cached. Returns false if the format cannot be converted.
++    virtual bool configure(const struct v4l2_format& format, const Rect& visibleRect,
++                           bool cachedSource) = 0;
++
++    // Converts the dequeued MT21C buffer |src| (in the configured format) into
++    // |dst|. Afterwards the pixels inside the visible rectangle are valid.
++    // Returns false on failure, including a buffer smaller than the format's
++    // sizeimage (e.g. one allocated before a resolution change).
++    virtual bool convert(const V4L2ReadableBuffer& src, VideoFrame& dst) = 0;
++
++    // CPU converter. Property ro.vendor.v4l2_codec2.mt21c.threads: unset or 0
++    // = by resolution (see Mt21Converter.cpp), otherwise the thread count
++    // including the calling thread, 1 to 6.
++    static std::unique_ptr<Mt21Converter> createCpu();
++};
++
++}  // namespace android
++
++#endif  // ANDROID_V4L2_CODEC2_V4L2_MT21_CONVERTER_H
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index c825f74..df03dd2 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -24,12 +24,14 @@
+ #include <v4l2_codec2/components/VideoFrame.h>
+ #include <v4l2_codec2/components/VideoFramePool.h>
+ #include <v4l2_codec2/plugin_store/DmabufHelpers.h>
++#include <v4l2_codec2/v4l2/Mt21Converter.h>
+ #include <v4l2_codec2/v4l2/V4L2Device.h>
+ 
+ namespace android {
+ 
+ // Currently we only support flexible pixel 420 format YCBCR_420_888 in Android.
+-// Here is the list of flexible 420 format.
++// Here is the list of flexible 420 format. A decoder that offers none of them but
++// offers MT21C (MT8173) is used through an Mt21Converter, see Mt21Converter.h.
+ constexpr std::initializer_list<uint32_t> kSupportedOutputFourccs = {
+         Fourcc::YU12, Fourcc::YV12, Fourcc::YM12, Fourcc::YM21,
+         Fourcc::NV12, Fourcc::NV21, Fourcc::NM12, Fourcc::NM21,
+@@ -93,7 +95,7 @@ private:
+     void tryFetchVideoFrame();
+     void onVideoFrameReady(std::optional<VideoFramePool::FrameWithBlockId> frameWithBlockId);
+ 
+-    std::optional<size_t> getNumOutputBuffers();
++    std::optional<size_t> getNumOutputBuffers(const struct v4l2_format& format);
+     std::optional<struct v4l2_format> getFormatInfo();
+     Rect getVisibleRect(const ui::Size& codedSize);
+     bool sendV4L2DecoderCmd(bool start);
+@@ -102,6 +104,36 @@ private:
+     void setState(State newState);
+     void onError();
+ 
++    // MT21C mode (see Mt21Converter.h). The decoder CAPTURE queue then holds
++    // MT21C buffers owned by this class; each decoded buffer is converted into a
++    // block from |mVideoFramePool| and queued back to the decoder right away.
++    //
++    // Unlike the normal path, no CAPTURE buffer is allocated or queued before
++    // the first V4L2_EVENT_SOURCE_CHANGE: there is no initial EOS buffer. On
++    // mtk-vcodec-dec a buffer queued that early (sized for the minimal format)
++    // becomes the decode target of the first frame, which the hardware writes
++    // at full size. A drain that arrives before any keyframe was queued is
++    // completed at once; a drain after a keyframe waits in pumpDecodeRequest()
++    // until the first resolution change has set up the CAPTURE queue.
++    bool isMt21Mode() const { return mMt21Converter != nullptr; }
++    // Selects MT21C mode if the CAPTURE queue offers MT21C and a converter can
++    // be created. Called when no format of kSupportedOutputFourccs is offered.
++    bool maybeEnableMt21Mode();
++    // Memory type of the CAPTURE queue (DMABUF, or the converter's in MT21C mode).
++    enum v4l2_memory outputMemory() const;
++    // Queues every free CAPTURE buffer back to the decoder (MT21C mode).
++    bool queueFreeMt21Buffers();
++    // Converts the decoded MT21C buffers in |mPendingMt21Frames|, in order, as
++    // long as output blocks are available; completes a pending drain or
++    // resolution change once all of them are out.
++    void processPendingMt21Frames();
++    // True while no stream has reached the device yet: the initial EOS buffer is
++    // still queued (normal path), or the first resolution change has not been
++    // handled (MT21C mode).
++    bool noStreamYet() const {
++        return isMt21Mode() ? !mMt21FirstDrcSeen : mInitialEosBuffer != nullptr;
++    }
++
+     uint32_t mDebugStreamId;
+ 
+     std::unique_ptr<VideoFramePool> mVideoFramePool;
+@@ -113,6 +145,27 @@ private:
+     // Contains the initial EOS buffer, until DRC event is dequeued.
+     sp<GraphicBuffer> mInitialEosBuffer;
+ 
++    struct PendingMt21Frame {
++        V4L2ReadableBufferRef buffer;
++        int32_t bitstreamId;
++    };
++    std::unique_ptr<Mt21Converter> mMt21Converter;
++    // CAPTURE buffers are cached (V4L2_MEMORY_FLAG_NON_COHERENT, QBUF with
++    // V4L2_BUF_FLAG_NO_CACHE_CLEAN). Chosen once per decoder in
++    // maybeEnableMt21Mode() (see the cached_capture property there).
++    bool mMt21Cached = false;
++    // The first resolution change has been handled (CAPTURE queue set up).
++    bool mMt21FirstDrcSeen = false;
++    // Decoded MT21C buffers waiting for an output block, in display order.
++    std::queue<PendingMt21Frame> mPendingMt21Frames;
++    // Output block fetched ahead of time for the next conversion.
++    std::unique_ptr<VideoFrame> mMt21OutputFrame;
++    // The LAST buffer of a drain was dequeued (and DECODER_CMD START sent);
++    // complete the drain once |mPendingMt21Frames| is empty.
++    bool mMt21DrainLastSeen = false;
++    // A resolution change was signalled while frames were pending.
++    bool mMt21ResolutionChangePending = false;
++
+     std::queue<DecodeRequest> mDecodeRequests;
+     std::map<int32_t, DecodeCB> mPendingDecodeCbs;
+     // Marks that we need to wait for DRC before drain can complete.
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
+index b243d47..0eb3b60 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
+@@ -124,6 +124,9 @@ public:
+     size_t getPlaneBytesUsed(const size_t plane) const;
+     // Set the data offset for |plane|, in bytes.
+     void setPlaneDataOffset(const size_t plane, const size_t dataOffset);
++    // ORs |flags| into v4l2_buffer.flags for the coming QBUF, e.g.
++    // V4L2_BUF_FLAG_NO_CACHE_CLEAN for a cached buffer the CPU never writes.
++    void addFlags(uint32_t flags);
+ 
+     // Return the V4L2 buffer ID of the underlying buffer.
+     size_t bufferId() const;
+@@ -167,6 +170,8 @@ public:
+     size_t planesCount() const;
+     // Returns the number of bytes used for |plane|.
+     size_t getPlaneBytesUsed(size_t plane) const;
++    // Returns the size (buffer length) of |plane|.
++    size_t getPlaneSize(size_t plane) const;
+     // Returns the data offset for |plane|.
+     size_t getPlaneDataOffset(size_t plane) const;
+     // This method can only be used with MMAP buffers. It will return a pointer to the data of the
+@@ -258,7 +263,11 @@ public:
+     // always check the return value.
+     //
+     // Calling this method while buffers are still allocated results in an error.
+-    size_t allocateBuffers(size_t count, enum v4l2_memory memory) WARN_UNUSED_RESULT;
++    //
++    // |flags| are passed in v4l2_requestbuffers.flags (e.g. V4L2_MEMORY_FLAG_NON_COHERENT for
++    // cached MMAP buffers).
++    size_t allocateBuffers(size_t count, enum v4l2_memory memory,
++                           uint8_t flags = 0) WARN_UNUSED_RESULT;
+ 
+     // Deallocate all buffers previously allocated by |allocateBuffers|. Any references to buffers
+     // previously allocated held by the client must be released, or this call will fail.

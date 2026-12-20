@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 05:58:24 -0600
+Subject: [PATCH 15/23] v4l2: complete the waiting requests and callbacks in
+ flush()
+
+flush() left two kinds of completion behind. Callbacks posted to the task
+runner (a frame dropped while the decoder waits for a key frame, a drain with
+nothing to do) ran after DecodeComponent had abandoned their works: for a
+dropped frame onDecodeDone() then dereferenced mWorksAtDecoder.end(). And the
+requests not queued to the device yet stayed in mDecodeRequests: a drain
+waiting there for the inputs at the device (EOS queued while the client holds
+every output block) was sent after the seek, and its completion found no EOS
+work, so the codec failed with C2_CORRUPTED.
+
+Keep the deferred completions in a queue of the decoder's own, run them from a
+task bound to the decoder, and in flush() complete them and every request in
+mDecodeRequests as aborted, before DecodeComponent abandons the works.
+
+Change-Id: Iaa223fa7d6d0556a7401afc6193d499a67e42331
+---
+ v4l2/V4L2Decoder.cpp                        | 56 +++++++++++++++++----
+ v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h | 10 ++++
+ 2 files changed, 57 insertions(+), 9 deletions(-)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index eed2d24..33f8d5b 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -676,8 +676,7 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB
+     if (isMt21Mode() && !mIsSecure && mMt21KeyState != Mt21KeyState::kNormal &&
+         !passMt21Input(*buffer)) {
+         ALOGV("%s(): dropping frame %d, the decoder waits for a key frame", __func__, buffer->id);
+-        mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(decodeCb),
+-                                                          VideoDecoder::DecodeStatus::kDropped));
++        postDeferredCb(std::move(decodeCb), VideoDecoder::DecodeStatus::kDropped);
+         return;
+     }
+ 
+@@ -691,6 +690,44 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB
+     pumpDecodeRequest();
+ }
+ 
++void V4L2Decoder::postDeferredCb(DecodeCB decodeCb, VideoDecoder::DecodeStatus status) {
++    // Not posted as the callback itself: flush() could not reach it then, and it
++    // would run after the client has abandoned its work (DecodeComponent's flush
++    // runs flush() and then drops every work it holds), or complete a drain the
++    // client issued after the flush.
++    mDeferredCbs.emplace_back(std::move(decodeCb), status);
++    mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&V4L2Decoder::runDeferredCbs, mWeakThis));
++}
++
++void V4L2Decoder::runDeferredCbs() {
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
++    while (!mDeferredCbs.empty()) {
++        auto item = std::move(mDeferredCbs.front());
++        mDeferredCbs.pop_front();
++        std::move(item.first).Run(item.second);
++    }
++}
++
++void V4L2Decoder::abortWaitingRequests() {
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
++    // A drain waiting at the front of the queue (for the inputs at the device) would
++    // otherwise survive the flush: the next decode() would send it, and its
++    // completion would find no EOS work. Decode requests waiting for a free input
++    // buffer likewise belong to abandoned works.
++    while (!mDecodeRequests.empty()) {
++        DecodeRequest request = std::move(mDecodeRequests.front());
++        mDecodeRequests.pop();
++        std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kAborted);
++    }
++    while (!mDeferredCbs.empty()) {
++        auto item = std::move(mDeferredCbs.front());
++        mDeferredCbs.pop_front();
++        std::move(item.first).Run(VideoDecoder::DecodeStatus::kAborted);
++    }
++}
++
+ void V4L2Decoder::drain(DecodeCB drainCb) {
+     ATRACE_CALL();
+     ALOGV("%s()", __func__);
+@@ -699,8 +736,7 @@ void V4L2Decoder::drain(DecodeCB drainCb) {
+     switch (mState) {
+     case State::Idle:
+         ALOGV("Nothing need to drain, ignore.");
+-        mTaskRunner->PostTask(
+-                FROM_HERE, ::base::BindOnce(std::move(drainCb), VideoDecoder::DecodeStatus::kOk));
++        postDeferredCb(std::move(drainCb), VideoDecoder::DecodeStatus::kOk);
+         return;
+ 
+     case State::Decoding:
+@@ -810,8 +846,7 @@ void V4L2Decoder::pumpDecodeRequest() {
+                 ALOGV("Terminate drain, because there was no stream (MT21C)");
+                 auto request = std::move(mDecodeRequests.front());
+                 mDecodeRequests.pop();
+-                mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(request.decodeCb),
+-                                                                  VideoDecoder::DecodeStatus::kOk));
++                postDeferredCb(std::move(request.decodeCb), VideoDecoder::DecodeStatus::kOk);
+                 return;
+             }
+ 
+@@ -837,8 +872,7 @@ void V4L2Decoder::pumpDecodeRequest() {
+             // single frame in the stack.
+             if (noStreamYet() && !mPendingDRC) {
+                 ALOGV("Terminate drain, because there was no stream");
+-                mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(request.decodeCb),
+-                                                                  VideoDecoder::DecodeStatus::kOk));
++                postDeferredCb(std::move(request.decodeCb), VideoDecoder::DecodeStatus::kOk);
+                 return;
+             }
+ 
+@@ -929,10 +963,12 @@ void V4L2Decoder::flush() {
+ 
+     if (mState == State::Idle) {
+         ALOGV("Nothing need to flush, ignore.");
++        abortWaitingRequests();
+         return;
+     }
+     if (mState == State::Error) {
+         ALOGE("Ignore due to error state.");
++        abortWaitingRequests();
+         return;
+     }
+ 
+@@ -969,11 +1005,13 @@ void V4L2Decoder::flush() {
+ 
+     mInputQueue->streamoff();
+ 
+-    // Call all pending callbacks.
++    // Call all pending callbacks, and those of the requests that did not reach the
++    // device: DecodeComponent abandons every work right after this call.
+     for (auto& item : mPendingDecodeCbs) {
+         std::move(item.second).Run(VideoDecoder::DecodeStatus::kAborted);
+     }
+     mPendingDecodeCbs.clear();
++    abortWaitingRequests();
+     if (mDrainCb) {
+         std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
+     }
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index 6473a88..d04e5e3 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ 
+ #include <cstdint>
++#include <deque>
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -86,6 +87,13 @@ private:
+     bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory);
+ 
+     void pumpDecodeRequest();
++    // Completes |decodeCb| with |status| from a task of its own, unless flush()
++    // completes it first (as kAborted).
++    void postDeferredCb(DecodeCB decodeCb, VideoDecoder::DecodeStatus status);
++    void runDeferredCbs();
++    // Completes, as kAborted, every request not queued to the device yet and every
++    // deferred completion: their works are abandoned by the client after flush().
++    void abortWaitingRequests();
+ 
+     void serviceDeviceTask(bool event);
+     bool dequeueResolutionChangeEvent();
+@@ -172,6 +180,8 @@ private:
+     bool mMt21DrainLastSeen = false;
+     // A resolution change was signalled while frames were pending.
+     bool mMt21ResolutionChangePending = false;
++    // Completions waiting for their task (postDeferredCb()), oldest first.
++    std::deque<std::pair<DecodeCB, VideoDecoder::DecodeStatus>> mDeferredCbs;
+ 
+     std::queue<DecodeRequest> mDecodeRequests;
+     std::map<int32_t, DecodeCB> mPendingDecodeCbs;

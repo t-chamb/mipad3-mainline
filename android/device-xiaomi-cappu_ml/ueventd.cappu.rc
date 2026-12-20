@@ -5,3 +5,41 @@
 /dev/block/nbd*           0660   root       system
 /dev/ttyGS*               0660   root       system
 /dev/rfkill               0660   root       bluetooth
+
+# Cameras (libcamera in the camera provider, which runs as cameraserver in group camera):
+# the media controller, the two CAMSV capture nodes (video0, video1) and the seninf,
+# sensor and CAMSV subdevices. They are root 0600 otherwise. Owner root, as the provider
+# needs only the group: owner system would let every uid-1000 process (system_server,
+# SurfaceFlinger, the android.uid.system apps) in, where DAC is the only barrier while
+# SELinux is permissive.
+/dev/media*               0660   root       camera
+/dev/video0               0660   root       camera
+/dev/video1               0660   root       camera
+/dev/v4l-subdev*          0660   root       camera
+
+# Video codecs: video3 H.264 encoder, video4 VP8 encoder, video5 decoder. Only
+# android.hardware.media.c2-service-v4l2, which runs as mediacodec (v4l2_codec2 patch;
+# AOSP's software codec service shares the uid, but not the SELinux domain). video2
+# (mtk-mdp) matches no line and stays root 0600: it has no user. The numbers follow the
+# probe order of this kernel (everything built in: camsv0, camsv1, mdp, enc, enc, dec);
+# a kernel that changes it needs these lines and sepolicy/file_contexts changed together.
+/dev/video3               0600   mediacodec root
+/dev/video4               0600   mediacodec root
+/dev/video5               0600   mediacodec root
+
+# Notification light (KTD2026, white:status): the lights HAL, which runs as system,
+# blinks it with the timer trigger and then writes the trigger's delay_on and
+# delay_off. The kernel creates those two when the trigger is set, as root 0644, and
+# announces them with a change uevent; the init rc of the HAL only covers the files
+# that exist at boot.
+/sys/class/leds/white:status  delay_on   0664  system  system
+/sys/class/leds/white:status  delay_off  0664  system  system
+
+# Sensors HAL (sensors/): the IIO attributes it sets. A rule whose path names the iio
+# subsystem matches every IIO device by its /sys/bus/iio/devices name, wherever the
+# device sits; attributes a device does not have are skipped.
+/sys/bus/iio/devices/iio:device*  in_accel_sampling_frequency    0664  system  system
+/sys/bus/iio/devices/iio:device*  in_anglvel_sampling_frequency  0664  system  system
+/sys/bus/iio/devices/iio:device*  in_accel_scale                 0664  system  system
+/sys/bus/iio/devices/iio:device*  in_anglvel_scale               0664  system  system
+/sys/bus/iio/devices/iio:device*  in_illuminance_calibscale      0664  system  system

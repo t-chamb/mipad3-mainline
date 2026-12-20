@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 02:20:16 -0600
+Subject: [PATCH 09/23] v4l2: MT21C mode writes YV12 output blocks
+
+MT21C mode asked for YCBCR_420_888 blocks with the VIDEO_DECODER usage, and
+minigbm gives that format its NV12 layout. SwiftShader (the software rendering
+stack) imports Y8Cb8Cr8_420 buffers as a three-plane format and ignores the
+interleaving of NV12, so the decoded video showed with wrong colours there,
+while the YV12 frames of the software decoders were right.
+
+Ask for YV12, the format of the software decoders, in MT21C mode. The blocks
+are written by the CPU, not by video hardware, so they also lose the
+VIDEO_DECODER usage (minigbm's dumb backend has no YV12 for video hardware).
+Mt21Converter has libmt21c (1.2.0) write the chroma planar, split while it is
+detiled, at no extra cost; NV12 blocks are still converted as before.
+
+Change-Id: Ia7f76df2953253ef036f8691b640192cfff63dfc
+---
+ components/VideoFramePool.cpp                 |  7 ++++-
+ .../v4l2_codec2/components/VideoDecoder.h     |  3 +-
+ v4l2/Mt21Converter.cpp                        | 28 ++++++++++++++-----
+ v4l2/V4L2Decoder.cpp                          |  4 +++
+ 4 files changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/components/VideoFramePool.cpp b/components/VideoFramePool.cpp
+index e7f2142..1352ffa 100644
+--- a/components/VideoFramePool.cpp
++++ b/components/VideoFramePool.cpp
+@@ -114,7 +114,12 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
+         scoped_refptr<::base::SequencedTaskRunner> taskRunner, uint64_t extraUsage) {
+     ALOG_ASSERT(blockPool != nullptr);
+ 
+-    uint64_t usage = static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
++    // Blocks the decoder fills on the CPU (CPU_WRITE in |extraUsage|, MT21C
++    // conversion) are not written by video hardware: no VIDEO_DECODER usage.
++    // (minigbm's dumb backend has no YV12 buffers for video hardware.)
++    uint64_t usage = (extraUsage & C2MemoryUsage::CPU_WRITE)
++                             ? 0
++                             : static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
+     if (isSecure) {
+         usage |= C2MemoryUsage::READ_PROTECTED;
+     } else if (blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC) {
+diff --git a/components/include/v4l2_codec2/components/VideoDecoder.h b/components/include/v4l2_codec2/components/VideoDecoder.h
+index e3247db..624ef40 100644
+--- a/components/include/v4l2_codec2/components/VideoDecoder.h
++++ b/components/include/v4l2_codec2/components/VideoDecoder.h
+@@ -28,7 +28,8 @@ public:
+     static const char* DecodeStatusToString(DecodeStatus status);
+ 
+     // |extraUsage| holds C2MemoryUsage bits the decoder needs on top of the
+-    // default decoder usage (e.g. CPU_WRITE when it fills the blocks itself).
++    // default decoder usage (e.g. CPU_WRITE when it fills the blocks itself,
++    // which also drops the VIDEO_DECODER usage, see VideoFramePool::Create()).
+     using GetPoolCB = ::base::RepeatingCallback<std::unique_ptr<VideoFramePool>(
+             const ui::Size& size, HalPixelFormat pixelFormat, size_t numOutputBuffers,
+             uint64_t extraUsage)>;
+diff --git a/v4l2/Mt21Converter.cpp b/v4l2/Mt21Converter.cpp
+index f49411b..685d196 100644
+--- a/v4l2/Mt21Converter.cpp
++++ b/v4l2/Mt21Converter.cpp
+@@ -143,11 +143,27 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
+     uint8_t* const* data = view.data();
+     const C2PlaneInfo& yInfo = layout.planes[C2PlanarLayout::PLANE_Y];
+     const C2PlaneInfo& uInfo = layout.planes[C2PlanarLayout::PLANE_U];
+-    // libmt21c writes NV12 (CbCr interleaved, Cb first), which is what minigbm
+-    // allocates for YCBCR_420_888 with video decoder usage.
+-    if (layout.type != C2PlanarLayout::TYPE_YUV || yInfo.colInc != 1 || uInfo.colInc != 2 ||
+-        data[C2PlanarLayout::PLANE_V] != data[C2PlanarLayout::PLANE_U] + 1) {
+-        ALOGE("%s(): output block is not NV12", __func__);
++    const C2PlaneInfo& vInfo = layout.planes[C2PlanarLayout::PLANE_V];
++    // libmt21c writes NV12 (CbCr interleaved, Cb first) or planar chroma.
++    // V4L2Decoder asks for YV12 blocks in MT21C mode (planar: every composition
++    // path of this device can sample it, SwiftShader cannot sample NV12).
++    struct mt21c_dst out = {};
++    out.y = data[C2PlanarLayout::PLANE_Y];
++    out.y_stride = static_cast<size_t>(yInfo.rowInc);
++    if (layout.type != C2PlanarLayout::TYPE_YUV || yInfo.colInc != 1) {
++        ALOGE("%s(): output block is not 8-bit YUV", __func__);
++        return false;
++    } else if (uInfo.colInc == 2 && vInfo.colInc == 2 &&
++               data[C2PlanarLayout::PLANE_V] == data[C2PlanarLayout::PLANE_U] + 1) {
++        out.uv = data[C2PlanarLayout::PLANE_U];
++        out.uv_stride = static_cast<size_t>(uInfo.rowInc);
++    } else if (uInfo.colInc == 1 && vInfo.colInc == 1) {
++        out.u = data[C2PlanarLayout::PLANE_U];
++        out.u_stride = static_cast<size_t>(uInfo.rowInc);
++        out.v = data[C2PlanarLayout::PLANE_V];
++        out.v_stride = static_cast<size_t>(vInfo.rowInc);
++    } else {
++        ALOGE("%s(): output block is neither NV12 nor planar 4:2:0", __func__);
+         return false;
+     }
+ 
+@@ -155,8 +171,6 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
+     // rectangle (the visible rectangle normally starts at 0,0).
+     const unsigned width = std::min<unsigned>(mVisibleRect.right, view.width());
+     const unsigned height = std::min<unsigned>(mVisibleRect.bottom, view.height());
+-    struct mt21c_dst out = {data[C2PlanarLayout::PLANE_Y], static_cast<size_t>(yInfo.rowInc),
+-                            data[C2PlanarLayout::PLANE_U], static_cast<size_t>(uInfo.rowInc)};
+     const int ret = mt21c_convert(mConverter, &in, &out, width, height);
+     if (ret != 0) {
+         ALOGE("%s(): mt21c_convert(%ux%u, coded %ux%u, sizeimage %zu/%zu, buffer %zu/%zu) "
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index cb18f71..eed2d24 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -1241,6 +1241,10 @@ bool V4L2Decoder::changeResolution() {
+     HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
+                                           ? HalPixelFormat::YCBCR_P010
+                                           : HalPixelFormat::YCBCR_420_888;
++    // MT21C mode: the planar layout of the software decoders (YV12), which every
++    // composition path can sample; SwiftShader cannot sample NV12 buffers, and
++    // minigbm gives YCBCR_420_888 the NV12 layout. Mt21Converter writes either.
++    if (isMt21Mode()) outputFormat = HalPixelFormat::YV12;
+     const size_t numPoolBuffers =
+             isMt21Mode() ? mMinNumOutputBuffers : mOutputQueue->allocatedBuffersCount();
+     mVideoFramePool = mGetPoolCb.Run(mCodedSize, outputFormat, numPoolBuffers,

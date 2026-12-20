@@ -1,0 +1,8 @@
+// Default settings for the Mi Pad 3, see res/values/defaults.xml.
+runtime_resource_overlay {
+    name: "CappuSettingsProviderOverlay",
+    resource_dirs: ["res"],
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    vendor: true,
+}

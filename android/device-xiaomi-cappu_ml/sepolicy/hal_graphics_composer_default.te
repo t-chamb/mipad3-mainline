@@ -1,0 +1,11 @@
+# display brightness: drm_hwcomposer's SysfsBacklightController lists /sys/class/backlight
+# (genfs_contexts) to find the panel backlight, then writes its brightness and bl_power
+allow hal_graphics_composer_default sysfs_cappu_backlight:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs_cappu_backlight:file rw_file_perms;
+
+# drm_hwcomposer's UEventListener: display hotplug events from the kernel
+allow hal_graphics_composer_default self:netlink_kobject_uevent_socket create_socket_perms_no_ioctl;
+
+# It allocates buffers through the AIDL allocator and maps them through the mapper
+# (mapper/minigbm), as every gralloc client
+hal_client_domain(hal_graphics_composer_default, hal_graphics_allocator)

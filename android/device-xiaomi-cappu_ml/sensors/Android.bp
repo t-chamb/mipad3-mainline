@@ -1,0 +1,36 @@
+// Sensors HAL of the Mi Pad 3 on a mainline kernel: the BMI160 (accelerometer,
+// gyroscope), AK09916 (magnetic field) and CM3232 (light) as IIO devices, read through
+// sysfs. See Sensors.cpp for the board's sensors, Source.cpp for the reading and
+// Calibration.cpp for the gyroscope's and the magnetometer's run-time calibration.
+cc_binary {
+    name: "android.hardware.sensors-service.cappu",
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["android.hardware.sensors-service.cappu.rc"],
+    vintf_fragments: ["android.hardware.sensors-service.cappu.xml"],
+    srcs: [
+        "Calibration.cpp",
+        "Iio.cpp",
+        "Sensor.cpp",
+        "Sensors.cpp",
+        "Source.cpp",
+        "main.cpp",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+    shared_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.sensors-V3-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "libfmq",
+        "liblog",
+        "libpower",
+        "libutils",
+    ],
+}

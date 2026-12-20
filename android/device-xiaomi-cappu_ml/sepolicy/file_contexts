@@ -4,8 +4,24 @@
 /dev/block/dm-3     u:object_r:metadata_block_device:s0
 /dev/block/zram0    u:object_r:swap_block_device:s0
 
-/dev/dri/card[01]           u:object_r:graphics_device:s0
+# DRM. minigbm allocates every gralloc buffer as a dumb buffer of the display
+# controller's card node (mediatek-drm has no render node, and minigbm has no backend for
+# the GPU's), so every process that maps gralloc buffers opens that node to import them:
+# apps, the camera service, system_server, SurfaceFlinger. AOSP gives those gpu_device and
+# forbids graphics_device to apps (private/app.te), hence gpu_device. Both card nodes,
+# because their numbers follow the probe order (card0 is the GPU's today, unused: Mesa
+# opens renderD128); the composer and SurfaceFlinger have gpu_device as well. Neither
+# charger domain has gpu_device, but this build never boots in charger mode.
+/dev/dri/card[01]           u:object_r:gpu_device:s0
 /dev/dri/renderD128         u:object_r:gpu_device:s0
+# libdrm's drmGetDevice2() (minigbm, Mesa) lists /dev/dri and reads the uevent of the
+# node's device in sysfs (/sys/dev/char/226:N/device/uevent), here mediatek-drm's. AOSP
+# gives every GPU user (gpu_sphal_domain: apps, SurfaceFlinger, system_server, bootanim,
+# cameraserver, the camera HAL, the composer, the allocator) gpu_device:dir and sysfs_gpu,
+# and nothing for 'device' or plain 'sysfs'. The ".N.auto" of the device name is an ID
+# the kernel picks; ueventd applies this label when it restores /sys at cold boot.
+/dev/dri                    u:object_r:gpu_device:s0
+/sys/devices/platform/soc/14000000\.syscon/mediatek-drm\.[0-9]+\.auto/uevent   u:object_r:sysfs_gpu:s0
 
 /vendor/bin/hw/android\.hardware\.graphics\.allocator-service\.minigbm       u:object_r:hal_graphics_allocator_default_exec:s0
 # A service whose file has no domain transition is an error in init's log now and is
@@ -16,9 +32,62 @@
 /vendor/lib(64)?/libminigbm_gralloc4_utils.so                                u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/hw/android\.hardware\.graphics\.mapper@4\.0-impl\.minigbm\.so   u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/hw/mapper\.minigbm\.so                                      u:object_r:same_process_hal_file:s0
+/vendor/lib(64)?/hw/gralloc\.minigbm\.so                                     u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/hw/vulkan\.pastel\.so                                       u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/hw/vulkan\.powervr\.so                                      u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/libgallium_dri\.so                                          u:object_r:same_process_hal_file:s0
 /vendor/lib(64)?/libdrm\.so                                                  u:object_r:same_process_hal_file:s0
 
 /vendor/bin/cappu-audio-setup\.sh     u:object_r:cappu_audio_setup_exec:s0
+
+# Sensors HAL (sensors/). The sensors sit on i2c@11011000, the board's i2c4; the number
+# Linux gives that adapter depends on the buses enabled before it, so it is a pattern.
+# ueventd applies these labels when it restores the contexts of /sys at cold boot (and to
+# a device's directory on its uevent after that). The names of all IIO devices are
+# readable, so that looking for the sensors by name does not trip over the others.
+/vendor/bin/hw/android\.hardware\.sensors-service\.cappu                         u:object_r:hal_sensors_default_exec:s0
+/sys/bus/iio/devices(/.*)?                                                       u:object_r:sysfs_cappu_iio:s0
+/sys/devices/platform/soc/[^/]+/(.+/)?iio:device[0-9]+/name                      u:object_r:sysfs_cappu_iio:s0
+/sys/devices/platform/soc/11011000\.i2c/i2c-[0-9]+/[0-9]+-00(0c|10|68)(/.*)?      u:object_r:sysfs_cappu_iio:s0
+/sys/devices/platform/soc/11011000\.i2c/i2c-[0-9]+/[0-9]+-0068/iio:device[0-9]+/in_(accel|anglvel)_sampling_frequency  u:object_r:sysfs_cappu_iio_ctrl:s0
+/sys/devices/platform/soc/11011000\.i2c/i2c-[0-9]+/[0-9]+-0068/iio:device[0-9]+/in_(accel|anglvel)_scale              u:object_r:sysfs_cappu_iio_ctrl:s0
+/sys/devices/platform/soc/11011000\.i2c/i2c-[0-9]+/[0-9]+-0010/iio:device[0-9]+/in_illuminance_calibscale              u:object_r:sysfs_cappu_iio_ctrl:s0
+
+# The sensors HAL's calibration (sensors/Calibration.cpp); the directory is made by the
+# service's rc file.
+/data/vendor/sensors(/.*)?                                                       u:object_r:sensors_vendor_data_file:s0
+
+# Cameras (libcamera in the camera provider): the media controller and the V4L2
+# subdevices (seninf, both sensors, both CAMSV), which AOSP leaves as 'device', and the
+# isolated software ISP IPA (hal_camera_ipa.te). They are all the camera's on this SoC,
+# so they are camera_device, which only the camera HAL may open (private/hal_camera.te
+# and its neverallow), rather than video_device, which system_server, SurfaceFlinger
+# and the media codecs have. The CAMSV capture nodes are /dev/video* among the MDP and
+# codec nodes, which no name tells apart: they stay video_device, as in AOSP. The
+# provider itself is labelled by device/lineage/sepolicy.
+/dev/media[0-9]*                                                             u:object_r:camera_device:s0
+/dev/v4l-subdev[0-9]*                                                        u:object_r:camera_device:s0
+/vendor/bin/libcamera/softisp_ipa_proxy                                      u:object_r:hal_camera_ipa_exec:s0
+
+# panel backlight; the LEDs (KTD2026 notification light on i2c4, gpio key backlight)
+/sys/devices/platform/soc/11009000\.i2c/i2c-[0-9]+/[0-9]+-002c/backlight/lcd-backlight(/.*)?   u:object_r:sysfs_cappu_backlight:s0
+/sys/devices/platform/soc/11011000\.i2c/i2c-[0-9]+/[0-9]+-0030/leds(/.*)?                     u:object_r:sysfs_leds:s0
+/sys/devices/platform/leds/leds(/.*)?                                                          u:object_r:sysfs_leds:s0
+
+# Video codec service (v4l2_codec2, AIDL Codec2): AOSP's mediacodec domain, which has
+# hal_codec2_server, video_device, the dma-buf heap and the gralloc allocator client.
+/vendor/bin/hw/android\.hardware\.media\.c2-service-v4l2        u:object_r:mediacodec_exec:s0
+# its check of the H.264 encoder at boot (init.cappu.rc, cappu_venc_probe.te)
+/vendor/bin/cappu-venc-probe                                     u:object_r:cappu_venc_probe_exec:s0
+
+# V4L2 nodes, one owner each (see ueventd.cappu.rc). The camera keeps video_device for
+# /dev/video0-1 (CAMSV) through AOSP's hal_camera; the codec nodes get their own type so
+# that only the codec service has them, and the MDP its own so that nobody has it.
+/dev/video[3-5]                                                  u:object_r:cappu_vcodec_device:s0
+/dev/video2                                                      u:object_r:cappu_mdp_device:s0
+
+# VPU firmware, read by the kernel (firmware_class.path=/vendor/firmware)
+/vendor/firmware(/.*)?                                           u:object_r:vendor_cappu_firmware_file:s0
+
+# health HAL: the AOSP default service with the gauge rule (health/main.cpp)
+/vendor/bin/hw/android\.hardware\.health-service\.cappu    u:object_r:hal_health_default_exec:s0

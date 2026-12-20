@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Automatic brightness, from the CM3232 behind the front glass (TYPE_LIGHT of the
+      sensors HAL). The curve is the one of the LineageOS 19.1 tree for this tablet
+      (device/xiaomi/cappu, overlay/frameworks/base/core/res/res/values/config.xml): its
+      lux are those of the stock light sensor driver, which counts the light that the
+      window lets through 17 times over (GLASS_FACTOR), and the sensors HAL here sets the
+      mainline driver to the same factor. Without these the framework offers no automatic
+      brightness at all (config_automatic_brightness_available is false by default).
+      Lux levels: N control points; backlight values (0 to 255): N + 1, non-decreasing.
+    -->
+    <bool name="config_automatic_brightness_available">true</bool>
+
+    <!--
+      The notification light (KTD2026 behind the front glass, white:status). Without
+      this the framework never asks for it (NotificationAttentionHelper.mHasLight)
+      and Settings offers no light option. The LineageOS 19.1 tree sets it as well.
+    -->
+    <bool name="config_intrusiveNotificationLed">true</bool>
+
+    <integer-array name="config_autoBrightnessLevels">
+        <item>10</item>
+        <item>200</item>
+        <item>320</item>
+        <item>450</item>
+        <item>580</item>
+        <item>700</item>
+        <item>850</item>
+        <item>950</item>
+        <item>1500</item>
+        <item>3000</item>
+        <item>5000</item>
+        <item>7000</item>
+        <item>9000</item>
+        <item>11000</item>
+        <item>13000</item>
+        <item>15000</item>
+        <item>17000</item>
+    </integer-array>
+
+    <integer-array name="config_autoBrightnessLcdBacklightValues">
+        <item>1</item>
+        <item>12</item>
+        <item>91</item>
+        <item>103</item>
+        <item>107</item>
+        <item>113</item>
+        <item>120</item>
+        <item>129</item>
+        <item>134</item>
+        <item>152</item>
+        <item>224</item>
+        <item>255</item>
+        <item>255</item>
+        <item>255</item>
+        <item>255</item>
+        <item>255</item>
+        <item>255</item>
+        <item>255</item>
+    </integer-array>
+</resources>

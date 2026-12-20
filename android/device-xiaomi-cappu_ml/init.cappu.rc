@@ -105,7 +105,26 @@ service cappu-btaddr /vendor/bin/cappu-btaddr /data/vendor/bluetooth/BT_Addr
     disabled
     oneshot
 
+# Codec list (/vendor/etc/media_codecs*.xml). Whether the kernel's H.264 encoder takes
+# portrait frames depends on the kernel (#108 cuts them to 1088 lines, #111 and
+# later take them), and the boot image can be rolled back on its own: cappu-venc-probe
+# asks the encoder (TRY_FMT 720x1280) and sets vendor.cappu.venc.portrait. With 1 the
+# framework reads media_codecs_portrait.xml (H.264 encoder first, can-swap-width-height)
+# instead of media_codecs.xml (H.264 encoder after the software one). The list is built
+# when mediaserver is first asked for it, long after post-fs; should the probe fail, the
+# property stays unset and the landscape list is used, which every kernel can encode.
+# Started, not exec'ed: a probe stuck in the driver must not hold up the boot.
+service vendor.cappu-venc-probe /vendor/bin/cappu-venc-probe
+    user mediacodec
+    group mediacodec
+    disabled
+    oneshot
+
+on property:vendor.cappu.venc.portrait=1
+    setprop ro.media.xml_variant.codecs _portrait
+
 on post-fs
+    start vendor.cappu-venc-probe
     # The USB gadget (a serial port and the network link that carries the block
     # devices) is set up before init runs and has to stay as it is: nothing here may
     # touch the UDC, so the generic configfs handling stays off and adb listens on
@@ -125,6 +144,8 @@ on zygote-start && property:persist.vendor.cappu.gfx=sw
     setprop ro.hardware.vulkan pastel
     setprop ro.opengles.version 196608
     setprop ro.vendor.cappu.gfx sw
+    # SwiftShader cannot sample NV12: the hardware decoders write YV12 (v4l2_codec2)
+    setprop ro.vendor.v4l2_codec2.mt21c.output_format yv12
 
 on early-boot
     setprop ro.hardware.egl mesa
@@ -132,6 +153,9 @@ on early-boot
     # 0x30001: OpenGL ES 3.1, what zink of Mesa 26.3.1 offers on this driver
     setprop ro.opengles.version 196609
     setprop ro.vendor.cappu.gfx gpu
+    # The hardware decoders write NV12 for the GPU: SurfaceFlinger samples two planes
+    # instead of YV12's three (v4l2_codec2, ro.vendor.v4l2_codec2.mt21c.output_format)
+    setprop ro.vendor.v4l2_codec2.mt21c.output_format nv12
     # There is no Gallium driver for the PowerVR: GLES is zink on the Vulkan driver, and
     # Mesa has to be told. What is an environment variable elsewhere, Mesa on Android
     # also reads from a property: the name in lower case with dots, under "mesa."
@@ -154,6 +178,14 @@ on early-boot
     setprop debug.hwui.renderer skiagl
     setprop debug.renderengine.backend skiaglthreaded
 
+# SDR video in SurfaceFlinger: graphics-common.mk sets debug.sf.treat_170m_as_sRGB=1, so the
+# SMPTE 170M transfer of SDR video is not converted per pixel (1080p30 at full rate in the
+# GPU stack). "setprop persist.vendor.cappu.sdr_video_convert 1" and a reboot put Android's
+# default conversion back: SDR mid-tones slightly brighter (grey 130 is 142), and 1080p30
+# at about 12 fps on the GPU stack. SurfaceFlinger reads the property when it starts (boot).
+on zygote-start && property:persist.vendor.cappu.sdr_video_convert=1
+    setprop debug.sf.treat_170m_as_sRGB 0
+
 # Sound card (card 0 "cappu"). The generic audio HAL only opens PCM devices: routes and
 # conservative levels are set by this script, once per boot and again when the speaker
 # property changes. The speaker amplifiers stay off unless
@@ -170,3 +202,31 @@ on early-boot
 
 on property:persist.vendor.cappu.audio.speaker=*
     start vendor.cappu-audio-setup
+
+# Camera provider: the LineageOS one (hardware/lineage/interfaces/camera/aidl, its own
+# rc file is parsed before this one), with libcamera's log sent to logcat. libcamera
+# writes it to stderr otherwise, which is /dev/null for a service. Only group camera of
+# that file's "audio camera input drmrpc usb": libcamera opens the camera nodes (group
+# camera, ueventd.cappu.rc), /dev/dri/* is 0666 and /dev/dma_heap/system 0444, and the
+# isolated IPA processes inherit the groups. The rest is that file's definition,
+# unchanged.
+service vendor.camera.provider /vendor/bin/hw/android.hardware.camera.provider-service.lineage
+    override
+    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0
+    class hal
+    user cameraserver
+    group camera
+    ioprio rt 4
+    capabilities SYS_NICE
+    task_profiles CameraServiceCapacity MaxPerformance
+    setenv LIBCAMERA_LOG_FILE syslog
+
+on early-boot
+    # Display brightness: the HWC3 composer (drm_hwcomposer) writes the panel
+    # backlight, and it runs as system. It also switches the backlight off and on
+    # with the display through bl_power ("Failed to turn backlight off at
+    # .../bl_power (13)" without this).
+    chown system system /sys/class/backlight/lcd-backlight/brightness
+    chmod 0664 /sys/class/backlight/lcd-backlight/brightness
+    chown system system /sys/class/backlight/lcd-backlight/bl_power
+    chmod 0664 /sys/class/backlight/lcd-backlight/bl_power

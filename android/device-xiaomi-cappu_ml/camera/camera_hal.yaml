@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: CC0-1.0
+#
+# libcamera Android HAL configuration (/vendor/etc/libcamera/camera_hal.yaml). The HAL
+# refuses internal cameras that are not listed here. The keys are libcamera camera IDs
+# (the sensors' device tree nodes, as 'cam -l' prints them).
+#
+# rotation: Android's SENSOR_ORIENTATION. It is checked against the kernel's
+# V4L2_CID_CAMERA_SENSOR_ROTATION (the DT 'rotation': 270 rear, 90 front), which is
+# what the HAL uses.
+#
+# processing-rate: what the CPU software ISP debayers, in pixels per second, which
+# limits the frame rates the HAL advertises beyond the sensor's own. Rear: 3.1 MP
+# (2048x1536 mode) at 30 fps; the 13 MP mode would run at ~9 fps and is not used.
+# Front: the full 5 MP mode measured 21-25 fps through the HAL (21-22 with JPEG), so
+# 110e6 advertises 21 fps there; the 1296x972 mode stays at 30.
+cameras:
+  "/base/soc/i2c@11010000/camera@2d":
+    location: back
+    rotation: 90
+    processing-rate: 125e6
+  "/base/soc/i2c@11010000/camera@10":
+    location: front
+    rotation: 270
+    processing-rate: 110e6

@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+     Hardware video decoders and encoders of the MT8173 through v4l2_codec2. The
+     decoder writes MT21C, which V4L2Decoder converts on the CPU (libmt21c) to NV12 for
+     the GPU rendering stack or YV12 for SwiftShader (ro.vendor.v4l2_codec2.mt21c.
+     output_format, set by init.cappu.rc), so the limits below are set by the converter
+     as much as by the hardware; see "Hardware video" in the README of the bring-up
+     notes.
+
+     This is the list for a kernel whose H.264 encoder takes landscape frames only
+     (#108 and older). media_codecs_v4l2_c2_portrait.xml adds portrait frames to it
+     for a kernel that takes them; init.cappu.rc asks the kernel (cappu-venc-probe) and
+     picks media_codecs.xml or media_codecs_portrait.xml (ro.media.xml_variant.codecs).
+
+     VP8 (both directions) comes after the software codecs (rank 1024, the software ones
+     have 512), so libvpx stays the default and the hardware is there by name. Decoding:
+     the CPU conversion of the MT21C output costs more than libvpx itself (1080p30: about
+     99% of a core in the v4l2 service against 44% for c2.android.vp8.decoder).
+     Encoding: about 3 dB less chroma PSNR than libvpx at the same bitrate, and portrait
+     sizes taller than 1088 lines fail at start, which CCodec does not catch at configure.
+-->
+<MediaCodecs>
+    <Decoders>
+        <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9">
+            <Limit name="size" min="64x64" max="1920x1920" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-8160" />
+            <Limit name="blocks-per-second" range="1-489600" />
+            <Limit name="bitrate" range="1-40000000" />
+            <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1920x1080" value="30" />
+            <Limit name="performance-point-1280x720" value="60" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.vp8.decoder" type="video/x-vnd.on2.vp8" rank="1024">
+            <Limit name="size" min="64x64" max="1920x1920" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-8160" />
+            <Limit name="blocks-per-second" range="1-489600" />
+            <Limit name="bitrate" range="1-40000000" />
+            <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1920x1080" value="30" />
+            <Limit name="performance-point-1280x720" value="60" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+        <!-- Registered only with ro.vendor.v4l2_codec2.decoder.supported.h264=true,
+             which needs kernel #108 or later (access units) and mt21c.h264=true. -->
+        <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc">
+            <Limit name="size" min="64x64" max="1920x1920" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="16-8160" />
+            <Limit name="blocks-per-second" range="1-489600" />
+            <Limit name="bitrate" range="1-40000000" />
+            <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1920x1080" value="30" />
+            <Limit name="performance-point-1280x720" value="60" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+    </Decoders>
+    <!-- The H.264 (VENC, /dev/video3) and VP8 (VENC_LT, /dev/video4) encoders, two separate
+         blocks. Their firmware has no 4K support: 160x128 to 1920x1088, H.264 levels up to
+         4.2, constant bitrate only, VP8 up to 9 Mbit/s. They take NV12 with per-plane
+         padding, which minigbm gives buffers allocated for a video encoder; RGB input
+         (screen recording, GPU drawn frames) is converted to NV12 on the CPU by
+         v4l2_codec2.
+
+         Here H.264 comes after c2.android.avc.encoder (rank 1024): clients that take the
+         first encoder of a type (MediaCodec.createEncoderByType: CameraX, so Aperture;
+         screenrecord) ask it for portrait sizes, which this kernel refuses at start
+         (CameraX rotates the rear camera's frames to 720x1266 and assumes every encoder
+         can swap width and height). The portrait variant ranks it first and adds
+         "can-swap-width-height", as stock MIUI's encoder on the same hardware had. VP8
+         stays landscape only (1088 lines at most) and after libvpx in both. -->
+    <Encoders>
+        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc" rank="1024">
+            <Limit name="size" min="160x128" max="1920x1088" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="80-8160" />
+            <Limit name="blocks-per-second" range="1-489600" />
+            <Limit name="bitrate" range="64-50000000" />
+            <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1920x1080" value="30" />
+            <Limit name="performance-point-1280x720" value="60" />
+            <Feature name="bitrate-modes" value="CBR" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.vp8.encoder" type="video/x-vnd.on2.vp8" rank="1024">
+            <Limit name="size" min="160x128" max="1920x1088" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="80-8160" />
+            <Limit name="blocks-per-second" range="1-244800" />
+            <Limit name="bitrate" range="64-9000000" />
+            <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1920x1080" value="30" />
+            <Limit name="performance-point-1280x720" value="30" />
+            <Feature name="bitrate-modes" value="CBR" />
+        </MediaCodec>
+    </Encoders>
+</MediaCodecs>

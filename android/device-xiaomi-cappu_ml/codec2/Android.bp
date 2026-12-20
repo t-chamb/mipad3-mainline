@@ -1,0 +1,33 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Extra syscalls of android.hardware.media.c2-service-v4l2 (see the policy file).
+prebuilt_etc {
+    name: "android.hardware.media.c2-extended-seccomp_policy.cappu",
+    vendor: true,
+    sub_dir: "seccomp_policy",
+    filename: "android.hardware.media.c2-extended-seccomp_policy",
+    arch: {
+        arm64: {
+            src: "seccomp/android.hardware.media.c2-extended-seccomp_policy.arm64",
+        },
+    },
+}
+
+// Asks the kernel's H.264 encoder whether it takes portrait frames, for init.cappu.rc to
+// pick the codec list (media_codecs.xml or media_codecs_portrait.xml) by the kernel
+// that is running rather than by the one the vendor image was built for.
+cc_binary {
+    name: "cappu-venc-probe",
+    vendor: true,
+    srcs: ["venc-probe/cappu-venc-probe.c"],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}

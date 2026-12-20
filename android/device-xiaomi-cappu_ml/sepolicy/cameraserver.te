@@ -1,0 +1,7 @@
+# The camera provider's fast message queues (capture result metadata) are memfds that
+# this policy labels hal_camera_default_tmpfs (memfd_class off, hal_camera_default.te);
+# the camera service maps them.
+allow cameraserver hal_camera_default_tmpfs:file { read write getattr map };
+# Workaround for the platform policy without memfd_class (see hal_camera_default.te):
+# with the capability, the queues are memfd_file of hal_camera_default, which AOSP's
+# HAL client rules cover, and this rule can go.

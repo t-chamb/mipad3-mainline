@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 04:30:51 -0600
+Subject: [PATCH 12/23] v4l2: let encoders write the bitstream into MMAP
+ buffers
+
+V4L2Encoder queues its output blocks to the device as DMABUFs. These
+blocks come from the cached system dma-buf heap, and vb2 does no cache
+maintenance for an imported DMABUF. A driver that reads or writes the
+bitstream with the CPU through its kernel mapping, without
+dma_buf_begin_cpu_access(), then works on stale cache lines on a SoC that
+is not cache coherent. mtk-vcodec-enc does: its VP8 encoder moves the
+frame the hardware wrote behind the frame header it composes (memmove),
+its H.264 encoder copies the PPS behind the SPS the hardware wrote.
+
+On MT8173 the same input encoded through MediaCodec with DMABUF output
+gave corrupt VP8 streams: 8 of 60 frames differed from the MMAP output at
+176x144 (19 decode errors in FFmpeg), 1 of 90 at 1280x720 (PSNR 6.4 dB on
+that frame). H.264 was byte-identical in these runs, and every MMAP run
+was deterministic.
+
+Add ro.vendor.v4l2_codec2.encoder.output_memory=mmap (overridable with
+vendor.v4l2_codec2.encoder.output_memory): the device then writes into
+MMAP buffers of its own, coherent memory with vb2-dma-contig, and the
+encoder copies each bitstream into an output block of its size. The
+default stays dmabuf.
+
+Change-Id: I223c0b517b937e419d3335ffc5cf4a0380d2ef40
+---
+ v4l2/V4L2Encoder.cpp                        | 86 ++++++++++++++++++---
+ v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h |  3 +
+ 2 files changed, 79 insertions(+), 10 deletions(-)
+
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+index 1d7cd4b..216a020 100644
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -18,6 +18,7 @@
+ #include <base/bind.h>
+ #include <base/files/scoped_file.h>
+ #include <base/memory/ptr_util.h>
++#include <cutils/properties.h>
+ #include <log/log.h>
+ #include <ui/Rect.h>
+ 
+@@ -51,6 +52,31 @@ size_t GetMaxOutputBufferSize(const ui::Size& size) {
+ #define V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR (V4L2_CID_MPEG_BASE + 644)
+ #endif
+ 
++// Where the device writes the encoded bitstream: "dmabuf" (the default), straight into the
++// output blocks, or "mmap", into MMAP buffers of the device that are then copied into output
++// blocks of the bitstream's size. ro.vendor.v4l2_codec2.encoder.output_memory sets it,
++// vendor.v4l2_codec2.encoder.output_memory overrides it.
++//
++// "mmap" is for drivers that read or write the bitstream with the CPU themselves on a device
++// that is not cache coherent. The output blocks come from the cached system dma-buf heap; vb2
++// does no cache maintenance for an imported DMABUF, and a driver that accesses it through its
++// kernel mapping without dma_buf_begin_cpu_access() reads stale cache lines in place of what
++// the hardware wrote, or leaves dirty ones behind. mtk-vcodec-enc does both: its VP8 encoder
++// moves the frame the hardware wrote behind the frame header with a memmove, and its H.264
++// encoder copies the PPS behind the SPS the hardware wrote. MMAP buffers of vb2-dma-contig are
++// coherent (uncached) memory, for the driver and for the copy here.
++bool useMmapOutputBuffers() {
++    char value[PROPERTY_VALUE_MAX];
++    if (property_get("vendor.v4l2_codec2.encoder.output_memory", value, nullptr) <= 0) {
++        property_get("ro.vendor.v4l2_codec2.encoder.output_memory", value, "dmabuf");
++    }
++    if (strcmp(value, "mmap") == 0) return true;
++    if (strcmp(value, "dmabuf") != 0) {
++        ALOGW("Unknown encoder output memory \"%s\", using dmabuf", value);
++    }
++    return false;
++}
++
+ }  // namespace
+ 
+ // static
+@@ -860,6 +886,18 @@ bool V4L2Encoder::enqueueOutputBuffer() {
+         return false;
+     }
+ 
++    // An MMAP buffer is copied into an output block when it is dequeued.
++    if (mMmapOutput) {
++        size_t bufferId = buffer->bufferId();
++        if (!std::move(*buffer).queueMMap()) {
++            ALOGE("Failed to queue output buffer using QueueMMap");
++            onError();
++            return false;
++        }
++        ALOGV("%s(): Queued MMAP buffer in output queue (bufferId: %zu)", __func__, bufferId);
++        return true;
++    }
++
+     std::unique_ptr<BitstreamBuffer> bitstreamBuffer;
+     mFetchOutputBufferCb.Run(mOutputBufferSize, &bitstreamBuffer);
+     if (!bitstreamBuffer) {
+@@ -960,14 +998,38 @@ bool V4L2Encoder::dequeueOutputBuffer() {
+           ", bufferId: %zu, data size: %zu, EOS: %d)",
+           timestamp.InMicroseconds(), buffer->bufferId(), encodedDataSize, buffer->isLast());
+ 
+-    if (!mOutputBuffers[buffer->bufferId()]) {
+-        ALOGE("Failed to find output block associated with output buffer");
+-        onError();
+-        return false;
++    std::unique_ptr<BitstreamBuffer> bitstreamBuffer;
++    if (mMmapOutput) {
++        // Copy the bitstream out of the device's buffer into an output block of its size.
++        if (encodedDataSize > 0) {
++            const uint8_t* data = static_cast<const uint8_t*>(buffer->getPlaneMapping(0));
++            if (!data) {
++                ALOGE("Failed to map output buffer");
++                onError();
++                return false;
++            }
++            mFetchOutputBufferCb.Run(encodedDataSize, &bitstreamBuffer);
++            if (!bitstreamBuffer || !bitstreamBuffer->dmabuf) {
++                ALOGE("Failed to fetch output block");
++                onError();
++                return false;
++            }
++            C2WriteView writeView = bitstreamBuffer->dmabuf->map().get();
++            if (writeView.error() != C2_OK || writeView.size() < encodedDataSize) {
++                ALOGE("Failed to map output block (error: %d)", writeView.error());
++                onError();
++                return false;
++            }
++            memcpy(writeView.data(), data + buffer->getPlaneDataOffset(0), encodedDataSize);
++        }
++    } else {
++        if (!mOutputBuffers[buffer->bufferId()]) {
++            ALOGE("Failed to find output block associated with output buffer");
++            onError();
++            return false;
++        }
++        bitstreamBuffer = std::move(mOutputBuffers[buffer->bufferId()]);
+     }
+-
+-    std::unique_ptr<BitstreamBuffer> bitstreamBuffer =
+-            std::move(mOutputBuffers[buffer->bufferId()]);
+     if (encodedDataSize > 0) {
+         if (!mInjectParamsBeforeIDR) {
+             // No need to inject SPS or PPS before IDR frames, we can just return the buffer as-is.
+@@ -1057,9 +1119,13 @@ bool V4L2Encoder::createOutputBuffers() {
+     ALOG_ASSERT(!mOutputQueue->isStreaming());
+     ALOG_ASSERT(mOutputBuffers.empty());
+ 
+-    // No memory is allocated here, we just generate a list of buffers on the output queue, which
+-    // will hold memory handles to the real buffers.
+-    if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_DMABUF) <
++    // With DMABUF no memory is allocated here, we just generate a list of buffers on the output
++    // queue, which will hold memory handles to the real buffers. MMAP buffers are allocated by
++    // the device (coherent memory, see useMmapOutputBuffers()).
++    mMmapOutput = useMmapOutputBuffers();
++    ALOGV("Output buffers: %s", mMmapOutput ? "MMAP" : "DMABUF");
++    if (mOutputQueue->allocateBuffers(kOutputBufferCount,
++                                      mMmapOutput ? V4L2_MEMORY_MMAP : V4L2_MEMORY_DMABUF) <
+         kOutputBufferCount) {
+         ALOGE("Failed to create V4L2 output buffers.");
+         return false;
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
+index d1eb656..a04eb66 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
+@@ -175,6 +175,9 @@ private:
+     std::vector<std::unique_ptr<InputFrame>> mInputBuffers;
+     // List of bitstream buffers associated with each buffer in the V4L2 device output queue.
+     std::vector<std::unique_ptr<BitstreamBuffer>> mOutputBuffers;
++    // Whether the device writes the bitstream into MMAP buffers of its own, which are copied
++    // into the output blocks, instead of into the output blocks themselves (DMABUF).
++    bool mMmapOutput = false;
+ 
+     // Callbacks to be triggered on various events.
+     FetchOutputBufferCB mFetchOutputBufferCb;

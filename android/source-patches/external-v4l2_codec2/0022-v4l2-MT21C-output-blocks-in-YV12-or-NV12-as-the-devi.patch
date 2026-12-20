@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 10:38:09 -0600
+Subject: [PATCH 22/23] v4l2: MT21C output blocks in YV12 or NV12, as the
+ device asks
+
+"MT21C mode writes YV12 output blocks" chose YV12 for every rendering
+stack because SwiftShader cannot sample NV12. With a GPU that can, NV12
+is the cheaper format to compose: two texture fetches per pixel instead
+of three (measured on cappu: 19 ms instead of 27 ms of GPU time for a
+1080p frame drawn at 1536x864).
+
+ro.vendor.v4l2_codec2.mt21c.output_format selects the layout: "yv12"
+(default, as before) or "nv12" (YCBCR_420_888, which minigbm allocates as
+NV12). A device with both rendering stacks sets it at boot for the one in
+use. Mt21Converter already writes either layout.
+
+Change-Id: Ib2b632af87dd1ba898bfb31bcdf1cb3b735f990d
+---
+ v4l2/Mt21Converter.cpp                        |  4 +--
+ v4l2/V4L2Decoder.cpp                          | 25 ++++++++++++++++---
+ v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h |  4 +--
+ 3 files changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/v4l2/Mt21Converter.cpp b/v4l2/Mt21Converter.cpp
+index 685d196..4970e01 100644
+--- a/v4l2/Mt21Converter.cpp
++++ b/v4l2/Mt21Converter.cpp
+@@ -145,8 +145,8 @@ bool CpuMt21Converter::convert(const V4L2ReadableBuffer& src, VideoFrame& dst) {
+     const C2PlaneInfo& uInfo = layout.planes[C2PlanarLayout::PLANE_U];
+     const C2PlaneInfo& vInfo = layout.planes[C2PlanarLayout::PLANE_V];
+     // libmt21c writes NV12 (CbCr interleaved, Cb first) or planar chroma.
+-    // V4L2Decoder asks for YV12 blocks in MT21C mode (planar: every composition
+-    // path of this device can sample it, SwiftShader cannot sample NV12).
++    // V4L2Decoder asks for YV12 or NV12 blocks in MT21C mode, as the device
++    // sets ro.vendor.v4l2_codec2.mt21c.output_format.
+     struct mt21c_dst out = {};
+     out.y = data[C2PlanarLayout::PLANE_Y];
+     out.y_stride = static_cast<size_t>(yInfo.rowInc);
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 3027215..4502417 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -75,6 +75,24 @@ bool mt21CachedCapture(VideoCodec codec) {
+     return codec != VideoCodec::VP9;
+ }
+ 
++// MT21C mode, ro.vendor.v4l2_codec2.mt21c.output_format: the layout of the
++// 4:2:0 output blocks that Mt21Converter writes.
++//   yv12 (default)  planar chroma, the layout of the software decoders, which
++//                   every composition path can sample
++//   nv12            interleaved chroma (YCBCR_420_888, which minigbm allocates
++//                   as NV12): one texture fetch per pixel less than YV12 when a
++//                   GPU composes the video, but SwiftShader cannot sample it
++// A device with two rendering stacks sets it at boot for the one in use.
++HalPixelFormat mt21OutputFormat() {
++    char value[PROPERTY_VALUE_MAX];
++    property_get("ro.vendor.v4l2_codec2.mt21c.output_format", value, "yv12");
++    if (strcmp(value, "nv12") == 0) return HalPixelFormat::YCBCR_420_888;
++    if (strcmp(value, "yv12") != 0) {
++        ALOGW("Unknown mt21c.output_format value \"%s\", using yv12", value);
++    }
++    return HalPixelFormat::YV12;
++}
++
+ // Makes what the CPU wrote into an input DMABUF visible to the decoder. The
+ // framework's input blocks come from the cached system dma-buf heap, and CCodec
+ // writes the bitstream through a CPU mapping without DMA_BUF_IOCTL_SYNC; vb2 maps
+@@ -1395,10 +1413,9 @@ bool V4L2Decoder::changeResolution() {
+     HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
+                                           ? HalPixelFormat::YCBCR_P010
+                                           : HalPixelFormat::YCBCR_420_888;
+-    // MT21C mode: the planar layout of the software decoders (YV12), which every
+-    // composition path can sample; SwiftShader cannot sample NV12 buffers, and
+-    // minigbm gives YCBCR_420_888 the NV12 layout. Mt21Converter writes either.
+-    if (isMt21Mode()) outputFormat = HalPixelFormat::YV12;
++    // MT21C mode: YV12 or NV12 as the device asks (mt21OutputFormat()).
++    // Mt21Converter writes either.
++    if (isMt21Mode()) outputFormat = mt21OutputFormat();
+     const size_t numPoolBuffers =
+             isMt21Mode() ? mMinNumOutputBuffers : mOutputQueue->allocatedBuffersCount();
+     mVideoFramePool = mGetPoolCb.Run(mCodedSize, outputFormat, numPoolBuffers,
+diff --git a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
+index 7eb9527..f38496f 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
++++ b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
+@@ -18,8 +18,8 @@ namespace android {
+ 
+ // Converts the CAPTURE buffers of a decoder that can only produce
+ // V4L2_PIX_FMT_MT21C (MediaTek MT8173: compressed, 16x32-tiled, two planes)
+-// into the linear 4:2:0 graphic blocks the rest of the pipeline uses: YV12 as
+-// V4L2Decoder allocates them (the layout of the software decoders), or NV12.
++// into the linear 4:2:0 graphic blocks the rest of the pipeline uses: YV12 or
++// NV12, as V4L2Decoder allocates them (ro.vendor.v4l2_codec2.mt21c.output_format).
+ //
+ // V4L2Decoder switches to this mode when the decoder lists no format from
+ // kSupportedOutputFourccs but lists MT21C. In this mode the decoder CAPTURE

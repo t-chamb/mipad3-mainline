@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 04:30:40 -0600
+Subject: [PATCH 14/23] components: advertise the H.264 levels the encoder
+ device supports
+
+The encoder interface offered every H.264 level from 1 to 5.1 whatever
+the device, so MediaCodecInfo reported level 5.1 for every profile.
+mtk-vcodec-enc only goes up to 4.2 without its 4K firmware, and refuses
+a higher level.
+
+Read the levels from the encoder's level control, as the decoders do,
+and offer only those (all of them when the device has no such control).
+The default stays 4.1 when the device supports it.
+
+Change-Id: I48a4fbfa84cdba63075269b19197f3e68f9bdde4
+---
+ components/EncodeInterface.cpp             | 42 +++++++++++++++-------
+ v4l2/V4L2Device.cpp                        | 39 ++++++++++++++++++++
+ v4l2/include/v4l2_codec2/v4l2/V4L2Device.h |  4 +++
+ 3 files changed, 72 insertions(+), 13 deletions(-)
+
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+index d140796..6c084b4 100644
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -256,22 +256,38 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
+         outputMime = MEDIA_MIMETYPE_VIDEO_AVC;
+         C2Config::profile_t minProfile = static_cast<C2Config::profile_t>(
+                 *std::min_element(profiles.begin(), profiles.end()));
++        // The levels the device lists in its level control, when it has one (mtk-vcodec-enc
++        // stops at 4.2 without its 4K firmware): with more, clients pick this encoder for
++        // levels it cannot produce.
++        std::vector<unsigned int> levels;
++        for (C2Config::level_t level :
++             {C2Config::LEVEL_AVC_1, C2Config::LEVEL_AVC_1B, C2Config::LEVEL_AVC_1_1,
++              C2Config::LEVEL_AVC_1_2, C2Config::LEVEL_AVC_1_3, C2Config::LEVEL_AVC_2,
++              C2Config::LEVEL_AVC_2_1, C2Config::LEVEL_AVC_2_2, C2Config::LEVEL_AVC_3,
++              C2Config::LEVEL_AVC_3_1, C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
++              C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2, C2Config::LEVEL_AVC_5,
++              C2Config::LEVEL_AVC_5_1}) {
++            if (caps.supportedLevels.empty() ||
++                std::find(caps.supportedLevels.begin(), caps.supportedLevels.end(), level) !=
++                        caps.supportedLevels.end()) {
++                levels.push_back(static_cast<unsigned int>(level));
++            }
++        }
++        if (levels.empty()) {
++            ALOGE("No supported H.264 levels");
++            mInitStatus = C2_BAD_VALUE;
++            return;
++        }
++        C2Config::level_t defaultLevel = C2Config::LEVEL_AVC_4_1;
++        if (std::find(levels.begin(), levels.end(), defaultLevel) == levels.end()) {
++            defaultLevel = static_cast<C2Config::level_t>(levels.back());
++        }
+         addParameter(
+                 DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+                         .withDefault(new C2StreamProfileLevelInfo::output(0u, minProfile,
+-                                                                          C2Config::LEVEL_AVC_4_1))
+-                        .withFields(
+-                                {C2F(mProfileLevel, profile).oneOf(profiles),
+-                                 C2F(mProfileLevel, level)
+-                                         // TODO: query supported levels from adaptor.
+-                                         .oneOf({C2Config::LEVEL_AVC_1, C2Config::LEVEL_AVC_1B,
+-                                                 C2Config::LEVEL_AVC_1_1, C2Config::LEVEL_AVC_1_2,
+-                                                 C2Config::LEVEL_AVC_1_3, C2Config::LEVEL_AVC_2,
+-                                                 C2Config::LEVEL_AVC_2_1, C2Config::LEVEL_AVC_2_2,
+-                                                 C2Config::LEVEL_AVC_3, C2Config::LEVEL_AVC_3_1,
+-                                                 C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
+-                                                 C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2,
+-                                                 C2Config::LEVEL_AVC_5, C2Config::LEVEL_AVC_5_1})})
++                                                                          defaultLevel))
++                        .withFields({C2F(mProfileLevel, profile).oneOf(profiles),
++                                     C2F(mProfileLevel, level).oneOf(levels)})
+                         .withSetter(H264ProfileLevelSetter, mInputVisibleSize, mFrameRate, mBitrate)
+                         .build());
+     } else if (caps.codec == VideoCodec::VP8) {
+diff --git a/v4l2/V4L2Device.cpp b/v4l2/V4L2Device.cpp
+index d84b46b..a2030d7 100644
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -2265,6 +2265,26 @@ std::vector<C2Config::level_t> V4L2Device::getSupportedDecodeLevels(VideoCodec v
+     return supportedLevels;
+ }
+ 
++// static
++std::vector<C2Config::level_t> V4L2Device::getSupportedEncodeLevels(VideoCodec videoCodecType) {
++    std::vector<C2Config::level_t> supportedLevels;
++    Type type = Type::kEncoder;
++
++    for (const auto& info : getDeviceInfosForType(type)) {
++        scoped_refptr<V4L2Device> device = V4L2Device::create();
++        if (!device->openDevicePath(info.first, type)) {
++            ALOGV("Failed opening %s", info.first.c_str());
++            continue;
++        }
++
++        const auto& levels = device->enumerateSupportedEncodeLevels(videoCodecType);
++        supportedLevels.insert(supportedLevels.end(), levels.begin(), levels.end());
++        device->closeDevice();
++    }
++
++    return supportedLevels;
++}
++
+ // static
+ SupportedProfiles V4L2Device::getSupportedProfiles(V4L2Device::Type type,
+                                                    const std::vector<uint32_t>& pixelFormats) {
+@@ -2407,6 +2427,7 @@ SupportedCapabilities V4L2Device::queryEncodingCapabilities(VideoCodec codec) {
+     caps.codec = codec;
+     caps.supportedProfiles = V4L2Device::getSupportedProfiles(
+             V4L2Device::Type::kEncoder, {V4L2Device::videoCodecToPixFmt(codec)});
++    caps.supportedLevels = V4L2Device::getSupportedEncodeLevels(codec);
+     return caps;
+ }
+ 
+@@ -2427,6 +2448,24 @@ std::vector<C2Config::level_t> V4L2Device::enumerateSupportedDecodeLevels(
+     return supportedLevels;
+ }
+ 
++std::vector<C2Config::level_t> V4L2Device::enumerateSupportedEncodeLevels(
++        VideoCodec videoCodecType) {
++    std::vector<C2Config::level_t> supportedLevels;
++
++    // An encoder lists its coded formats on the CAPTURE queue.
++    const auto& supportedPixelformats =
++            enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++
++    for (uint32_t pixelFormat : supportedPixelformats) {
++        if (isValidPixFmtForCodec(videoCodecType, pixelFormat)) {
++            std::vector<C2Config::level_t> levels = queryC2Levels(pixelFormat);
++            supportedLevels.insert(supportedLevels.end(), levels.begin(), levels.end());
++        }
++    }
++
++    return supportedLevels;
++}
++
+ SupportedProfiles V4L2Device::enumerateSupportedProfiles(
+         V4L2Device::Type type, const std::vector<uint32_t>& pixelFormats) {
+     SupportedProfiles profiles;
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
+index 0eb3b60..7aa3180 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
+@@ -408,6 +408,8 @@ public:
+ 
+     // Gets supported levels for all decoder devices
+     static std::vector<C2Config::level_t> getSupportedDecodeLevels(VideoCodec videoCodecType);
++    // Gets supported levels for all encoder devices
++    static std::vector<C2Config::level_t> getSupportedEncodeLevels(VideoCodec videoCodecType);
+ 
+     // Get first current profile for any device
+     static C2Config::profile_t getDefaultProfile(VideoCodec codec);
+@@ -485,6 +487,8 @@ public:
+ 
+     // Queries supported levels for |videoCodecType|
+     std::vector<C2Config::level_t> enumerateSupportedDecodeLevels(VideoCodec videoCodecType);
++    // Queries the levels the encoder can produce for |videoCodecType|
++    std::vector<C2Config::level_t> enumerateSupportedEncodeLevels(VideoCodec videoCodecType);
+ 
+     // Start polling on this V4L2Device. |eventCallback| will be posted to the caller's sequence if
+     // a buffer is ready to be dequeued and/or a V4L2 event has been posted. |errorCallback| will

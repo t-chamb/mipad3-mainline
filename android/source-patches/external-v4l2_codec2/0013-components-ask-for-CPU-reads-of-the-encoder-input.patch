@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 03:42:56 -0600
+Subject: [PATCH 13/23] components: ask for CPU reads of the encoder input
+
+The input usage of the encoders was VIDEO_ENCODER alone, and it is what
+the buffers of an input surface are allocated with. But EncodeComponent
+maps input blocks on the CPU: it reads the layout of the first block with
+lockYCbCr(), and the input format converter reads RGB frames (screen
+recording, frames drawn by the GPU). minigbm refuses to lock a buffer
+allocated without a CPU usage, so the first frame from a camera
+(implementation-defined NV12) or from a virtual display failed.
+
+Add CPU_READ to the input usage, as the software encoders have.
+
+Change-Id: Ibb7c166938ac0eefa10956c051b1fde6ecaa1ade
+---
+ components/EncodeInterface.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+index 12152e6..d140796 100644
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -314,9 +314,16 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
+                     .withConstValue(new C2StreamBufferTypeSetting::input(0u, C2BufferData::GRAPHIC))
+                     .build());
+ 
++    // The encoder also maps its input blocks on the CPU: EncodeComponent reads the layout of
++    // the first block (lockYCbCr) and the input format converter reads RGB frames (screen
++    // recording, frames drawn by the GPU). Gralloc implementations such as minigbm refuse to
++    // lock a buffer allocated without a CPU usage, and the input usage is what the buffers of
++    // an input surface are allocated with, so ask for CPU reads too: without them the first
++    // frame from a camera (implementation-defined NV12) or from the screen fails.
+     addParameter(DefineParam(mInputMemoryUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
+                          .withConstValue(new C2StreamUsageTuning::input(
+-                                 0u, static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)))
++                                 0u, static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER) |
++                                             C2MemoryUsage::CPU_READ))
+                          .build());
+ 
+     addParameter(

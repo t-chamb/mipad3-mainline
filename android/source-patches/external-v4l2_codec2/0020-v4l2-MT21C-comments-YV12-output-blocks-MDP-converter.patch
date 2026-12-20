@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 06:01:25 -0600
+Subject: [PATCH 20/23] v4l2: MT21C comments: YV12 output blocks, MDP converter
+ status
+
+The MT21C output blocks are YV12 since "MT21C mode writes YV12 output blocks";
+the Mt21Converter description and the mode's log line still said
+YCBCR_420_888 and NV12. The MDP note listed kernel problems that are fixed on
+the cappu kernel branches but not in mainline.
+
+Change-Id: Ib1fb61c2de379195ee9028118b10836752dc645f
+---
+ v4l2/V4L2Decoder.cpp                          |  3 +--
+ v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h | 10 ++++++----
+ 2 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 0d39cbd..ca8585a 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -173,7 +173,6 @@ bool isVp9KeyFrameInput(const ConstBitstreamBuffer& buffer) {
+     return isVp9KeyFrame(view.data(), view.capacity());
+ }
+ 
+-
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -491,7 +490,7 @@ bool V4L2Decoder::maybeEnableMt21Mode() {
+     if (!mMt21Converter) return false;
+ 
+     mMt21Cached = mMt21Converter->readsOnCpu() && mt21CachedCapture(mCodec);
+-    ALOGI("Decoder outputs MT21C only: converting to NV12 with the %s converter, %s CAPTURE "
++    ALOGI("Decoder outputs MT21C only: converting to linear YUV with the %s converter, %s CAPTURE "
+           "buffers",
+           converter, mMt21Cached ? "cached" : "uncached");
+     return true;
+diff --git a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
+index 9d36abd..7eb9527 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
++++ b/v4l2/include/v4l2_codec2/v4l2/Mt21Converter.h
+@@ -18,7 +18,8 @@ namespace android {
+ 
+ // Converts the CAPTURE buffers of a decoder that can only produce
+ // V4L2_PIX_FMT_MT21C (MediaTek MT8173: compressed, 16x32-tiled, two planes)
+-// into the linear YCBCR_420_888 graphic blocks the rest of the pipeline uses.
++// into the linear 4:2:0 graphic blocks the rest of the pipeline uses: YV12 as
++// V4L2Decoder allocates them (the layout of the software decoders), or NV12.
+ //
+ // V4L2Decoder switches to this mode when the decoder lists no format from
+ // kSupportedOutputFourccs but lists MT21C. In this mode the decoder CAPTURE
+@@ -31,9 +32,10 @@ namespace android {
+ // the mtk-mdp mem2mem device would implement the same interface (EXPBUF the
+ // MT21C buffer, queue it to the MDP OUTPUT queue, use the block's dmabuf as the
+ // MDP CAPTURE buffer) and would need the asynchronous variant noted in
+-// V4L2Decoder::processPendingMt21Frames(). It is not implemented: on MT8173 it
+-// needs the mtk-mdp single-plane NV12 format, an MDP that actually writes its
+-// output on this board, and a fix for the mtk_vpu IPI late-ack race.
++// V4L2Decoder::processPendingMt21Frames(). It is not implemented. On MT8173 it
++// needs kernel fixes that are not in mainline (the mtk-mdp single-plane NV12
++// format, power for the SMI larb the MDP firmware writes through, and the mtk_vpu
++// IPI late-ack fixes), and a self-test against the CPU converter before use.
+ class Mt21Converter {
+ public:
+     virtual ~Mt21Converter() = default;

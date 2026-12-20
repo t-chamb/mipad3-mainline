@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      A tablet turns its screen with the accelerometer unless told otherwise, as the
+      LineageOS 19.1 tree for this tablet has it. Only the default of a new user's
+      settings: an existing setting stays as it is (the quick settings tile changes it).
+    -->
+    <bool name="def_accelerometer_rotation">true</bool>
+</resources>

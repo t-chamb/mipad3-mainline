@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+     media_codecs.xml for a kernel whose H.264 encoder takes portrait frames: the same
+     lists, with the hardware codecs of media_codecs_v4l2_c2_portrait.xml. The framework
+     reads this file instead of media_codecs.xml when ro.media.xml_variant.codecs is
+     "_portrait" (MediaCodecsXmlParser::getDefaultXmlNames()), which init.cappu.rc sets
+     from what cappu-venc-probe finds.
+-->
+<MediaCodecs>
+    <Include href="media_codecs_google_audio.xml" />
+    <Include href="media_codecs_v4l2_c2_portrait.xml" />
+    <Include href="media_codecs_google_video.xml" />
+</MediaCodecs>

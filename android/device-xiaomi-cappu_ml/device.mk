@@ -72,3 +72,38 @@ PRODUCT_PACKAGES += \
     tinyplay.vendor \
     tinycap.vendor \
     tinypcminfo.vendor
+
+# Cameras: upstream libcamera (hardware/libcamera: simple pipeline, CPU software ISP)
+# behind the LineageOS AIDL camera provider, which loads the HAL named by
+# ro.hardware.camera (camera.libcamera). The software ISP's IPA is not signed and runs
+# in its proxy process (softisp_ipa_proxy, sepolicy/hal_camera_ipa.te). camera_hal.yaml
+# is mandatory for the HAL's internal cameras. The rear camera has no autofocus yet
+# (no VCM driver), so it is android.hardware.camera and not .autofocus; there is no
+# .full, .raw or .concurrent (LIMITED at best, and both cameras share CAMSV0).
+PRODUCT_SOONG_NAMESPACES += hardware/libcamera
+PRODUCT_PACKAGES += \
+    android.hardware.camera.provider-service.lineage \
+    camera.libcamera \
+    ipa_softisp \
+    softisp_ipa_proxy \
+    libcamera_softisp_tuning
+PRODUCT_PACKAGES_DEBUG += \
+    cam
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.hardware.camera=libcamera
+# The provider's metadata queue sizes, set to its own defaults (1 MiB): unset, it falls
+# back to the legacy ro.camera.{req,res}.fmq.size, which have no property context on the
+# vendor side (default_prop, an SELinux denial on every camera open).
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.vendor.camera.req.fmq.size=1048576 \
+    ro.vendor.camera.res.fmq.size=1048576
+PRODUCT_COPY_FILES += \
+    device/xiaomi/cappu_ml/camera/camera_hal.yaml:$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/camera_hal.yaml \
+    device/xiaomi/cappu_ml/camera/media_profiles_V1_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml \
+    frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml \
+    frameworks/native/data/etc/android.hardware.camera.front.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.front.xml
+
+# Lights: the notification LED (KTD2026, white:status) and the key backlight
+# (button-backlight), through LineageOS's sysfs lights HAL
+PRODUCT_PACKAGES += \
+    android.hardware.light-service.lineage

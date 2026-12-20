@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 09:46:14 -0600
+Subject: [PATCH 21/23] v4l2: drop VP9 inputs mtk-vcodec gives back before the
+ stream header
+
+mtk-vcodec keeps the OUTPUT buffer that carries the stream header queued
+until the CAPTURE queue is set up, so in MT21C mode an input it returns
+before the first resolution change brought no frame. With the kernel
+change "media: mediatek: vcodec: skip a VP9 key frame the firmware
+refuses" that happens to a corrupt first key frame: the
+driver returns it and waits for the next key frame instead of failing
+the context, and skips the inter frames queued behind it. DecodeComponent
+waits for a frame for every input, so these works filled the pipeline and
+decoding stalled (no progress after 17 inputs).
+
+For VP9 in MT21C mode, report such inputs as dropped and wait for a key
+frame in decode() again. Playback then starts at the next key frame, as
+with a software decoder. On kernels without that change the corrupt key
+frame still fails the context, so the codec reports an error as before;
+a profile 2 stream still fails at once on both.
+
+Tested on MT8176 through MediaCodec with a 1280x720 VP9 WebM whose first
+key frame is corrupt from byte 3: frames from the next key frame
+bit-exact in ByteBuffer and Surface mode, EOS, no error. 25 other VP9
+flows (seeks, resolution changes, holds, flushes, drains) give the same
+frames as before, and the drain after a corrupt key frame now completes.
+
+Change-Id: I53ac9e9da7e1154408aee7bfc93c7728c20c3883
+---
+ v4l2/V4L2Decoder.cpp | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index ca8585a..3027215 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -1250,7 +1250,17 @@ bool V4L2Decoder::dequeueInputBuffers(bool* dequeued) {
+         }
+         // An input the device skipped (followMt21ResetAtResolutionChange()) brings
+         // no frame: finish its work without one.
+-        const bool skipped = mMt21SkippedInputs.erase(id) > 0;
++        bool skipped = mMt21SkippedInputs.erase(id) > 0;
++        // MT21C mode, VP9: mtk-vcodec keeps the input that carries the stream header
++        // queued until the CAPTURE queue is set up, so an input it gives back before
++        // the first resolution change brought no frame. That is a key frame the
++        // firmware refused (corrupt), after which the driver waits for the next key
++        // frame, or a frame it skipped in that wait: drop it, and wait for a key frame
++        // here too. (A kernel without that wait fails the context instead.)
++        if (isMt21Mode() && mCodec == VideoCodec::VP9 && noStreamYet()) {
++            skipped = true;
++            mMt21KeyState = Mt21KeyState::kNeedKey;
++        }
+         auto it = mPendingDecodeCbs.find(id);
+         if (it == mPendingDecodeCbs.end()) {
+             ALOGW("Callback is already abandoned.");

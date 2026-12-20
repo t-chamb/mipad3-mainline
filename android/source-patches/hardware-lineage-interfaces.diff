@@ -1,0 +1,52 @@
+diff --git a/camera/aidl/provider/service.cpp b/camera/aidl/provider/service.cpp
+index ff4d53f..a64a8f3 100644
+--- a/camera/aidl/provider/service.cpp
++++ b/camera/aidl/provider/service.cpp
+@@ -23,6 +23,7 @@
+ #include <android/binder_manager.h>
+ #include <android/binder_process.h>
+ #include <log/log.h>
++#include <signal.h>
+ 
+ using ::android::hardware::camera::provider::implementation::CameraProvider;
+ 
+@@ -34,6 +35,11 @@ const int HWBINDER_THREAD_COUNT = 6;
+ int main() {
+     ALOGI("CameraProvider: Lineage service is starting.");
+ 
++    // A dump() writes to a pipe of the dumpsys that asked for it, which may be gone (it
++    // timed out, or its reader stopped reading): that must not kill the provider and the
++    // open cameras with it. cameraserver ignores SIGPIPE for the same reason.
++    signal(SIGPIPE, SIG_IGN);
++
+     ABinderProcess_setThreadPoolMaxThreadCount(HWBINDER_THREAD_COUNT);
+ 
+     std::shared_ptr<CameraProvider> defaultProvider = ndk::SharedRefBase::make<CameraProvider>();
+diff --git a/light/devices/LedDevice.cpp b/light/devices/LedDevice.cpp
+index 79ef61a..d612ed7 100644
+--- a/light/devices/LedDevice.cpp
++++ b/light/devices/LedDevice.cpp
+@@ -10,6 +10,7 @@
+ #include <Utils.h>
+ 
+ #include <android-base/logging.h>
++#include <algorithm>
+ #include <fstream>
+ #include <thread>
+ 
+@@ -194,7 +195,14 @@ bool LedDevice::setBrightness(uint8_t value, LightMode mode, uint32_t flashOnMs,
+             break;
+         }
+         case LightMode::TIMED_UPSTREAM: {
+-            bool ok = writeToFile(mBasePath + kTriggerNode, value > 0 ? "timer" : "none");
++            // The timer trigger blinks the LED at the brightness it has when the trigger is
++            // set, and at max_brightness if that is 0 (as the reset above leaves it): set
++            // the brightness first, or the blink ignores it. At least 1, as 0 would mean
++            // max_brightness.
++            bool ok = value == 0 ||
++                      writeToFile(mBasePath + kBrightnessNode,
++                                  std::max(scaleBrightness(value, mMaxBrightness), 1u));
++            ok = ok && writeToFile(mBasePath + kTriggerNode, value > 0 ? "timer" : "none");
+             if (ok && value > 0) {
+                 using namespace std::chrono_literals;
+                 auto retries = 20;

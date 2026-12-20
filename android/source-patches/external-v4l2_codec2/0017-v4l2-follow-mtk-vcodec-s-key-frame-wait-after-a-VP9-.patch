@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 05:59:40 -0600
+Subject: [PATCH 17/23] v4l2: follow mtk-vcodec's key frame wait after a VP9
+ resolution change
+
+mtk-vcodec resets the VP9 firmware at every resolution change and then skips
+frames up to a key frame, starting with the frame that changed the size, which
+stays queued and is decoded again once the CAPTURE queue is set up. When the
+size changes on an inter frame (libvpx dynamic resize, reference scaling: RTC
+and SVC streams) that frame and the ones after it come back without a frame,
+while DecodeComponent waits for one for each: the pipeline filled up and
+decoding stalled until the next key frame, or for good.
+
+In MT21C mode keep, for every VP9 input queued to the device, whether it is a
+key frame. At a resolution change in the middle of the stream, first dequeue
+the inputs the device already returned (the device decodes nothing between the
+change and the new CAPTURE buffers, so the rest comes after the reset), then
+mark the queued inputs up to the first key frame: their callbacks get kDropped.
+If no key frame is queued, drop the requests waiting in mDecodeRequests up to
+one, and make decode() wait for a key frame again.
+
+H.264 and VP8 change size only at key frames.
+
+Change-Id: I34cef1df032ff5303af128166b9ee2b9afa21f7b
+---
+ v4l2/V4L2Decoder.cpp                        | 167 ++++++++++++++++----
+ v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h |  28 +++-
+ 2 files changed, 162 insertions(+), 33 deletions(-)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 33f8d5b..663e8b8 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -184,6 +184,13 @@ bool isVp9KeyFrame(const uint8_t* data, size_t size) {
+     return !(data[0] & (1 << (6 - bit)));
+ }
+ 
++bool isVp9KeyFrameInput(const ConstBitstreamBuffer& buffer) {
++    C2ReadView view = buffer.dmabuf.map().get();
++    if (view.error() != C2_OK) return true;  // as passMt21Input(): let it through
++    return isVp9KeyFrame(view.data(), view.capacity());
++}
++
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -673,8 +680,13 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB
+         setState(State::Decoding);
+     }
+ 
++    // MT21C mode, VP9: whether the input starts with a key frame, for the gate
++    // below and for followMt21ResetAtResolutionChange().
++    const bool vp9KeyFrame = isMt21Mode() && !mIsSecure && mCodec == VideoCodec::VP9
++                                     ? isVp9KeyFrameInput(*buffer)
++                                     : true;
+     if (isMt21Mode() && !mIsSecure && mMt21KeyState != Mt21KeyState::kNormal &&
+-        !passMt21Input(*buffer)) {
++        !passMt21Input(*buffer, vp9KeyFrame)) {
+         ALOGV("%s(): dropping frame %d, the decoder waits for a key frame", __func__, buffer->id);
+         postDeferredCb(std::move(decodeCb), VideoDecoder::DecodeStatus::kDropped);
+         return;
+@@ -686,7 +698,7 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB
+     if (!mIsSecure && noStreamYet() && !mPendingDRC)
+         mPendingDRC = waitForDRC(buffer->dmabuf, mCodec);
+ 
+-    mDecodeRequests.push(DecodeRequest(std::move(buffer), std::move(decodeCb)));
++    mDecodeRequests.push(DecodeRequest(std::move(buffer), std::move(decodeCb), vp9KeyFrame));
+     pumpDecodeRequest();
+ }
+ 
+@@ -756,7 +768,7 @@ void V4L2Decoder::drain(DecodeCB drainCb) {
+     }
+ }
+ 
+-bool V4L2Decoder::passMt21Input(const ConstBitstreamBuffer& buffer) {
++bool V4L2Decoder::passMt21Input(const ConstBitstreamBuffer& buffer, bool vp9KeyFrame) {
+     // mtk-vcodec skips frames up to a key frame at the start of a stream and after
+     // every firmware reset (drain, flush): it returns their OUTPUT buffers and no
+     // frame (VP9 and H.264 skip them in the driver, the VP8 firmware drops them
+@@ -766,6 +778,12 @@ bool V4L2Decoder::passMt21Input(const ConstBitstreamBuffer& buffer) {
+     // frames here, before they are queued. H.264 also follows the driver's rule
+     // for open GOPs: after an I picture that is not an IDR, B pictures are skipped
+     // up to the next P or I picture.
++    if (mCodec == VideoCodec::VP9) {
++        if (!vp9KeyFrame) return false;
++        mMt21KeyState = Mt21KeyState::kNormal;
++        return true;
++    }
++
+     C2ReadView view = buffer.dmabuf.map().get();
+     if (view.error() != C2_OK) return true;
+     const uint8_t* data = view.data();
+@@ -776,10 +794,6 @@ bool V4L2Decoder::passMt21Input(const ConstBitstreamBuffer& buffer) {
+         if (size == 0 || (data[0] & 1)) return false;
+         mMt21KeyState = Mt21KeyState::kNormal;
+         return true;
+-    case VideoCodec::VP9:
+-        if (!isVp9KeyFrame(data, size)) return false;
+-        mMt21KeyState = Mt21KeyState::kNormal;
+-        return true;
+     case VideoCodec::H264:
+         switch (classifyH264(data, size)) {
+         case H264Picture::kNone:
+@@ -953,6 +967,9 @@ void V4L2Decoder::pumpDecodeRequest() {
+         }
+ 
+         mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
++        if (isMt21Mode() && !mIsSecure && mCodec == VideoCodec::VP9) {
++            mMt21QueuedInputs.emplace_back(bitstreamId, request.keyFrame);
++        }
+     }
+ }
+ 
+@@ -1004,6 +1021,8 @@ void V4L2Decoder::flush() {
+     mFrameAtDevice.clear();
+ 
+     mInputQueue->streamoff();
++    mMt21QueuedInputs.clear();
++    mMt21SkippedInputs.clear();
+ 
+     // Call all pending callbacks, and those of the requests that did not reach the
+     // device: DecodeComponent abandons every work right after this call.
+@@ -1082,29 +1101,9 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+ 
+     // Dequeue output and input queue.
+     bool inputDequeued = false;
+-    while (mInputQueue->queuedBuffersCount() > 0) {
+-        bool success;
+-        V4L2ReadableBufferRef dequeuedBuffer;
+-        std::tie(success, dequeuedBuffer) = mInputQueue->dequeueBuffer();
+-        if (!success) {
+-            ALOGE("Failed to dequeue buffer from input queue.");
+-            onError();
+-            return;
+-        }
+-        if (!dequeuedBuffer) break;
+-
+-        inputDequeued = true;
+-
+-        // Run the corresponding decode callback.
+-        int32_t id = dequeuedBuffer->getTimeStamp().tv_sec;
+-        ALOGV("DQBUF from input queue, bitstreamId=%d", id);
+-        auto it = mPendingDecodeCbs.find(id);
+-        if (it == mPendingDecodeCbs.end()) {
+-            ALOGW("Callback is already abandoned.");
+-            continue;
+-        }
+-        std::move(it->second).Run(VideoDecoder::DecodeStatus::kOk);
+-        mPendingDecodeCbs.erase(it);
++    if (!dequeueInputBuffers(&inputDequeued)) {
++        onError();
++        return;
+     }
+ 
+     bool outputDequeued = false;
+@@ -1226,6 +1225,113 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
+     }
+ }
+ 
++bool V4L2Decoder::dequeueInputBuffers(bool* dequeued) {
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
++    *dequeued = false;
++    while (mInputQueue->queuedBuffersCount() > 0) {
++        bool success;
++        V4L2ReadableBufferRef dequeuedBuffer;
++        std::tie(success, dequeuedBuffer) = mInputQueue->dequeueBuffer();
++        if (!success) {
++            ALOGE("Failed to dequeue buffer from input queue.");
++            return false;
++        }
++        if (!dequeuedBuffer) break;
++
++        *dequeued = true;
++
++        // Run the corresponding decode callback.
++        int32_t id = dequeuedBuffer->getTimeStamp().tv_sec;
++        ALOGV("DQBUF from input queue, bitstreamId=%d", id);
++        if (!mMt21QueuedInputs.empty()) {
++            auto queued = std::find_if(mMt21QueuedInputs.begin(), mMt21QueuedInputs.end(),
++                                       [id](const auto& el) { return el.first == id; });
++            if (queued != mMt21QueuedInputs.end()) mMt21QueuedInputs.erase(queued);
++        }
++        // An input the device skipped (followMt21ResetAtResolutionChange()) brings
++        // no frame: finish its work without one.
++        const bool skipped = mMt21SkippedInputs.erase(id) > 0;
++        auto it = mPendingDecodeCbs.find(id);
++        if (it == mPendingDecodeCbs.end()) {
++            ALOGW("Callback is already abandoned.");
++            continue;
++        }
++        if (skipped) ALOGV("Input %d was skipped by the device (waiting for a key frame)", id);
++        std::move(it->second).Run(skipped ? VideoDecoder::DecodeStatus::kDropped
++                                          : VideoDecoder::DecodeStatus::kOk);
++        mPendingDecodeCbs.erase(it);
++    }
++    return true;
++}
++
++bool V4L2Decoder::followMt21ResetAtResolutionChange() {
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
++    if (mCodec != VideoCodec::VP9 || mIsSecure) return true;
++
++    // mtk-vcodec resets the VP9 firmware at every resolution change (the worker's
++    // flush, and again at the CAPTURE STREAMOFF that acknowledges it) and then
++    // skips frames up to a key frame, starting with the one that changed the size:
++    // it stays queued and is decoded again once the CAPTURE queue is set up. That
++    // frame is not a key frame when the size changes on an inter frame (libvpx
++    // dynamic resize, reference scaling). The inputs it skips come back without a
++    // frame, and the ones still in |mDecodeRequests| passed the key frame gate in
++    // decode() before the reset. (H.264 and VP8 change size only at key frames.)
++    //
++    // The device decodes nothing between the change and the new CAPTURE buffers,
++    // so once the inputs it already returned are dequeued, every input still
++    // queued comes after the reset, oldest first.
++    bool dequeued = false;
++    if (!dequeueInputBuffers(&dequeued)) return false;
++    if (dequeued) {
++        mTaskRunner->PostTask(FROM_HERE,
++                              ::base::BindOnce(&V4L2Decoder::pumpDecodeRequest, mWeakThis));
++    }
++
++    bool needKey = true;
++    size_t skipped = 0;
++    for (const auto& [id, keyFrame] : mMt21QueuedInputs) {
++        if (keyFrame) {
++            needKey = false;
++            break;
++        }
++        mMt21SkippedInputs.insert(id);
++        skipped++;
++    }
++    if (needKey) {
++        // Not at the device yet: drop them now, up to a key frame or a drain (after
++        // a drain the gate in decode() already waited for a key frame).
++        std::queue<DecodeRequest> kept;
++        bool drainSeen = false;
++        while (!mDecodeRequests.empty()) {
++            DecodeRequest request = std::move(mDecodeRequests.front());
++            mDecodeRequests.pop();
++            if (!request.buffer) {
++                drainSeen = true;
++            } else if (!drainSeen && needKey) {
++                if (request.keyFrame) {
++                    needKey = false;
++                } else {
++                    postDeferredCb(std::move(request.decodeCb),
++                                   VideoDecoder::DecodeStatus::kDropped);
++                    skipped++;
++                    continue;
++                }
++            }
++            kept.push(std::move(request));
++        }
++        mDecodeRequests = std::move(kept);
++        if (needKey && !drainSeen) mMt21KeyState = Mt21KeyState::kNeedKey;
++    }
++    if (skipped > 0) {
++        ALOGI("Resolution change on a VP9 inter frame: %zu frame(s) up to the next key frame "
++              "are skipped by the decoder",
++              skipped);
++    }
++    return true;
++}
++
+ bool V4L2Decoder::dequeueResolutionChangeEvent() {
+     ATRACE_CALL();
+     ALOGV("%s()", __func__);
+@@ -1251,6 +1357,7 @@ bool V4L2Decoder::changeResolution() {
+         mInitialEosBuffer = nullptr;
+     }
+     if (isMt21Mode()) {
++        if (mMt21FirstDrcSeen && !followMt21ResetAtResolutionChange()) return false;
+         mMt21FirstDrcSeen = true;
+     }
+ 
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index d04e5e3..ad0dcd9 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -11,6 +11,7 @@
+ #include <deque>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <utility>
+ 
+ #include <base/callback.h>
+@@ -63,13 +64,18 @@ private:
+     static const char* StateToString(State state);
+ 
+     struct DecodeRequest {
+-        DecodeRequest(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb)
+-              : buffer(std::move(buffer)), decodeCb(std::move(decodeCb)) {}
++        DecodeRequest(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb,
++                      bool keyFrame = true)
++              : buffer(std::move(buffer)), decodeCb(std::move(decodeCb)), keyFrame(keyFrame) {}
+         DecodeRequest(DecodeRequest&&) = default;
++        DecodeRequest& operator=(DecodeRequest&&) = default;
+         ~DecodeRequest() = default;
+ 
+         std::unique_ptr<ConstBitstreamBuffer> buffer;  // nullptr means Drain
+         DecodeCB decodeCb;
++        // MT21C mode, VP9: whether |buffer| starts with a key frame (see
++        // mMt21QueuedInputs). True otherwise.
++        bool keyFrame;
+     };
+ 
+     V4L2Decoder(uint32_t debugStreamId, scoped_refptr<::base::SequencedTaskRunner> taskRunner);
+@@ -94,6 +100,9 @@ private:
+     // Completes, as kAborted, every request not queued to the device yet and every
+     // deferred completion: their works are abandoned by the client after flush().
+     void abortWaitingRequests();
++    // Dequeues the input buffers the device is done with and runs their callbacks.
++    // Returns false on error; |dequeued| tells whether any buffer came back.
++    bool dequeueInputBuffers(bool* dequeued);
+ 
+     void serviceDeviceTask(bool event);
+     bool dequeueResolutionChangeEvent();
+@@ -126,7 +135,11 @@ private:
+     bool isMt21Mode() const { return mMt21Converter != nullptr; }
+     // MT21C mode: whether |buffer| goes to the decoder, or is dropped because
+     // mtk-vcodec would skip it while it waits for a key frame (mMt21KeyState).
+-    bool passMt21Input(const ConstBitstreamBuffer& buffer);
++    // |vp9KeyFrame|: for VP9, whether it starts with a key frame.
++    bool passMt21Input(const ConstBitstreamBuffer& buffer, bool vp9KeyFrame);
++    // MT21C mode, VP9: after a resolution change in the middle of the stream,
++    // marks the inputs mtk-vcodec will skip (see mMt21QueuedInputs).
++    bool followMt21ResetAtResolutionChange();
+     // Selects MT21C mode if the CAPTURE queue offers MT21C and a converter can
+     // be created. Called when no format of kSupportedOutputFourccs is offered.
+     bool maybeEnableMt21Mode();
+@@ -180,6 +193,15 @@ private:
+     bool mMt21DrainLastSeen = false;
+     // A resolution change was signalled while frames were pending.
+     bool mMt21ResolutionChangePending = false;
++    // MT21C mode, VP9: the inputs queued to the device, oldest first, with whether
++    // each starts with a key frame. mtk-vcodec resets the VP9 firmware at every
++    // resolution change and then skips frames up to a key frame, also when the
++    // size changes on an inter frame (reference scaling): those inputs come back
++    // without a frame, and are listed in |mMt21SkippedInputs|.
++    std::deque<std::pair<int32_t, bool>> mMt21QueuedInputs;
++    // MT21C mode: bitstream ids of queued inputs the device skips. Their decode
++    // callbacks get kDropped when they come back.
++    std::set<int32_t> mMt21SkippedInputs;
+     // Completions waiting for their task (postDeferredCb()), oldest first.
+     std::deque<std::pair<DecodeCB, VideoDecoder::DecodeStatus>> mDeferredCbs;
+ 

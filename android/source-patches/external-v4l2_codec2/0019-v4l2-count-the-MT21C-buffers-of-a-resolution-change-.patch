@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 06:00:52 -0600
+Subject: [PATCH 19/23] v4l2: count the MT21C buffers of a resolution change at
+ the new size
+
+startOutputQueue() chose the number of extra MT21C buffers (4 up to 2048x1088,
+3 above) from G_FMT before the CAPTURE STREAMOFF, and mtk-vcodec reports the
+new size only after it. A change from 1080p to 4K therefore got one 12 MiB
+buffer more than intended, and one from 4K to 1080p one fewer. In MT21C mode,
+count them from the format read after the STREAMOFF and S_FMT.
+
+Change-Id: I727f0ede5d8bef4b16af46995c0539a8e63f5b88
+---
+ v4l2/V4L2Decoder.cpp | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index dc113ae..0d39cbd 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -588,11 +588,13 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+     if (!format) {
+         return false;
+     }
+-    std::optional<size_t> numOutputBuffers = getNumOutputBuffers(*format);
+-    if (!numOutputBuffers) {
+-        return false;
++    std::optional<size_t> numOutputBuffers;
++    if (!isMt21Mode()) {
++        numOutputBuffers = getNumOutputBuffers(*format);
++        if (!numOutputBuffers) {
++            return false;
++        }
+     }
+-    *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
+ 
+     if (mOutputQueue->isStreaming()) {
+         mOutputQueue->streamoff();
+@@ -613,6 +615,17 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+     mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
+     mVisibleRect = getVisibleRect(mCodedSize);
+ 
++    // MT21C mode: the count depends on the frame size (numExtraMt21Buffers()), and
++    // mtk-vcodec reports the size of a resolution change only once the CAPTURE
++    // queue is stopped: G_FMT before the STREAMOFF above gives the old one.
++    if (isMt21Mode()) {
++        numOutputBuffers = getNumOutputBuffers(*adjustedFormat);
++        if (!numOutputBuffers) {
++            return false;
++        }
++    }
++    *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
++
+     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
+           toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
+     if (isEmpty(mCodedSize)) {

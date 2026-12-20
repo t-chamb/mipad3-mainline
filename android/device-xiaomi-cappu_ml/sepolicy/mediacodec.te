@@ -1,0 +1,14 @@
+# android.hardware.media.c2-service-v4l2 (v4l2_codec2) on the MT8173 decoder.
+
+# the codec nodes (V4L2Device opens /dev/video0-9 and keeps the ones whose formats
+# match; the camera and MDP nodes are refused by DAC and by their types)
+allow mediacodec cappu_vcodec_device:chr_file rw_file_perms;
+dontaudit mediacodec cappu_mdp_device:chr_file { open read write ioctl };
+
+# The AIDL Codec2 clients hand the service fast message queues they create (memfd
+# "MessageQueue"), which carry the client's tmpfs type: apps and the shell's tools
+# (appdomain_tmpfs), mediaserver (MediaPlayer's NuPlayer), system_server.
+allow mediacodec { appdomain_tmpfs mediaserver_tmpfs system_server_tmpfs }:file { getattr map read write };
+# and the queues the service creates itself (its own memfds have no tmpfs type of
+# their own: tmpfs)
+allow mediacodec tmpfs:file { getattr map read write };

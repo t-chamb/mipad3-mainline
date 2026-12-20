@@ -1,0 +1,47 @@
+# The camera provider (android.hardware.camera.provider-service.lineage) with
+# libcamera's HAL, camera.libcamera: simple pipeline and CPU software ISP. AOSP's
+# hal_camera already grants camera_device (with file_contexts: /dev/media*,
+# /dev/v4l-subdev*), video_device (/dev/video*), gpu_device (gralloc's DRM node) and
+# /dev/dma_heap/system (the software ISP's and the HAL's own buffers).
+
+# Enumeration through sysfs (no udev): /sys/bus/media/devices, the entities' uevent
+# files, the sensors' of_node links and device tree nodes (genfs_contexts)
+r_dir_file(hal_camera_default, sysfs_camera)
+
+# Buffer layouts from the mapper and internal buffers from the AIDL allocator
+# (GraphicBufferMapper and GraphicBufferAllocator, src/android/mm/generic_*)
+hal_client_domain(hal_camera_default, hal_graphics_allocator)
+
+# The software ISP's parameters and statistics are memfds that the IPA shares. Without
+# the memfd_class policy capability (this policy) a memfd is a tmpfs file, labelled by
+# the type transition; with it, a memfd_file of this domain (hal_camera_ipa.te). This,
+# the tmpfs rule of hal_camera_ipa.te and cameraserver.te only work around the missing
+# capability, which is the platform's (system/sepolicy/private/policy_capabilities):
+# drop them once it is on.
+type hal_camera_default_tmpfs, file_type;
+tmpfs_domain(hal_camera_default)
+
+# The software ISP IPA is not signed, so libcamera runs it isolated: it forks and
+# executes /vendor/bin/libcamera/softisp_ipa_proxy, which moves to its own domain
+# (hal_camera_ipa.te), and kills it when the camera is released.
+domain_auto_trans(hal_camera_default, hal_camera_ipa_exec, hal_camera_ipa)
+allow hal_camera_default hal_camera_ipa:process sigkill;
+# libcamera starts the IPA in a new user and network namespace (clone3 with
+# CLONE_NEWUSER | CLONE_NEWNET, src/libcamera/process.cpp, with no option to do
+# otherwise): creating the network namespace takes CAP_SYS_ADMIN in the new user
+# namespace. These two rules are the price of running libcamera's process isolation
+# unchanged; the SELinux domain of the IPA (hal_camera_ipa.te) is what sandboxes it on
+# Android. They pass the neverallows. Dropping them takes a local libcamera change that
+# skips the namespaces on Android.
+allow hal_camera_default self:user_namespace create;
+allow hal_camera_default self:cap_userns sys_admin;
+
+# Gralloc in this process (libui's GraphicBufferMapper loads minigbm's mapper, which
+# imports and maps the buffers) opens the DRM card node of the display controller:
+# that node is gpu_device (file_contexts), which AOSP's gpu_sphal_domain rules already
+# grant this domain.
+
+# The acquire fences of preview buffers that come back from the display: release fences
+# of the composer (sync_file fds), which the camera service passes on with the buffers.
+# AOSP grants cameraserver the same (private/cameraserver.te).
+allow hal_camera_default hal_graphics_composer:fd use;

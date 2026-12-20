@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Sat, 28 Nov 2026 06:00:12 -0600
+Subject: [PATCH 18/23] v4l2: read the H.264 slice type as mtk-vcodec does
+
+The key frame gate took a slice whose type it could not read for a P slice,
+which ends the B skip after a non-IDR I picture. mtk-vcodec passes such a slice
+and stays in the B skip (vdec_h264_want_picture()), so the B pictures after it
+were queued and skipped by the driver; H.264 has no no-show recovery, and each
+of their works kept a pipeline slot until EOS or a flush.
+
+Read slice_type with the driver's parse (the first 64 bits of the RBSP), and
+treat an unreadable one as the driver does: skipped while waiting for a key
+frame, passed without leaving the B skip. Only corrupt or truncated slices are
+affected; valid headers parse the same either way.
+
+Change-Id: I21d7943f80bb37b2a3dab5c6830d606977fe58ec
+---
+ v4l2/V4L2Decoder.cpp | 93 +++++++++++++++++++-------------------------
+ 1 file changed, 40 insertions(+), 53 deletions(-)
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 663e8b8..dc113ae 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -96,57 +96,41 @@ void syncInputForDevice(int fd) {
+     }
+ }
+ 
+-// Reads the Exp-Golomb codes of an H.264 slice header, dropping emulation
+-// prevention bytes (00 00 03) on the way.
+-class RbspReader {
+-public:
+-    RbspReader(const uint8_t* data, size_t size) : mData(data), mSize(size) {}
+-
+-    bool readUe(uint32_t* value) {
+-        int zeros = 0;
+-        int bit;
+-        while ((bit = readBit()) == 0) {
+-            if (++zeros > 31) return false;
+-        }
+-        if (bit < 0) return false;
+-        uint32_t v = 0;
+-        for (int i = 0; i < zeros; i++) {
+-            if ((bit = readBit()) < 0) return false;
+-            v = (v << 1) | bit;
+-        }
+-        *value = (1u << zeros) - 1 + v;
+-        return true;
+-    }
+-
+-private:
+-    int readBit() {
+-        if (mBitsLeft == 0) {
+-            if (mPos >= mSize) return -1;
+-            uint8_t byte = mData[mPos++];
+-            if (mZeros >= 2 && byte == 3) {
+-                mZeros = 0;
+-                if (mPos >= mSize) return -1;
+-                byte = mData[mPos++];
+-            }
+-            mZeros = byte ? 0 : mZeros + 1;
+-            mByte = byte;
+-            mBitsLeft = 8;
+-        }
+-        mBitsLeft--;
+-        return (mByte >> mBitsLeft) & 1;
+-    }
+-
+-    const uint8_t* mData;
+-    size_t mSize;
+-    size_t mPos = 0;
+-    int mZeros = 0;
+-    uint8_t mByte = 0;
+-    int mBitsLeft = 0;
+-};
+-
+ // What an H.264 access unit holds: an IDR picture, or the type of its first slice
+-// (I includes SI, P includes SP), or no slice at all (parameter sets, SEI).
+-enum class H264Picture { kNone, kIdr, kI, kP, kB };
++// (I includes SI, P includes SP), a first slice whose type cannot be read, or no
++// slice at all (parameter sets, SEI).
++enum class H264Picture { kNone, kIdr, kI, kP, kB, kUnknown };
++
++// slice_type of the slice NAL unit whose header byte is at |nal|, or -1 if it
++// cannot be read. The same parse as mtk-vcodec's vdec_h264_slice_type(): only the
++// first 64 bits of the RBSP (emulation prevention bytes dropped) are looked at,
++// so that the two take the same slices for unreadable. Valid slice headers need
++// at most 34 bits for first_mb_in_slice and slice_type.
++int h264SliceType(const uint8_t* nal, size_t len) {
++    unsigned avail = 0, zeros = 0;
++    uint64_t bits = 0;
++    int val = -1;
++
++    for (size_t i = 1; i < len && avail < 64; i++) {
++        if (zeros >= 2 && nal[i] == 3) {
++            zeros = 0;
++            continue;
++        }
++        zeros = nal[i] ? 0 : zeros + 1;
++        bits |= static_cast<uint64_t>(nal[i]) << (56 - avail);
++        avail += 8;
++    }
++    // first_mb_in_slice, then slice_type, both ue(v)
++    for (int k = 0; k < 2; k++) {
++        if (!bits) return -1;
++        const unsigned n = 2 * __builtin_clzll(bits) + 1;
++        if (n > avail) return -1;
++        val = static_cast<int>((bits >> (64 - n)) - 1);
++        bits <<= n;
++        avail -= n;
++    }
++    return val;
++}
+ 
+ H264Picture classifyH264(const uint8_t* data, size_t size) {
+     for (size_t i = 0; i + 3 < size; i++) {
+@@ -155,9 +139,8 @@ H264Picture classifyH264(const uint8_t* data, size_t size) {
+         const uint8_t type = data[nal] & 0x1f;
+         if (type == 5) return H264Picture::kIdr;
+         if (type == 1) {
+-            RbspReader reader(data + nal + 1, size - nal - 1);
+-            uint32_t firstMb, sliceType;
+-            if (!reader.readUe(&firstMb) || !reader.readUe(&sliceType)) return H264Picture::kP;
++            const int sliceType = h264SliceType(data + nal, size - nal);
++            if (sliceType < 0) return H264Picture::kUnknown;
+             switch (sliceType % 5) {
+             case 2:
+             case 4:
+@@ -814,6 +797,10 @@ bool V4L2Decoder::passMt21Input(const ConstBitstreamBuffer& buffer, bool vp9KeyF
+             return true;
+         case H264Picture::kB:
+             return false;  // kNeedKey or kSkipB
++        case H264Picture::kUnknown:
++            // mtk-vcodec skips it while waiting for a key frame, and passes it
++            // without leaving the B skip (vdec_h264_want_picture()).
++            return mMt21KeyState != Mt21KeyState::kNeedKey;
+         }
+         return true;
+     default:

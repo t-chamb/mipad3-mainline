@@ -1,0 +1,85 @@
+// libmt21c: MT21C (MT8173 decoder output) to linear YUV (NV12, or planar chroma:
+// YV12, I420) CPU converter, a standalone port of Chromium's MT21 decompressor.
+// BSD-3-Clause, see LICENSE and NOTICE; upstream/ holds the unmodified upstream
+// sources (not built). Used by external/v4l2_codec2 (Mt21Converter.cpp).
+//
+// The directory has no soong_namespace, so libmt21c is a global module name and
+// v4l2_codec2 (namespace external/v4l2_codec2) can link it by name.
+
+package {
+    default_applicable_licenses: ["mt21c_license"],
+}
+
+// One license module for the whole directory:
+//   LICENSE                      Chromium: src/, include/, test/mt21c_test.c,
+//                                test/mt21c_synth.* (derived from Chromium)
+//   upstream/LICENSE.chromiumos  ChromiumOS drm-tests: test/ref/ (linked into
+//                                mt21c_test only)
+//   NOTICE                       what comes from where, local changes
+license {
+    name: "mt21c_license",
+    visibility: [":__subpackages__"],
+    license_kinds: ["SPDX-license-identifier-BSD-3-Clause"],
+    license_text: [
+        "LICENSE",
+        "upstream/LICENSE.chromiumos",
+        "NOTICE",
+    ],
+}
+
+cc_defaults {
+    name: "libmt21c_defaults",
+    vendor: true,
+    c_std: "c11",
+    cflags: [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-function",
+    ],
+    // No CPU flags here. Soong already passes -march=armv8-a and
+    // -mcpu=cortex-a53 (TARGET_ARCH_VARIANT / TARGET_CPU_VARIANT in
+    // BoardConfig.mk), and clang rejects GCC's big.LITTLE form
+    // "-mtune=cortex-a72.cortex-a53".
+}
+
+cc_library_static {
+    name: "libmt21c",
+    defaults: ["libmt21c_defaults"],
+    srcs: ["src/mt21c.c"],
+    local_include_dirs: ["src"],
+    export_include_dirs: ["include"],
+}
+
+// On the device: /data/nativetest64/vendor/mt21c_test/mt21c_test [perf-iterations]
+// (a vendor: true test installs under vendor/, build/soong/cc/installer.go)
+cc_test {
+    name: "mt21c_test",
+    defaults: ["libmt21c_defaults"],
+    gtest: false,
+    srcs: [
+        "test/mt21c_test.c",
+        "test/mt21c_synth.c",
+        "test/ref/drm-tests_mt21_converter_k7raw.c",
+    ],
+    local_include_dirs: [
+        "src",
+        "test/ref",
+    ],
+    static_libs: ["libmt21c"],
+    cflags: [
+        "-Wno-sign-compare",
+        "-Wno-unused-parameter",
+    ],
+}
+
+cc_binary {
+    name: "mt21c-tool",
+    defaults: ["libmt21c_defaults"],
+    srcs: [
+        "tools/mt21c-tool.c",
+        "test/mt21c_synth.c",
+    ],
+    static_libs: ["libmt21c"],
+}

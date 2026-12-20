@@ -1,0 +1,4 @@
+# LineageOS's lights HAL looks for backlights of other devices under /sys/class/backlight
+# (backlight, panel0-backlight, ...) and finds none here; the directory is the panel
+# backlight's (genfs_contexts). The panel backlight itself is the composer's.
+allow hal_light_default sysfs_cappu_backlight:dir search;

@@ -1,0 +1,188 @@
+diff --git a/cros_gralloc/cros_gralloc_driver.cc b/cros_gralloc/cros_gralloc_driver.cc
+index 706dee9..e481042 100644
+--- a/cros_gralloc/cros_gralloc_driver.cc
++++ b/cros_gralloc/cros_gralloc_driver.cc
+@@ -109,6 +109,17 @@ static struct driver *init_try_node(int idx, char const *str)
+ 	if (fd < 0)
+ 		return NULL;
+ 
++	/*
++	 * Whoever opens a card node while it has no master becomes its master, and stays
++	 * that for as long as the node is open. On a device whose buffers come from the
++	 * display controller's card node (no render node there, and no backend for the
++	 * GPU's), that is the allocator service, started just before the composer: the
++	 * composer is then refused master and falls back to a headless display. Buffer
++	 * allocation needs no master, so give it up at once.
++	 */
++	if (drmIsMaster(fd))
++		drmDropMaster(fd);
++
+ 	drv = drv_create(fd, NULL);
+ 	if (!drv)
+ 		close(fd);
+@@ -215,6 +226,13 @@ bool cros_gralloc_driver::get_resolved_format_and_use_flags(
+ 		resolved_use_flags |= BO_USE_LINEAR;
+ 		combo = drv_get_combination(drv_.get(), resolved_format, resolved_use_flags);
+ 	}
++	if (!combo && (descriptor->droid_usage & GRALLOC_USAGE_HW_COMPOSER)) {
++		// The composer can defer to OpenGL for a buffer the display cannot scan
++		// out, such as the NV12 camera preview buffers of a backend without NV12
++		// planes (the dumb driver): unmask BO_USE_SCANOUT and keep BO_USE_TEXTURE.
++		resolved_use_flags &= ~BO_USE_SCANOUT;
++		combo = drv_get_combination(drv_.get(), resolved_format, resolved_use_flags);
++	}
+ 	if (!combo)
+ 		return false;
+ 
+diff --git a/cros_gralloc/gralloc0/gralloc0.cc b/cros_gralloc/gralloc0/gralloc0.cc
+index 8f97b21..62eeadd 100644
+--- a/cros_gralloc/gralloc0/gralloc0.cc
++++ b/cros_gralloc/gralloc0/gralloc0.cc
+@@ -361,14 +361,18 @@ static int gralloc0_perform(struct gralloc_module_t const *module, int op, ...)
+ 	case GRALLOC_DRM_GET_BUFFER_COLOR_INFO:
+ #ifndef HAS_NO_AIDL_METADATA
+ 		color_info = va_arg(args, struct cros_gralloc0_buffer_color_info *);
++		/* with_buffer() does not call back for a handle that is not registered in
++		 * this process: that is an error too, not a reply without a dataspace. */
++		ret = -EINVAL;
+ 		mod->driver->with_buffer(hnd, [&](cros_gralloc_buffer *buffer) {
+ 			std::optional<aidl::android::hardware::graphics::common::Dataspace> dataspace;
+ 			ret = buffer->get_dataspace(&dataspace);
+ 			if (!ret)
+ 				color_info->dataspace = static_cast<int32_t>(dataspace.value());
+ 		});
+-		color_info->chroma_siting =
+-			static_cast<int32_t>(aidl::android::hardware::graphics::common::ChromaSiting::NONE);
++		if (!ret)
++			color_info->chroma_siting = static_cast<int32_t>(
++			    aidl::android::hardware::graphics::common::ChromaSiting::NONE);
+ #else
+ 		(void)color_info;
+ 		ret = -EINVAL;
+diff --git a/drv_helpers.c b/drv_helpers.c
+index 8ca65c1..43584bf 100644
+--- a/drv_helpers.c
++++ b/drv_helpers.c
+@@ -383,7 +383,13 @@ int drv_dumb_bo_create_ex(struct bo *bo, uint32_t width, uint32_t height, uint32
+ 	} else {
+ 		/* Align for llvmpipe 64-byte tile size for dumb_driver */
+ 		aligned_width = ALIGN(aligned_width, MESA_LLVMPIPE_TILE_SIZE);
+-		aligned_height = ALIGN(aligned_height, MESA_LLVMPIPE_TILE_SIZE);
++		/*
++		 * Except the height of a one-line R8 buffer (HAL_PIXEL_FORMAT_BLOB:
++		 * JPEG images, GPU data buffers), which is never a render target: 64
++		 * lines of a several-megabyte JPEG buffer are hundreds of megabytes.
++		 */
++		if (format != DRM_FORMAT_R8 || height != 1)
++			aligned_height = ALIGN(aligned_height, MESA_LLVMPIPE_TILE_SIZE);
+ 		create_dumb.bpp = layout_from_format(format)->bytes_per_pixel[0] * 8;
+ 	}
+ 	create_dumb.width = aligned_width;
+diff --git a/dumb_driver.c b/dumb_driver.c
+index 98c9ba7..a75a94d 100644
+--- a/dumb_driver.c
++++ b/dumb_driver.c
+@@ -10,20 +10,23 @@
+ #include "drv_priv.h"
+ #include "util.h"
+ 
+-#define INIT_DUMB_DRIVER_WITH_NAME(driver, _name)                                                  \
++#define INIT_DUMB_DRIVER_WITH_NAME_AND_BO_CREATE(driver, _name, _bo_create)                       \
+ 	const struct backend backend_##driver = {                                                  \
+ 		.name = _name,                                                                     \
+ 		.init = dumb_driver_init,                                                          \
+-		.bo_create = drv_dumb_bo_create,                                                   \
++		.bo_create = _bo_create,                                                           \
+ 		.bo_create_with_modifiers = dumb_bo_create_with_modifiers,                         \
+ 		.bo_destroy = drv_dumb_bo_destroy,                                                 \
+ 		.bo_import = drv_prime_bo_import,                                                  \
+ 		.bo_export = drv_prime_bo_export,                                                  \
+ 		.bo_map = drv_dumb_bo_map,                                                         \
+ 		.bo_unmap = drv_bo_munmap,                                                         \
+-		.resolve_format_and_use_flags = drv_resolve_format_and_use_flags_helper,           \
++		.resolve_format_and_use_flags = dumb_resolve_format_and_use_flags,                 \
+ 	};
+ 
++#define INIT_DUMB_DRIVER_WITH_NAME(driver, _name)                                                  \
++	INIT_DUMB_DRIVER_WITH_NAME_AND_BO_CREATE(driver, _name, drv_dumb_bo_create)
++
+ #define INIT_DUMB_DRIVER(driver) INIT_DUMB_DRIVER_WITH_NAME(driver, #driver)
+ 
+ static const uint32_t scanout_render_formats[] = { DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
+@@ -33,6 +36,29 @@ static const uint32_t scanout_render_formats[] = { DRM_FORMAT_ARGB8888, DRM_FORM
+ static const uint32_t texture_only_formats[] = { DRM_FORMAT_R8, DRM_FORMAT_NV12, DRM_FORMAT_NV21,
+ 						 DRM_FORMAT_YVU420, DRM_FORMAT_YVU420_ANDROID };
+ 
++/*
++ * Camera buffers of the implementation-defined format that the GPU or the display
++ * consume (camera previews) are RGBX here, not NV12: the display controllers that
++ * use this backend have no NV12 planes, so the composer draws these buffers with the
++ * GPU, and the GPU drivers of such devices can be unable to sample multi-planar
++ * images out of one dumb buffer (Mesa's PowerVR driver ignores the plane offsets of
++ * an imported image). Camera HALs that produce in software ask gralloc for the format.
++ * Buffers for a video encoder or a camera input stay NV12.
++ */
++static void dumb_resolve_format_and_use_flags(struct driver *drv, uint32_t format,
++					      uint64_t use_flags, uint32_t *out_format,
++					      uint64_t *out_use_flags)
++{
++	drv_resolve_format_and_use_flags_helper(drv, format, use_flags, out_format,
++						out_use_flags);
++
++	if (format == DRM_FORMAT_FLEX_IMPLEMENTATION_DEFINED &&
++	    (use_flags & BO_USE_CAMERA_WRITE) &&
++	    (use_flags & (BO_USE_TEXTURE | BO_USE_SCANOUT | BO_USE_RENDERING)) &&
++	    !(use_flags & (BO_USE_HW_VIDEO_ENCODER | BO_USE_CAMERA_READ)))
++		*out_format = DRM_FORMAT_XBGR8888;
++}
++
+ static int dumb_driver_init(struct driver *drv)
+ {
+ 	drv_add_combinations(drv, scanout_render_formats, ARRAY_SIZE(scanout_render_formats),
+@@ -49,6 +75,9 @@ static int dumb_driver_init(struct driver *drv)
+ 			       BO_USE_HW_VIDEO_ENCODER | BO_USE_HW_VIDEO_DECODER |
+ 				   BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE);
+ 	drv_modify_combination(drv, DRM_FORMAT_NV21, &LINEAR_METADATA, BO_USE_HW_VIDEO_ENCODER);
++	/* camera previews, see dumb_resolve_format_and_use_flags() */
++	drv_modify_combination(drv, DRM_FORMAT_XBGR8888, &LINEAR_METADATA,
++			       BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE);
+ 
+ 	return drv_modify_linear_combinations(drv);
+ }
+@@ -65,6 +94,29 @@ static int dumb_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint32_t
+ 	return -EINVAL;
+ }
+ 
++#ifndef DRV_MEDIATEK
++/*
++ * The MediaTek video encoders (mtk-vcodec-enc) read each plane of a frame with the
++ * coded height, the height rounded up to 32 lines, and up to 32 luma lines (16 chroma
++ * lines) beyond it: the driver's sizeimage is stride * (ALIGN(height, 32) + 32) for
++ * the luma plane and half of that for the chroma plane, and it refuses a buffer that
++ * does not hold that much behind the offset of each plane. Lay out NV12 buffers for a
++ * video encoder as ChromeOS' mediatek backend does: each plane is ALIGN(height, 32)
++ * lines plus that padding, and the chroma plane follows the padded luma plane. That
++ * is the generic layout of a frame ALIGN(height, 32) + 32 lines high, so the stride is
++ * the same as for any other NV12 buffer of that width. Every other buffer keeps the
++ * generic layout (chroma at stride * height).
++ */
++static int mediatek_dumb_bo_create(struct bo *bo, uint32_t width, uint32_t height,
++				   uint32_t format, uint64_t use_flags)
++{
++	if (format == DRM_FORMAT_NV12 && (use_flags & BO_USE_HW_VIDEO_ENCODER))
++		height = ALIGN(height, 32) + 32;
++
++	return drv_dumb_bo_create(bo, width, height, format, use_flags);
++}
++#endif
++
+ INIT_DUMB_DRIVER(evdi)
+ INIT_DUMB_DRIVER(komeda)
+ INIT_DUMB_DRIVER(marvell)
+@@ -80,5 +132,5 @@ INIT_DUMB_DRIVER(vkms)
+ INIT_DUMB_DRIVER(rockchip)
+ #endif
+ #ifndef DRV_MEDIATEK
+-INIT_DUMB_DRIVER(mediatek)
++INIT_DUMB_DRIVER_WITH_NAME_AND_BO_CREATE(mediatek, "mediatek", mediatek_dumb_bo_create)
+ #endif
