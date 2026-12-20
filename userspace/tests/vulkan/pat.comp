@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 1) buffer Out { uint px[]; };
+layout(push_constant) uniform PC { uint w; uint h; uint mode; uint seed; } pc;
+void main()
+{
+   uvec2 p = gl_GlobalInvocationID.xy;
+   if (p.x >= pc.w || p.y >= pc.h)
+      return;
+   px[p.y * pc.w + p.x] = (p.x * 7u + p.y * 13u + pc.seed * 71u + 11u) & 0xffu |
+                          (((p.x * 3u + p.y * 5u + pc.seed) & 0xffu) << 8) | 0x5a000000u;
+}

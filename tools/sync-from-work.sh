@@ -81,10 +81,11 @@ K=${CAPPU_KERNEL:-/mnt/aosp/mainline/src/linux}
 U=${CAPPU_USERSPACE:-/mnt/aosp/mainline/userspace}
 [ -d $U/tests/android ] && mkdir -p $T/../userspace/tests/android \
   && cp -p $U/tests/android/*.c $T/../userspace/tests/android/
+# the other directories of userspace/tests and docs/ are kept by hand
 # nothing that names the tablet may be left in what gets published
 if [ -f $T/local.env ]; then
   SERIAL=$(sed -n 's/^ANDROID_SERIAL=//p' $T/local.env)
-  if [ -n "$SERIAL" ] && grep -rl --exclude=local.env "$SERIAL" $T $T/../android $T/../patches $T/../userspace $T/../README.md; then
+  if [ -n "$SERIAL" ] && grep -rl --exclude=local.env "$SERIAL" $T $T/../android $T/../patches $T/../userspace $T/../docs $T/../README.md; then
     echo "the tablet's serial number is left in the files above" >&2; exit 1
   fi
 fi

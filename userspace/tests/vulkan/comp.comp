@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D tex;
+layout(std430, binding = 1) buffer Out { uint px[]; };
+layout(push_constant) uniform PC { uint w; uint h; uint mode; uint pad; } pc;
+void main()
+{
+   uvec2 p = gl_GlobalInvocationID.xy;
+   if (p.x >= pc.w || p.y >= pc.h)
+      return;
+   vec4 c;
+   if (pc.mode == 0u)
+      c = texelFetch(tex, ivec2(p), 0);
+   else
+      c = textureLod(tex, (vec2(p) + 0.5) / vec2(pc.w, pc.h), 0.0);
+   uvec4 u = uvec4(round(clamp(c, 0.0, 1.0) * 255.0));
+   px[p.y * pc.w + p.x] = u.r | (u.g << 8) | (u.b << 16) | (u.a << 24);
+}

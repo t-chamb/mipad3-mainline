@@ -1,0 +1,23 @@
+#version 450
+/* mode 0: one word per pixel (as pat.comp); 1: padded, every 8-pixel row segment of a
+ * workgroup in a 64-byte line of its own (second half never written); 2: two words per
+ * pixel, so 8 invocations fill one 64-byte line */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 1) buffer Out { uint px[]; };
+layout(std430, binding = 1) buffer Out2 { uvec2 px2[]; };
+layout(push_constant) uniform PC { uint w; uint h; uint mode; uint seed; } pc;
+void main()
+{
+   uvec2 p = gl_GlobalInvocationID.xy;
+   if (p.x >= pc.w || p.y >= pc.h)
+      return;
+   uint v = (p.x * 7u + p.y * 13u + pc.seed * 71u + 11u) & 0xffu |
+            (((p.x * 3u + p.y * 5u + pc.seed) & 0xffu) << 8) | 0x5a000000u;
+   uint i = p.y * pc.w + p.x;
+   if (pc.mode == 0u)
+      px[i] = v;
+   else if (pc.mode == 1u)
+      px[(i & ~7u) * 2u + (i & 7u)] = v;
+   else
+      px2[i] = uvec2(v, ~v);
+}

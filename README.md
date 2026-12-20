@@ -53,7 +53,8 @@ cameras run on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
 | `i2c-devices.txt` | I2C devices bound under the stock kernel (bus-address, name, driver) |
 | `canary/` | bare-metal payloads used to find out what LK does before any kernel ran |
 | `tools/` | build, pack and test-loop scripts, and `cappu-helper.c`, the init and test helper of the boot image; `hw-tests/` has the scripts of the hardware tests |
-| `userspace/` | scripts that assemble the Vulkan userspace of the boot image from Alpine packages, and the triangle test |
+| `docs/` | longer documents: the camera registers of the MT8173 as read from the stock libraries and as the hardware answered (`camera-mt8173-registers.md`), the reasoning behind each camera driver (`camera-drivers.md`), and what the vendor sources say about the audio hardware (`audio-vendor-facts.md`) |
+| `userspace/` | scripts that assemble the Vulkan userspace of the boot image from Alpine packages, and the test programs (`tests/README.md`): triangles, Vulkan image layouts, video decode and encode at the V4L2 and the Android level, camera capture, ashmem, colour |
 
 The scripts carry the paths of the machine they were written on (`/mnt/aosp/...`,
 `/ssd/projects/...`); treat them as a record of the method rather than as something to
@@ -131,8 +132,8 @@ Apache License 2.0 (`LICENSE`) for everything here that does not say otherwise: 
 notes, the scripts in `tools/` and `userspace/`, the config fragments and the Android
 device tree in `android/device-xiaomi-cappu_ml/`. What says otherwise:
 
-- `mt8176-xiaomi-cappu.dts` and `tools/cappu-helper.c` are GPL-2.0-only (their SPDX
-  lines);
+- `mt8176-xiaomi-cappu.dts`, `tools/cappu-helper.c` and the C programs in
+  `userspace/tests/camera/` are GPL-2.0-only (their SPDX lines);
 - `android/device-xiaomi-cappu_ml/mt21c/` is a port of BSD-licensed code from Chromium
   and ChromiumOS and stays under those terms (its `LICENSE`, `NOTICE` and `UPSTREAM`);
 - `android/device-xiaomi-cappu_ml/firmware/LICENCE.mediatek` is the licence of the VPU
@@ -1590,6 +1591,8 @@ excursion or temperature protection this way: they are off until
 above -12 dB, and `cappu-audio-setup.sh` sets -15 dB. How loud that is to an ear, and
 whether it may be louder, is not known. Headphones (jack detection through the codec's
 JD3, switched in the kernel) and recording from an Android app are not tried.
+`docs/audio-vendor-facts.md` has what the stock sources say about each part, with file
+and line.
 
 **Sleep.** PSCI 0.1 has no SYSTEM_SUSPEND, so `mem_sleep` offers s2idle only, and with
 no cpuidle driver that is frozen tasks, suspended devices and six cores in WFI. What it
@@ -1888,7 +1891,10 @@ Both cameras work on mainline, through drivers written for this: the Samsung S5K
 (rear) and S5K5E8 (front), the MT8173 sensor interface (seninf) with its CSI-2 receiver
 and analog PHY, and CAMSV as the capture unit. They are in the kernel branch (`phy:
 mediatek: add the MT8173 MIPI CSI-2 receiver analog PHY` and the three commits after
-it); `cappu-camera.config` builds them in.
+it); `cappu-camera.config` builds them in. `docs/camera-mt8173-registers.md` has the
+registers, the bring-up sequence and what is still unknown; `docs/camera-drivers.md` says
+why each driver does what it does; the tools that first captured frames are in
+`userspace/tests/camera/`.
 
 - **The path.** Sensor, CSI-2 receiver (NCSI2), seninf mux, CAMSV, memory. The stock
   system runs the sensors into pass 1 of the ISP, which closed user space sets up.
@@ -1977,6 +1983,11 @@ sizes in byte-buffer mode, which the software decoders miss too. The hardware VP
 are ranked behind libvpx. The codec list offers decoding up to 1920x1920: 4K decodes but
 does not keep up (about 24 frames per second).
 
+The MT21C format, the converter's tests and its speed are described in
+`android/device-xiaomi-cappu_ml/mt21c/README.md`. The test programs are in
+`userspace/tests/video/`: `vdec-test` and `venc-test` at the V4L2 level, `c2dec` and
+`c2enc` through MediaCodec.
+
 ### Brightness and lights (2026-11-27)
 
 The brightness slider did nothing: the composer was refused the backlight (a TI LP8556
@@ -1996,7 +2007,7 @@ Status at the end of 2026-11-28.
   (Mesa 26.3.1 with `android/mesa-26.3-cappu/0001-0006`; 0007 followed at 22:14, see the
   next section). GPU stack by default.
 - Video in the GPU stack: right colours for every decoder (scored against the layer's
-  dataspace: 54 of 54 in-gamut cases, mean error 0.2), 1080p30 at full rate (1785-1799 of
+  dataspace with `userspace/tests/colour/`: 54 of 54 in-gamut cases, mean error 0.2), 1080p30 at full rate (1785-1799 of
   1801 frames), hardware decoders writing NV12. `debug.sf.treat_170m_as_sRGB=1` is on
   (Pixel's setting; SDR mid-tones slightly darker); `setprop
   persist.vendor.cappu.sdr_video_convert 1` and a reboot turn it off. Still short: 720p60
@@ -2017,7 +2028,9 @@ Status at the end of 2026-11-28.
   (no ashmem on the mainline kernel, the renderer cannot use memfd shared memory); the
   camera preview crashes SurfaceFlinger on the SwiftShader stack (format 34; it did before
   these changes too); 1080p30 on the SwiftShader stack starves System UI; rendering into a plane
-  view of a multi-planar image locks up the GPU (unused path).
+  view of a multi-planar image locks up the GPU (unused path; `-R` of
+  `userspace/tests/vulkan/vkplanes.c`, which checks the image layouts the video path
+  uses).
 - Long soak on this image: 2 hours 16 minutes, 487 rounds of
   `android-ui-stress.sh` (18:11-20:27): no GPU recovery (`hwr` counter 0 throughout),
   SurfaceFlinger and system_server never restarted, no stall or hang capture.
@@ -2034,7 +2047,8 @@ Status on 2026-11-29.
   for a shared mapping whose hook put a shmem file of its own in place. Private mappings
   are now copy-on-write (they faulted with SIGBUS), and the backing file has one mmap hook,
   not two (a WARN). Tested in an x86_64 KVM guest built from the same tree: the unfixed
-  driver shows each problem, the fixed one passes the unit test with no kernel warning.
+  driver shows each problem, the fixed one passes the unit test
+  (`userspace/tests/ashmem/ashmem-test.c`) with no kernel warning.
   Built, not flashed yet. `CONFIG_ASHMEM=y` is in `cappu-android.config`; it has no
   effect on `cappu-mainline`, which lacks the driver.
 - The vendor side is not done: the device tree sets `sys.use_memfd=true` for every
@@ -2044,7 +2058,8 @@ Status on 2026-11-29.
 - Mesa 0007 (installed since 2026-11-28 22:14): shader stores write through again on the
   GX6250. Write-back stores lose 32-byte segments when other processes' fragment work
   runs. That, not the non-blocking submit, was the lost store of the list above
-  (`android/mesa-26.3-cappu/NOTES.txt`).
+  (`android/mesa-26.3-cappu/NOTES.txt`; the reproducer is
+  `userspace/tests/vulkan/asrace.c`).
 - Battery: at low charge, LineageOS 24 on mainline turned itself off, even while
   charging (`shutdown,battery`), 30 s into a boot at 18 to 24 % and once while idle.
   Android 17 shuts down as soon as the health HAL reports the capacity level CRITICAL,
