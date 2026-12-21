@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 00:10:55 -0600
+Subject: [PATCH 12/14] pco, pvr: lower alpha to coverage only if it can be
+ enabled
+
+Every application fragment shader got the alpha to coverage lowering,
+which reads the enable from the fragment metadata at run time and ends
+in a demote. Pass on whether alpha to coverage is dynamic or statically
+enabled, as is done for color write enable, and leave the lowering out
+otherwise. A pipeline without multisample state keeps it.
+
+uses.alpha_to_coverage was set by the driver and read by nothing; it
+makes way for the new flag.
+---
+ src/imagination/pco/pco_data.h             |  5 ++++-
+ src/imagination/pco/pco_nir.c              |  2 +-
+ src/imagination/vulkan/pvr_arch_pipeline.c | 25 ++++++++++++++++++----
+ 3 files changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 7b1cf93..8d61b95 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -128,12 +128,15 @@ typedef struct _pco_fs_data {
+       bool discard;
+       bool sample_shading;
+       bool sample_locations;
+-      bool alpha_to_coverage;
+       bool olchk_skip;
+    } uses;
+ 
++   /* Metadata the shader has to read at run time, because the state behind it
++    * is dynamic or is not at the value that makes it a no-op.
++    */
+    struct {
+       bool color_write_enable;
++      bool alpha_to_coverage;
+    } meta_present;
+ 
+    /** Color outputs that are written depending on color_write_enable. */
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 2ac11b2..c3102a0 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1055,7 +1055,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+-      if (!internal)
++      if (!internal && data->fs.meta_present.alpha_to_coverage)
+          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+ 
+       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 2a6a0e2..6554d81 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2297,6 +2297,26 @@ static void pvr_init_fs_blend(pco_data *data,
+    }
+ }
+ 
++/* Tells the compiler which of the multisample state is fixed for the pipeline,
++ * so that the shader only checks at run time what can actually change.
++ */
++static void
++pvr_init_fs_multisample(pco_data *data,
++                        const struct vk_graphics_pipeline_state *state)
++{
++   const struct vk_multisample_state *ms = state->ms;
++
++   if (!ms) {
++      data->fs.meta_present.alpha_to_coverage = true;
++      return;
++   }
++
++   data->fs.meta_present.alpha_to_coverage =
++      BITSET_TEST(state->dynamic,
++                  MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
++      ms->alpha_to_coverage_enable;
++}
++
+ static void pvr_setup_fs_input_attachments(
+    pco_data *data,
+    nir_shader *nir,
+@@ -2717,10 +2737,7 @@ pvr_preprocess_shader_data(pco_data *data,
+ 
+       pvr_init_fs_blend(data, state->cb);
+       pvr_init_fs_tile_buffers(data);
+-
+-      data->fs.uses.alpha_to_coverage = false;
+-      if (state->ms)
+-         data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
++      pvr_init_fs_multisample(data, state);
+ 
+       if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
+           (state->cb && state->cb->color_write_enables !=

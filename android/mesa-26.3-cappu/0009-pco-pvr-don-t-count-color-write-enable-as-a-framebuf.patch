@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 00:10:55 -0600
+Subject: [PATCH 09/14] pco, pvr: don't count color write enable as a
+ framebuffer fetch
+
+When the color write enables are dynamic, or some are statically off,
+the shader picks between its new value and the old contents of the
+output register for each color output. That read back set uses.fbfetch
+for the shader, which rules out the opaque pass type for all of its
+draws, whatever the enables are when drawing. zink makes the color write
+enables dynamic in every pipeline.
+
+Lower color write enable once the outputs have been lowered, on the
+packed values, so that the read back is no longer taken for a fetch,
+and record the outputs that are gated this way. The pass type is then
+chosen when drawing: an object that would be opaque is made translucent
+while one of its gated outputs has its write disabled, as is already
+done for the logic op. A disabled write now leaves the output bit for
+bit as it was, without unpacking and repacking it.
+
+uses.fbfetch is set where the output loads are lowered instead of being
+taken from the shader info: by the loads blending adds, by the mux for
+early fragment tests, and by on-chip input attachments, which are read
+from the output registers too and were not counted.
+
+Shaders that feed back to the ISP, which is nearly all of them for now,
+keep the pass type they had.
+---
+ src/imagination/pco/pco_data.h               |  3 +
+ src/imagination/pco/pco_nir.c                |  3 -
+ src/imagination/pco/pco_nir_pvfio.c          | 70 ++++++++++++--------
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 15 ++++-
+ 4 files changed, 56 insertions(+), 35 deletions(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index ab4129b..2c75655 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -128,6 +128,9 @@ typedef struct _pco_fs_data {
+    struct {
+       bool color_write_enable;
+    } meta_present;
++
++   /** Color outputs that are written depending on color_write_enable. */
++   uint8_t color_write_enable_outputs;
+ } pco_fs_data;
+ 
+ /** PCO compute shader-specific data. */
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 1c469b4..2ac11b2 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -289,9 +289,6 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
+       }
+    }
+ 
+-   data->fs.uses.fbfetch = nir->info.fs.uses_fbfetch_output;
+-   data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
+-
+    data->fs.uses.sample_shading |= nir->info.fs.uses_sample_shading;
+    data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
+ }
+diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
+index b46f8a9..aa7a9bb 100644
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -372,6 +372,12 @@ static bool lower_pfo_load(nir_builder *b,
+                            nir_intrinsic_instr *intr,
+                            struct pfo_state *state)
+ {
++   struct nir_io_semantics io_semantics = nir_intrinsic_io_semantics(intr);
++
++   /* Input attachments kept on-chip are read from the output registers too. */
++   state->fs->uses.fbfetch |= io_semantics.fb_fetch_output ||
++                              io_semantics.location == FRAG_RESULT_COLOR;
++
+    /* Skip loads we've already processed. */
+    if (is_processed(intr)) {
+       util_dynarray_append(&state->loads, intr);
+@@ -383,7 +389,6 @@ static bool lower_pfo_load(nir_builder *b,
+    nir_src *offset = &intr->src[0];
+    assert(nir_src_as_uint(*offset) == 0);
+ 
+-   struct nir_io_semantics io_semantics = nir_intrinsic_io_semantics(intr);
+    gl_frag_result location = io_semantics.location;
+ 
+    enum pipe_format format;
+@@ -628,6 +633,8 @@ static bool handle_early_frag(nir_shader *shader, struct pfo_state *state)
+       cond_disable_frag_store(&b, *store, is_helper);
+    }
+ 
++   state->fs->uses.fbfetch = true;
++
+    return true;
+ }
+ 
+@@ -758,33 +765,42 @@ static bool lower_alpha_to_one(nir_builder *b,
+    return true;
+ }
+ 
+-static bool lower_color_write_enable(nir_builder *b,
+-                                     nir_intrinsic_instr *intr,
+-                                     UNUSED void *cb_data)
++/* Leave a color output whose write is disabled as it is, by writing back what
++ * is already there. Nothing is done with the value read back while the write is
++ * enabled, so this isn't counted as the shader fetching from the framebuffer;
++ * the outputs are recorded for the driver to check when it comes to drawing.
++ */
++static bool lower_color_write_enable(nir_shader *shader,
++                                     struct pfo_state *state)
+ {
+-   if (intr->intrinsic != nir_intrinsic_store_output)
+-      return false;
++   nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));
++   bool progress = false;
+ 
+-   gl_frag_result location = nir_intrinsic_io_semantics(intr).location;
+-   if (!(location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_MAX))
+-      return false;
++   util_dynarray_foreach (&state->stores, nir_intrinsic_instr *, store) {
++      gl_frag_result location = nir_intrinsic_io_semantics(*store).location;
++      if (!(location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_MAX))
++         continue;
+ 
+-   struct nir_io_semantics io_semantics = nir_intrinsic_io_semantics(intr);
+-   unsigned color_write_index = io_semantics.location - FRAG_RESULT_DATA0;
++      unsigned color_write_index = location - FRAG_RESULT_DATA0;
+ 
+-   b->cursor = nir_before_instr(&intr->instr);
++      b.cursor = nir_before_instr(&(*store)->instr);
+ 
+-   nir_def *color_write_disabled = nir_ieq_imm(
+-      b,
+-      nir_ubitfield_extract_imm(b,
+-                                nir_load_fs_meta_pco(b),
+-                                PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET +
+-                                   color_write_index,
+-                                1u),
+-      0);
++      nir_def *color_write_disabled = nir_ieq_imm(
++         &b,
++         nir_ubitfield_extract_imm(&b,
++                                   nir_load_fs_meta_pco(&b),
++                                   PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET +
++                                      color_write_index,
++                                   1u),
++         0);
+ 
+-   cond_disable_frag_store(b, intr, color_write_disabled);
+-   return true;
++      cond_disable_frag_store(&b, *store, color_write_disabled);
++      state->fs->color_write_enable_outputs |= BITFIELD_BIT(color_write_index);
++
++      progress = true;
++   }
++
++   return progress;
+ }
+ 
+ /**
+@@ -821,13 +837,6 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+                                              &state);
+    }
+ 
+-   if (fs->meta_present.color_write_enable) {
+-      progress |= nir_shader_intrinsics_pass(shader,
+-                                             lower_color_write_enable,
+-                                             nir_metadata_control_flow,
+-                                             NULL);
+-   }
+-
+    progress |= nir_shader_intrinsics_pass(shader,
+                                           lower_pfo,
+                                           nir_metadata_control_flow,
+@@ -842,6 +851,9 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+    if (shader->info.fs.early_fragment_tests)
+       progress |= handle_early_frag(shader, &state);
+ 
++   if (fs->meta_present.color_write_enable)
++      progress |= lower_color_write_enable(shader, &state);
++
+    progress |= sink_outputs(shader, &state);
+ 
+    if (!shader->info.internal)
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 4b63094..02971d8 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -6999,6 +6999,8 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
+    struct ROGUE_TA_STATE_HEADER *const header = &cmd_buffer->state.emit_header;
+    const struct pvr_fragment_shader_state *const fragment_shader_state =
+       &cmd_buffer->state.gfx_pipeline->shader_state.fragment;
++   const pco_fs_data *const fs_data =
++      &cmd_buffer->state.gfx_pipeline->fs_data.fs;
+    const struct pvr_render_pass_info *const pass_info =
+       &cmd_buffer->state.render_pass_info;
+    struct vk_dynamic_graphics_state *dynamic_state =
+@@ -7085,8 +7087,14 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
+ 
+       ispa.passtype = fragment_shader_state->pass_type;
+ 
+-      if (dynamic_state->cb.logic_op_enable &&
+-          fragment_shader_state->pass_type == ROGUE_TA_PASSTYPE_OPAQUE)
++      /* A color output whose write is disabled keeps its contents by having
++       * the shader write back what it reads from it, which needs whatever was
++       * drawn before to be there.
++       */
++      if (fragment_shader_state->pass_type == ROGUE_TA_PASSTYPE_OPAQUE &&
++          (dynamic_state->cb.logic_op_enable ||
++           (fs_data->color_write_enable_outputs &
++            ~dynamic_state->cb.color_write_enables)))
+          ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
+ 
+       if (skip_fs)
+@@ -8404,7 +8412,8 @@ static inline bool pvr_ppp_dynamic_state_isp_faces_and_control_dirty(
+                       MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) ||
+           BITSET_TEST(dynamic_dirty,
+                       MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+-          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK);
++          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
++          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES);
+ }
+ 
+ static inline bool

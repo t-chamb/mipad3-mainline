@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 00:10:55 -0600
+Subject: [PATCH 10/14] pco, pvr: make a shader that leaves a color output
+ alone translucent
+
+nir_lower_blend removes the store to a color output whose write mask is
+0. If nothing else in the shader discards or fetches, it becomes an
+opaque object: hidden surface removal drops what was drawn before at the
+pixels it covers, and then nothing is written to that attachment, which
+keeps whatever the output register happened to hold.
+
+Treat a color attachment that the shader has no store for like one that
+is fetched and written back.
+
+Seen with a development build as holes in everything drawn before a
+draw with glColorMask(0, 0, 0, 0) (zink keeps the write mask static).
+---
+ src/imagination/pco/pco_data.h             |  1 +
+ src/imagination/pco/pco_nir_pvfio.c        | 13 +++++++++++++
+ src/imagination/vulkan/pvr_arch_pipeline.c |  2 +-
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 2c75655..dc3748b 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -117,6 +117,7 @@ typedef struct _pco_fs_data {
+       bool pntc; /** Whether the shader uses point coord. */
+       bool phase_change; /** Whether the shader does a phase change. */
+       bool fbfetch; /** Whether the shader fetches from the framebuffer. */
++      bool keeps_output; /** Whether a color output is left as it is. */
+       bool depth_feedback;
+       bool discard;
+       bool sample_shading;
+diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
+index aa7a9bb..22b5893 100644
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -842,6 +842,19 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+                                           nir_metadata_control_flow,
+                                           &state);
+ 
++   /* A color output that isn't stored to keeps what was drawn to it before,
++    * the same as one that is fetched and written back.
++    */
++   BITSET_DECLARE(stored, FRAG_RESULT_MAX) = { 0 };
++   util_dynarray_foreach (&state.stores, nir_intrinsic_instr *, store) {
++      BITSET_SET(stored, nir_intrinsic_io_semantics(*store).location);
++   }
++
++   for (unsigned l = FRAG_RESULT_DATA0; l <= FRAG_RESULT_DATA7; ++l) {
++      if (fs->output_formats[l] != PIPE_FORMAT_NONE && !BITSET_TEST(stored, l))
++         fs->uses.keeps_output = true;
++   }
++
+    /* TODO: Move this check and others to outside the pass to align with
+     * rest of the codebase.
+     */
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index ad6cda6..052f2ac 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -1376,7 +1376,7 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
+    else if (shader_data->fs.uses.discard)
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
+-   else if (shader_data->fs.uses.fbfetch)
++   else if (shader_data->fs.uses.fbfetch || shader_data->fs.uses.keeps_output)
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
+    else
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;

@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 14:11:12 -0600
-Subject: [PATCH 5/7] pvr: reject the modifier layouts the driver would misread
+Subject: [PATCH 05/14] pvr: reject the modifier layouts the driver would
+ misread
 
 Three cases of an image created with VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
 were still checked with an assert only, gone in a release build, so

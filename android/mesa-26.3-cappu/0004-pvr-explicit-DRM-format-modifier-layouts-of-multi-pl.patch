@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 09:11:30 -0600
-Subject: [PATCH 4/7] pvr: explicit DRM format modifier layouts of multi-planar
- images
+Subject: [PATCH 04/14] pvr: explicit DRM format modifier layouts of
+ multi-planar images
 
 The LINEAR modifier was reported with one memory plane for every format,
 multi-planar ones included, and pvr_pick_modifier() only asserted that the

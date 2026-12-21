@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 00:10:55 -0600
+Subject: [PATCH 13/14] pco: only feed back to the ISP from shaders that
+ discard
+
+Every fragment shader fed is_helper_invocation back to the ISP as its
+discard condition, and with early fragment tests muxed every store on
+it, whether or not there was a demote in the shader. An object that
+feeds back is a punch-through object, which is shaded even where it ends
+up hidden; the mux is a framebuffer fetch, which makes the object
+translucent.
+
+Note the demotes while lowering the outputs, and only emit the feedback
+and the mux for a shader that has one. An invocation that starts out as
+a helper has no pixel to write to.
+
+Nothing changes yet for application shaders: the sample check added to
+each of them is a demote.
+---
+ src/imagination/pco/pco_nir_pvfio.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
+index d7ff5c9..ebe827b 100644
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -35,6 +35,8 @@ struct pfo_state {
+    /* Src for depth feedback (NULL if unused). */
+    nir_def *depth_feedback_src;
+ 
++   bool has_discard; /** Whether the shader discards fragments. */
++
+    pco_fs_data *fs; /** Fragment-specific data. */
+ };
+ 
+@@ -471,6 +473,11 @@ static bool lower_pfo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+    case nir_intrinsic_load_output:
+       return lower_pfo_load(b, intr, state);
+ 
++   case nir_intrinsic_demote:
++   case nir_intrinsic_demote_if:
++      state->has_discard = true;
++      break;
++
+    default:
+       break;
+    }
+@@ -558,7 +565,11 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
+ 
+    nir_def *undef = nir_undef(b, 1, 32);
+ 
+-   nir_def *discard_cond = nir_is_helper_invocation(b, 1);
++   /* A shader that doesn't discard has nothing to feed back to the ISP; the
++    * invocations that started out as helpers don't write anything.
++    */
++   nir_def *discard_cond =
++      state->has_discard ? nir_is_helper_invocation(b, 1) : NULL;
+ 
+    /* Drop depth writes and discard cond if early fragment tests. A shader that
+     * writes to memory then has no feedback to make the ISP run it for the
+@@ -620,7 +631,7 @@ static void cond_disable_frag_store(nir_builder *b,
+  */
+ static bool handle_early_frag(nir_shader *shader, struct pfo_state *state)
+ {
+-   if (!state->stores.size)
++   if (!state->has_discard || !state->stores.size)
+       return false;
+ 
+    nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));

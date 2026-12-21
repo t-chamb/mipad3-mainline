@@ -1,10 +1,14 @@
 Mesa 26.3.1 for the Mi Pad 3: the patch series
 ==============================================
 
-Seven commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
+Fourteen commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
 bring-up patch; the build recipe is ../mesa-26.3-BUILD-NOTES.txt. Each patch carries its
 own description. This file is about what they were for and what was measured on the
-tablet.
+tablet. The same commits are a branch of a Mesa fork: github.com/t-chamb/mesa, branch
+cappu-26.3.
+
+0001 to 0007 are in the Android build. 0008 to 0014 were written and measured under
+Ubuntu 26.04 on the same tablet; Android's Mesa libraries have not been rebuilt with them.
 
 Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
 -------------------------------------------------------------------
@@ -89,3 +93,110 @@ Open:
     1.84 ms against 1.71 ms), but upstream says lazy write-back on these cores needs a
     check that is not in place, so it is not used.
   - Not reported upstream yet.
+
+Opaque draws that were never opaque (2026-12-21): 0008 to 0014
+--------------------------------------------------------------
+
+Under Ubuntu 26.04 with Phosh (phoc 0.54.0, the GLES2 renderer of wlroots 0.19.2, on zink
+on the PowerVR Vulkan driver) a full-screen es2gears ran at 11.3 frames per second, and
+the time of a frame grew with every layer on screen, covered or not.
+
+The GX6250 is a deferred renderer: it sorts out which object is in front at each pixel
+before it runs any fragment shader, and shades only what is visible. That works for
+objects of the OPAQUE pass type. Since "pco: discard invalid instances depending on the
+sample & valid masks" (41a759bcbec3, in Mesa since 25.3) every application fragment
+shader checks its samples against the sample mask and demotes the ones that are masked
+out. A shader with a demote feeds back to the hidden surface removal, which makes its
+draws PUNCH_THROUGH or DEPTH_FEEDBACK objects. No draw was OPAQUE any more, and the
+hardware shaded every layer of overdraw.
+
+  0008  the triangle merging flag follows the dynamic depth state, not only the pipeline
+        binding. It did not matter while everything was punch-through.
+  0009  colour write enable (dynamic in every zink pipeline) reads the old output back
+        and counted as a framebuffer fetch, which rules out OPAQUE for the shader. It is
+        lowered on the packed outputs now, and the pass type is chosen when drawing: an
+        object is translucent only while one of its gated outputs is switched off.
+  0010  a shader that has no store for a colour attachment (a write mask of 0) is
+        translucent. As an opaque object it removed what was under it and then wrote
+        nothing.
+  0011  a shader with early fragment tests that writes to memory has to run for every
+        fragment that passes the tests, hidden or not. It is translucent, and the next
+        draw with another shader is preceded by the driver's full-screen transparent
+        object, which makes the hardware shade what is pending.
+  0012  the alpha-to-coverage lowering (it ends in a demote) only where alpha to coverage
+        is dynamic or enabled.
+  0013  feedback to the hidden surface removal only from shaders that have a demote.
+  0014  no sample check for one rasterization sample with its mask bit set, both static.
+        This is the commit that makes draws opaque again; the six before it make that
+        safe.
+
+What the hardware does, as measured on the GX6250:
+  - An opaque object drawn later removes the pending fragments of opaque and of
+    translucent objects under it: their shaders do not run. One blended layer under an
+    opaque one costs next to nothing (22.3 ms against 20.5 ms for the opaque layer alone).
+  - A translucent object makes the hardware shade what is under it when it arrives: four
+    blended layers under one opaque layer still cost four layers.
+  - The shader of an object that feeds back runs ahead of the stencil test
+    (dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_stencil counts 1024
+    fragments where about 512 pass), and among other feedback objects it ran for
+    fragments that fail the depth test too. Feedback therefore cannot stand in for early
+    fragment tests, which is why 0011 uses the transparent object.
+
+Results, stock 26.3.1 with 0001 to 0007 against all fourteen:
+  Full-screen textured quads drawn back to front, 1536x2048 off screen, ms per frame:
+    1 / 2 / 4 opaque layers          21.9 / 39.4 / 75.5   ->   20.5 / 20.9 / 20.8
+    1 blended layer under 1 opaque          39.4          ->          22.3
+    4 blended layers under 1 opaque         93.0          ->          75.7
+    1 / 2 / 4 blended layers         22.4 / 39.5 / 75.9   ->   22.0 / 39.4 / 75.5
+    clear and solid fill                     9.8          ->           6.4
+  With 0008 to 0013 alone the times are the old ones: the speed comes with 0014.
+  Phosh with a full-screen es2gears: 11.3 -> 14.2 frames per second (installed package).
+  What is left is about one textured full-screen layer in the compositor (20 ms, against
+  6.4 ms for a solid fill) and the client's own frame; the two overlap on the GPU.
+  dEQP-VK, 11150 cases (color_write_enable, multisample, extended_dynamic_state, blend,
+  depth, stencil, fragment_operations, renderpasses and others): 3363 pass, 741 fail, 3
+  quality warnings, 7043 not supported before, the same in two runs; after, 3365 / 739 /
+  3 / 7043. No pass turned into anything else. The two that changed are
+  dEQP-VK.pipeline.monolithic.extended_dynamic_state.after_pipelines.depth_compare_not_equal
+  and before_good_static of the same test, Fail to Pass. The run was repeated with the
+  installed package: the same numbers.
+  53 off-screen GLES outputs (45 scenes that mix opaque, blended, discarding and masked
+  draws with depth, stencil, multisampling and memory writes from the shader, 8 of them
+  with a second output for the stored words) are identical byte for byte before and
+  after, at each commit in between, and with the installed package. 33 of the scenes have
+  one right answer, taken from llvmpipe and from an NVIDIA driver (which agree); the
+  tablet matches 32 of them with either driver.
+
+The 33rd is a zink bug, not a PowerVR one: with the depth test on, a compare of ALWAYS
+and depth writes on, a near quad followed by a far quad shows the near one. zink
+(zink_update_depth_state) turns ALWAYS into LESS_OR_EQUAL when the render pass clears the
+depth buffer to 1.0, which is only the same thing for the first fragment at a pixel. It
+takes that back when the vertex buffers or the shaders change, so a second draw with the
+same buffers bound is tested against the first, and so is the second triangle of one draw.
+The same happens with zink on lavapipe on an x86 machine, two quads as two draws or as
+one, with Mesa 26.2.4 and with zink built from Mesa's main branch (a9441627c9a).
+
+Tried and dropped for 0011: a constant "no discard" feedback from such shaders (a
+punch-through object). It made early_fragment_tests_stencil fail, for the reason above.
+Leaving them translucent without the transparent object loses the stores of the covered
+fragments as soon as the next draw is opaque.
+
+On Mesa's main branch (a9441627c9a, 2026-12-20) the seven commits apply with two small
+conflicts, but main cannot be tried on this tablet: since af31a58a7f0 ("pvr: convert
+descriptor program to pdsc") the GX6250 renders nothing and every job ends in a GPU reset
+(geometry, page fault at address 0), with or without these commits. Found by bisecting
+the 91 PowerVR commits since the 26.3 branch point, eight builds, each run on the
+tablet. On that commit's parent (09778a949aa) the series gives the same picture as on
+26.3.1: the 53 outputs identical with and without it, 1 / 2 / 4 opaque layers 25.4 / 42.7
+/ 79.4 ms -> 24.1 / 24.9 / 25.3 ms, the same two dEQP cases from Fail to Pass, and
+nothing else changed in two runs each (five multisample.misc cases pass or fail from run
+to run there with either driver).
+
+Open:
+  - Nothing of 0008 to 0014 has been sent upstream, and neither have the zink bug and
+    the GX6250 regression on main.
+  - The fragment metadata is uploaded again when the blend constants, the front face or
+    the colour write enables change, but not when only a dynamic sample mask, alpha to
+    coverage or sample count does. That was so before the series and is left alone.
+  - A textured full-screen layer takes 20 ms where a solid one takes 6.4 ms. Not looked
+    into.

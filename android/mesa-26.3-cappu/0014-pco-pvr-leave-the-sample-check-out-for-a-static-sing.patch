@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 00:10:55 -0600
+Subject: [PATCH 14/14] pco, pvr: leave the sample check out for a static
+ single sample
+
+Since "pco: discard invalid instances depending on the sample & valid
+masks" (41a759bcbec3), every application fragment shader starts with a
+check of its samples against the sample mask in the fragment metadata
+and demotes the ones that are masked out. With the demote comes ISP
+feedback, so every draw has been a punch-through object, or a depth
+feedback one, and no draw has been opaque: the hardware shades every
+layer of overdraw.
+
+With one rasterization sample and a sample mask that has its bit set,
+both static, the one sample of every fragment that reaches the shader
+is covered and there is nothing to check. Pass the number of samples
+and whether the sample mask needs checking to the compiler, and leave
+the check out in that case. A shader that writes gl_SampleMask, more
+than one sample, a partial mask, and dynamic samples or mask are all
+handled as before, as is a pipeline without multisample state.
+
+On a GX6250 (MT8176) with zink, 1536x2048, full-screen textured quads
+drawn back to front, ms per frame before and after this series:
+
+  1 / 2 / 4 opaque layers        21.9 / 39.4 / 75.5   20.5 / 20.9 / 20.8
+  1 blended layer under 1 opaque        39.4                 22.3
+  4 blended layers under 1 opaque       93.0                 75.7
+  1 / 2 / 4 blended layers       22.4 / 39.5 / 75.9   22.0 / 39.4 / 75.5
+  clear and solid fill                   9.8                  6.4
+
+Phosh (wlroots GLES2 renderer) with a full-screen GLES client goes from
+11.3 to 14.0 frames per second.
+
+A selection of 11150 dEQP-VK cases (color_write_enable, multisample,
+extended_dynamic_state, blend, depth, stencil, fragment_operations,
+renderpasses and others) gives 3363 passes, 741 failures, 3 quality
+warnings and 7043 not supported before the series, and no pass turns into anything else
+after it;
+dEQP-VK.pipeline.monolithic.extended_dynamic_state.after_pipelines.depth_compare_not_equal
+and the before_good_static case of the same test go from Fail to Pass.
+53 off-screen GLES scenes that mix opaque, blended, discarding and
+masked draws with depth, stencil, multisampling and shader memory
+writes are identical byte for byte before and after, and at each commit
+in between.
+---
+ src/imagination/pco/pco_data.h             |  2 ++
+ src/imagination/pco/pco_internal.h         |  2 +-
+ src/imagination/pco/pco_nir.c              |  2 +-
+ src/imagination/pco/pco_nir_pvfio.c        |  8 +++++++-
+ src/imagination/vulkan/pvr_arch_pipeline.c | 17 +++++++++++++++++
+ 5 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 8d61b95..9a4bf75 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -103,6 +103,7 @@ typedef struct _pco_fs_data {
+    pco_range blend_consts;
+    uint8_t blend_consts_needed;
+ 
++   /** Number of rasterization samples, or 0 if not known at compile time. */
+    uint16_t rasterization_samples;
+ 
+    pco_range tile_buffers;
+@@ -136,6 +137,7 @@ typedef struct _pco_fs_data {
+     */
+    struct {
+       bool color_write_enable;
++      bool sample_mask;
+       bool alpha_to_coverage;
+    } meta_present;
+ 
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 28fb328..6cd6559 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1828,7 +1828,7 @@ bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
+ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+ bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
+-bool pco_nir_lower_sample_mask_out(nir_shader *shader);
++bool pco_nir_lower_sample_mask_out(nir_shader *shader, const pco_fs_data *fs);
+ bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
+ bool pco_nir_lower_subgroups(nir_shader *shader);
+ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index c3102a0..14c8224 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1067,7 +1067,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
+       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
+       if (!internal)
+-         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
++         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, &data->fs);
+       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
+diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
+index ebe827b..b2d3aa4 100644
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -511,12 +511,18 @@ static bool lower_sample_mask_out(nir_builder *b, nir_intrinsic_instr *intr, UNU
+    return true;
+ }
+ 
+-bool pco_nir_lower_sample_mask_out(nir_shader *shader)
++bool pco_nir_lower_sample_mask_out(nir_shader *shader, const pco_fs_data *fs)
+ {
+    bool progress = nir_shader_intrinsics_pass(shader, lower_sample_mask_out, nir_metadata_control_flow, NULL);
+    if (progress)
+       return true;
+ 
++   /* With a single sample and a full sample mask, the one sample of every
++    * fragment that gets shaded is covered, so there is nothing to check.
++    */
++   if (fs->rasterization_samples == 1 && !fs->meta_present.sample_mask)
++      return false;
++
+    /* If the sample check isn't present, then add one ourselves. */
+    nir_builder b = nir_builder_at(
+       nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader))));
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 6554d81..acf6a70 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2305,12 +2305,29 @@ pvr_init_fs_multisample(pco_data *data,
+                         const struct vk_graphics_pipeline_state *state)
+ {
+    const struct vk_multisample_state *ms = state->ms;
++   const bool dynamic_samples =
++      BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+ 
+    if (!ms) {
++      data->fs.meta_present.sample_mask = true;
+       data->fs.meta_present.alpha_to_coverage = true;
+       return;
+    }
+ 
++   if (!dynamic_samples)
++      data->fs.rasterization_samples = ms->rasterization_samples;
++
++   if (dynamic_samples ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK)) {
++      data->fs.meta_present.sample_mask = true;
++   } else {
++      const uint32_t full_sample_mask =
++         BITFIELD_MASK(ms->rasterization_samples);
++
++      data->fs.meta_present.sample_mask =
++         (ms->sample_mask & full_sample_mask) != full_sample_mask;
++   }
++
+    data->fs.meta_present.alpha_to_coverage =
+       BITSET_TEST(state->dynamic,
+                   MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||

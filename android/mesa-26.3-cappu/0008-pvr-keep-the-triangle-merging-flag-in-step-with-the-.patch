@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 00:10:54 -0600
+Subject: [PATCH 08/14] pvr: keep the triangle merging flag in step with the
+ ISP state
+
+Triangle merging is disabled for lines, for punch-through objects and
+for objects that have depth writes disabled with a depth compare of
+ALWAYS. The flag was only worked out when the pipeline binding changed,
+but the depth write enable and the depth compare op are dynamic state:
+changing them with the same pipeline bound left the previous setting in
+place.
+
+Nearly every application shader ends up as a punch-through object at
+the moment, so merging has been off whatever the flag should have been.
+Work it out whenever the ISP state it depends on is set up, ahead of
+changes that let objects be opaque or translucent again.
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 19 +++++++++++--------
+ 1 file changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 1351457..4b63094 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -7097,8 +7097,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
+       /* Return unpacked ispa structure. dcmpmode, dwritedisable, passtype and
+        * objtype are needed by pvr_setup_triangle_merging_flag.
+        */
+-      if (ispa_out)
+-         *ispa_out = ispa;
++      *ispa_out = ispa;
+    }
+ 
+    /* TODO: Does this actually represent the ispb control word on stencil off?
+@@ -8464,16 +8463,20 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
+    if (!pvr_ppp_state_update_required(cmd_buffer))
+       return VK_SUCCESS;
+ 
+-   if (state->dirty.gfx_pipeline_binding) {
++   if (state->dirty.gfx_pipeline_binding)
++      pvr_setup_output_select(cmd_buffer);
++
++   if (state->dirty.gfx_pipeline_binding ||
++       pvr_ppp_dynamic_state_isp_faces_and_control_dirty(
++          dynamic_state->dirty) ||
++       state->dirty.isp_userpass || state->dirty.vis_test) {
+       struct ROGUE_TA_STATE_ISPA ispa;
+ 
+-      pvr_setup_output_select(cmd_buffer);
++      /* Triangle merging depends on the depth state and the pass type, which
++       * can change without the pipeline changing.
++       */
+       pvr_setup_isp_faces_and_control(cmd_buffer, &ispa);
+       pvr_setup_triangle_merging_flag(cmd_buffer, &ispa);
+-   } else if (pvr_ppp_dynamic_state_isp_faces_and_control_dirty(
+-                 dynamic_state->dirty) ||
+-              state->dirty.isp_userpass || state->dirty.vis_test) {
+-      pvr_setup_isp_faces_and_control(cmd_buffer, NULL);
+    }
+ 
+    bool skip_fs = fragment_state->is_passthrough &&

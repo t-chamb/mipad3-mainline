@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 14:12:08 -0600
-Subject: [PATCH 6/7] pvr: sample a plane view of a multi-planar image from its
- plane
+Subject: [PATCH 06/14] pvr: sample a plane view of a multi-planar image from
+ its plane
 
 A single-plane view of one plane of a multi-planar image (aspect
 PLANE_1 or PLANE_2, for one) took plane 0's address and the whole

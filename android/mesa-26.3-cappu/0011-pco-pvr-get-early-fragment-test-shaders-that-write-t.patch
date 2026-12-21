@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 00:10:55 -0600
+Subject: [PATCH 11/14] pco, pvr: get early fragment test shaders that write to
+ memory shaded
+
+Hidden surface removal does not shade the fragments of opaque and
+translucent objects that an opaque object drawn later ends up in front
+of. That is wrong for a shader that writes to memory: it has to run for
+every fragment that passes the tests. Without early fragment tests such
+a shader is given depth feedback, which makes the ISP run it. With them
+there is no feedback, and it can't be added: the shader of an object
+that feeds back runs ahead of the stencil test
+(dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_stencil
+then counts 1024 fragments where about 512 pass the test), and among
+other objects that feed back it was seen to run for fragments that fail
+the depth test as well.
+
+This has worked so far because such a shader was translucent, through
+the mux that early fragment tests add to its stores, and every other
+application shader was a punch-through object, under which the
+fragments drawn before still get shaded.
+
+Mark these shaders, make them translucent whether or not they have
+stores, and put the full-screen transparent object that flushes the
+tags in front of the next draw that uses another shader. Secondary
+command buffers get the same treatment at the point they are executed,
+and hand on what they leave unflushed.
+
+Checked on a GX6250 with early fragment test shaders that store one
+word per fragment to a storage buffer and are then covered by an opaque,
+a blended or a discarding draw: without the flush, the stores of the
+covered fragments are lost as soon as the later draw is opaque.
+---
+ src/imagination/pco/pco_data.h               |  6 +++++
+ src/imagination/pco/pco_nir_pvfio.c          |  6 ++++-
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 23 ++++++++++++++++++++
+ src/imagination/vulkan/pvr_arch_pipeline.c   |  3 ++-
+ src/imagination/vulkan/pvr_cmd_buffer.h      |  5 +++++
+ 5 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index dc3748b..7b1cf93 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -118,6 +118,12 @@ typedef struct _pco_fs_data {
+       bool phase_change; /** Whether the shader does a phase change. */
+       bool fbfetch; /** Whether the shader fetches from the framebuffer. */
+       bool keeps_output; /** Whether a color output is left as it is. */
++
++      /** Whether the shader has to run for every fragment that passes the
++       * tests, whether or not it ends up hidden, with no ISP feedback to
++       * make sure of it.
++       */
++      bool always_shade;
+       bool depth_feedback;
+       bool discard;
+       bool sample_shading;
+diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
+index 22b5893..d7ff5c9 100644
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -560,10 +560,14 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
+ 
+    nir_def *discard_cond = nir_is_helper_invocation(b, 1);
+ 
+-   /* Drop depth writes and discard cond if early fragment tests. */
++   /* Drop depth writes and discard cond if early fragment tests. A shader that
++    * writes to memory then has no feedback to make the ISP run it for the
++    * fragments that end up hidden.
++    */
+    if (shader->info.fs.early_fragment_tests) {
+       state->depth_feedback_src = NULL;
+       discard_cond = NULL;
++      state->fs->uses.always_shade = shader->info.writes_memory;
+    } else if (state->depth_feedback_src) {
+       /* Clamp depth to [0..1] */
+       state->depth_feedback_src = nir_fsat(b, state->depth_feedback_src);
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 02971d8..05369f8 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -8751,6 +8751,9 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
+    pvr_csb_clear_relocation_mark(csb);
+ }
+ 
++static void pvr_insert_transparent_obj(struct pvr_cmd_buffer *const cmd_buffer,
++                                       struct pvr_sub_cmd_gfx *const sub_cmd);
++
+ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+ {
+    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
+@@ -8775,6 +8778,17 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+    sub_cmd = &state->current_sub_cmd->gfx;
+    sub_cmd->empty_cmd = false;
+ 
++   /* Hidden surface removal drops the fragments that something drawn later
++    * ends up in front of. Where the shader has to run for them all the same,
++    * get them shaded before anything else is drawn.
++    */
++   if (fs_data->fs.uses.always_shade) {
++      sub_cmd->frag_always_shade_pending = true;
++   } else if (sub_cmd->frag_always_shade_pending) {
++      pvr_insert_transparent_obj(cmd_buffer, sub_cmd);
++      sub_cmd->frag_always_shade_pending = false;
++   }
++
+    /* Determine pipeline depth/stencil usage. If a pipeline uses depth or
+     * stencil testing, those attachments are using their loaded values, and
+     * the loadOps cannot be optimized out.
+@@ -9899,6 +9913,15 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
+       /* Only graphics secondary execution supported within a renderpass. */
+       assert(sec_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+ 
++      /* What the secondary draws could hide fragments that have to be shaded,
++       * and it can leave some of its own behind.
++       */
++      if (primary_sub_cmd->gfx.frag_always_shade_pending)
++         pvr_insert_transparent_obj(cmd_buffer, &primary_sub_cmd->gfx);
++
++      primary_sub_cmd->gfx.frag_always_shade_pending =
++         sec_sub_cmd->gfx.frag_always_shade_pending;
++
+       if (!sec_sub_cmd->gfx.empty_cmd)
+          primary_sub_cmd->gfx.empty_cmd = false;
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 052f2ac..2a6a0e2 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -1376,7 +1376,8 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
+    else if (shader_data->fs.uses.discard)
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
+-   else if (shader_data->fs.uses.fbfetch || shader_data->fs.uses.keeps_output)
++   else if (shader_data->fs.uses.fbfetch || shader_data->fs.uses.keeps_output ||
++            shader_data->fs.uses.always_shade)
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
+    else
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
+diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
+index 36e9c5c..5d079dc 100644
+--- a/src/imagination/vulkan/pvr_cmd_buffer.h
++++ b/src/imagination/vulkan/pvr_cmd_buffer.h
+@@ -164,6 +164,11 @@ struct pvr_sub_cmd_gfx {
+    bool modifies_depth;
+    bool modifies_stencil;
+ 
++   /* True if fragments whose shader has to run whether or not they end up
++    * hidden have been drawn and nothing has flushed them since.
++    */
++   bool frag_always_shade_pending;
++
+    /* Store the render to a scratch buffer. */
+    bool barrier_store;
+    /* Load the render (stored with a `barrier_store`) as a background to the
