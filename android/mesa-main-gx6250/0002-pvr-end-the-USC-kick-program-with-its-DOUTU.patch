@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 02:31:37 -0600
+Subject: [PATCH 2/3] pvr: end the USC kick program with its DOUTU
+
+Before the conversion to pdsc the fragment kick program was a single
+DOUTU with the END flag set. The converted program issues the DOUTU
+without END and then halts.
+
+On a GX6250 (4.40.2.51) every draw then ends in "Guilty lockup, Data
+Master=3 (Fragment)" and nothing is drawn. Set END on the DOUTU again
+and drop the halt.
+
+dEQP-VK.api.smoke.triangle goes from Fail to Pass on the GX6250 with
+this commit and the one before it.
+
+Fixes: 5461852c06a8 ("pvr: convert kick usc program to pdsc")
+---
+ src/imagination/pdsc/programs/pdsc_kick_usc.c | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/src/imagination/pdsc/programs/pdsc_kick_usc.c b/src/imagination/pdsc/programs/pdsc_kick_usc.c
+index b07291e43b1..02846d6dba4 100644
+--- a/src/imagination/pdsc/programs/pdsc_kick_usc.c
++++ b/src/imagination/pdsc/programs/pdsc_kick_usc.c
+@@ -23,9 +23,7 @@ pdsc_program *pdsc_kick_usc_gen(void *mem_ctx, enum pdsc_feature features)
+ {
+    pdsc_program *p = pdsc_program_create(mem_ctx, features, "kick_usc");
+ 
+-   pdsc_doutu(p, PVR_KICK_USC_ID_DOUTU_SRC0, false);
+-
+-   pdsc_halt(p);
++   pdsc_doutu(p, PVR_KICK_USC_ID_DOUTU_SRC0, false, .mods.end = true);
+ 
+    return p;
+ }

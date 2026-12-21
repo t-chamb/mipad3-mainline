@@ -150,6 +150,9 @@ Results, stock 26.3.1 with 0001 to 0007 against all fourteen:
     1 / 2 / 4 blended layers         22.4 / 39.5 / 75.9   ->   22.0 / 39.4 / 75.5
     clear and solid fill                     9.8          ->           6.4
   With 0008 to 0013 alone the times are the old ones: the speed comes with 0014.
+  Both columns are the Vulkan driver alone exchanged under Ubuntu's zink (Mesa 26.2.4).
+  The installed package, zink 26.3.1 included, gives the second column again (20.6 /
+  20.7 / 20.6 and 6.4).
   Phosh with a full-screen es2gears: 11.3 -> 14.2 frames per second (installed package).
   What is left is about one textured full-screen layer in the compositor (20 ms, against
   6.4 ms for a solid fill) and the client's own frame; the two overlap on the GPU.
@@ -182,19 +185,31 @@ Leaving them translucent without the transparent object loses the stores of the 
 fragments as soon as the next draw is opaque.
 
 On Mesa's main branch (a9441627c9a, 2026-12-20) the seven commits apply with two small
-conflicts, but main cannot be tried on this tablet: since af31a58a7f0 ("pvr: convert
-descriptor program to pdsc") the GX6250 renders nothing and every job ends in a GPU reset
-(geometry, page fault at address 0), with or without these commits. Found by bisecting
-the 91 PowerVR commits since the 26.3 branch point, eight builds, each run on the
-tablet. On that commit's parent (09778a949aa) the series gives the same picture as on
-26.3.1: the 53 outputs identical with and without it, 1 / 2 / 4 opaque layers 25.4 / 42.7
-/ 79.4 ms -> 24.1 / 24.9 / 25.3 ms, the same two dEQP cases from Fail to Pass, and
-nothing else changed in two runs each (five multisample.misc cases pass or fail from run
-to run there with either driver).
+conflicts. main by itself draws nothing on this tablet: three of the conversions of the
+PDS programs to the new PDS compiler (pdsc) break the GX6250, each in its own way. The
+fixes are in ../mesa-main-gx6250/ with their own notes. On main with those three
+commits, with and without the seven (the Vulkan driver is main's; zink and the rest of
+the GLES side stay the installed 26.3.1 in every run here):
+
+                                    without          with 0008-0014
+  1 / 2 / 4 opaque layers        21.0 / 31.8 / 53.4   16.0 / 14.8 / 14.5  ms
+  1 blended layer under 1 opaque        38.0                18.9
+  4 blended layers under 1 opaque       87.8                55.0
+  1 / 2 / 4 blended layers       26.8 / 42.4 / 76.2   22.6 / 35.0 / 59.6
+  clear and solid fill                  12.8                 8.8
+
+The 53 outputs are identical with and without, and identical to the 26.3.1 ones. The
+11150 dEQP cases give 3531 passes without and 3530 with, in two runs each; the one case
+is a multisample.misc case, a different one each run, that passes when run alone. That
+family loses or gains a case from run to run with either driver, also on the commit
+before the regression. Textured layers are faster on main than on 26.3.1 (16.0 against
+20.5 ms for one opaque layer), a clear with a solid fill is slower (8.8 against 6.4).
+Phosh with a full-screen GLES client runs at 15.0 frames per second on main with all ten
+commits and at 15.1 with the 26.3.1 package, measured one after the other.
 
 Open:
   - Nothing of 0008 to 0014 has been sent upstream, and neither have the zink bug and
-    the GX6250 regression on main.
+    the three GX6250 fixes for main.
   - The fragment metadata is uploaded again when the blend constants, the front face or
     the colour write enables change, but not when only a dynamic sample mask, alpha to
     coverage or sample count does. That was so before the series and is left alone.

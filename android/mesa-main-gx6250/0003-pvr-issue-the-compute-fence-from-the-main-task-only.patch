@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 02:31:37 -0600
+Subject: [PATCH 3/3] pvr: issue the compute fence from the main task only
+
+The fence kernel ran as
+
+  !if1 ? bra +2
+  halt
+  add64 ptemp64[0], 0, 0
+  doutc
+  halt
+
+before the conversion to pdsc: the coefficient update task halts and
+the main task clears the barrier and issues the DOUTC. The converted
+program has the branch around the add64 instead, so the main task no
+longer clears the barrier and both tasks issue the DOUTC.
+
+On a GX6250 (4.40.2.51) this makes about every third test of a dEQP
+run that uses occlusion queries fail with "Guilty lockup, Data Master=2
+(Geometry)" and "Data Master=3 (Fragment)" resets, while each of the
+tests passes when run alone. With the first twelve cases of
+dEQP-VK.*occlusion_query* in one process, four fail before this commit
+and none after it. Built at a45a3bf34ef1, where the old generator is
+still in the tree, the two now emit the same five words.
+
+With this and the two commits before it, a selection of 11150 dEQP-VK
+cases (color_write_enable, multisample, extended_dynamic_state, blend,
+depth, stencil, fragment_operations, occlusion queries, renderpasses
+and others) gives 3531 passes, 817 failures, 3 quality warnings and
+6799 not supported on the GX6250, with the same result for every case
+in two runs. The commit before the first of the three conversions fixed
+here gives 3501, 818, 3 and 6828, and no case that passes there does
+anything else now: the failures are the ones of that commit less five,
+plus four cases that were not supported there. 53 off-screen GLES
+scenes drawn through the zink of Mesa 26.3.1 are identical byte for
+byte to that commit's.
+
+Fixes: a45a3bf34ef1 ("pvr: convert sync programs to pdsc")
+---
+ src/imagination/pdsc/programs/pdsc_fence.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/pdsc/programs/pdsc_fence.c b/src/imagination/pdsc/programs/pdsc_fence.c
+index 73099bded0f..8477e659c2f 100644
+--- a/src/imagination/pdsc/programs/pdsc_fence.c
++++ b/src/imagination/pdsc/programs/pdsc_fence.c
+@@ -41,10 +41,14 @@ pdsc_program *pdsc_fence_gen(void *mem_ctx, enum pdsc_feature features)
+    DECL_PTEMP64(p, fence_ptemp, PVR_CDM_PTEMP_FENCE);
+    ALLOC_VAL_CONST64(p, zero, 0);
+ 
++   /* The coefficient update task has nothing to do here. Only the main task
++    * clears the barrier and issues the fence.
++    */
+    pdsc_instr_t branch = pdsc_branch_push(p, PDSC_PRED_IF1, true);
+-   pdsc_add64(p, fence_ptemp, zero, zero);
++   pdsc_halt(p);
+    pdsc_branch_pop(p, branch);
+ 
++   pdsc_add64(p, fence_ptemp, zero, zero);
+    pdsc_doutc(p, .end = false);
+    pdsc_halt(p);
+ 

@@ -1,0 +1,67 @@
+Mesa main on the GX6250: three fixes
+===================================
+
+For Mesa's main branch (a9441627c9a, 2026-12-20), not for 26.3.1. Since af31a58a7f0
+("pvr: convert descriptor program to pdsc") the GX6250 draws nothing with main and every
+job ends in a GPU reset. The PowerVR driver's PDS programs are being converted from the
+old generators to a new PDS compiler (pdsc), and three of the converted programs do not
+run on this core. Each patch fixes one. With all three, main gives the results of the
+commit before the first conversion again.
+
+  0001  pvr: keep PDS temps out of the descriptor program          fixes af31a58a7f0e
+  0002  pvr: end the USC kick program with its DOUTU               fixes 5461852c06a8
+  0003  pvr: issue the compute fence from the main task only       fixes a45a3bf34ef1
+
+0001. The converted descriptor program uses a temp, and the vertex stage runs it as a
+PDS state update on all clusters with one temp allocated. On the GX6250 (two clusters)
+the vertex tasks after such an update no longer find the vertex index the hardware puts
+in their temps, and the vertex fetch reads from the vertex buffer plus the stride times
+garbage: "Guilty lockup, Data Master=2 (Geometry)" with a page fault. The allocation
+alone does it (a temp that is never touched is enough), and so does setting the temp
+size of that state update to 1 on the commit before the conversion; with the update sent
+to any cluster instead of all it passes. The same rule is why
+draw_vk_primitive_topology_triangle_fan_multiview fails on 26.3.1: its view index
+program uses two temps on an all-cluster update. The fix emits the program as a table of
+straight-line variants picked by the driver, which needs no temp.
+
+0002. The fragment kick program was one DOUTU with END; the converted one is a DOUTU
+without END and a HALT. Every draw then ends in a fragment lockup.
+
+0003. The compute fence kernel halted in the coefficient update task and issued its
+DOUTC from the main task. The converted one issues it from both and no longer clears the
+barrier in the main task. Single tests pass; in a process that runs several tests with
+occlusion queries about every third one fails with geometry and fragment lockups.
+
+Each was found by bisecting on the tablet with the fixes before it applied.
+
+Results, 11150 dEQP-VK cases:
+
+                                           Pass   Fail   QW   NotSupported
+  09778a949aa, before the conversions      3501    818    3       6828
+  af31a58a7f0                               580   3742    0       6828
+  main with 0001 and 0002                  3150   1200    1       6799
+  main with all three, two runs            3531    817    3       6799
+
+No case that passes before the conversions does anything else with the three fixes; the
+two runs agree on every case. The 53 off-screen GLES scenes are identical byte for byte
+to the ones from 09778a949aa (zink is the installed 26.3.1 for both; only the Vulkan
+driver was exchanged).
+
+Seen on the way and left alone, because nothing here can make the firmware switch away
+from a compute context in the middle of a kernel to test it: main no longer has the
+software compute barrier path for cores without ERN 45493 (the GX6250 is one), and the
+compute context's resume state reads a code offset that the upload helper has set to 0.
+
+All of the above is from release builds. A build with assertions on gives the same
+result for every case but 112, which stop on an assertion that main already had: 103 on
+UNREACHABLE("Invalid clear attachment shader properties.") in
+pvr_uscgen_clear_attach_index() (87 of them fail in the release build, 16 pass) and 9 on
+"Add support for tile buffers in EOT" in pvr_rogue_spm_init_eot_state() (all fail in the
+release build). The two asserts that 0001 adds do not fire.
+
+Still failing on main, before the conversions and after the fixes alike: about 145 of
+the multisample.misc cases and some renderpass attachment_allocation cases, many with a
+fragment lockup and a page fault at 0x8000cc1540. 72 of the multisample.misc failures
+are the cases that reach the UNREACHABLE above; not looked into further.
+
+Not sent upstream yet.

@@ -1,0 +1,418 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 02:31:17 -0600
+Subject: [PATCH 1/3] pvr: keep PDS temps out of the descriptor program
+
+Since the conversion to pdsc the descriptor program zeroes a 64-bit
+temp and compares the buffer addresses and the secondary shader's DOUTU
+word with it to decide what to issue, and the state updates that run
+the program allocate that temp. For the vertex stage this is a VDM PDS
+state update with usc_target set to all clusters.
+
+On a GX6250 (4.40.2.51, two clusters) nothing is drawn after that:
+every draw ends in
+
+  powervr 13000000.gpu: [drm] Guilty lockup, Data Master=2 (Geometry)
+  powervr 13000000.gpu: [drm]   Page fault occurred, fault address=89000b7000
+
+where the address is the vertex buffer (0x80000b7000 here) plus the
+stride times a vertex index that is garbage. The vertex PDS tasks after
+the update no longer find the vertex index the hardware preloads into
+their temps.
+
+The allocation alone does it. A program that allocates the temp and
+never touches it fails in the same way, as does one that loads it with
+any value. On the commit before the conversion, changing nothing but
+pds_temp_size of this state update from 0 to 1 gives the same lockup,
+and setting usc_target to any cluster with pds_temp_size 1 makes it
+pass again. The view index state update, which also goes to all
+clusters, behaves the same with pds_temp_size 1 (35 geometry lockups
+in dEQP-VK.draw.*.draw_vk_primitive_topology_triangle_fan_multiview);
+its program stopped using temps with "pvr: convert multiview index pds
+program". The reference BXS-4-64 has one cluster, where all clusters
+and any cluster are the same thing.
+
+So do not use temps in the descriptor program. What it issues depends
+only on how many buffers there are and on whether there is a secondary
+shader, and the driver knows both when it writes the data segment. Emit
+the program as a table of straight-line variants, one for each number
+of buffers without and with the DOUTU, each starting on the 16 bytes
+that code addresses are given in, and point the state updates of all
+three stages at the variant for their arguments. The constants are
+shared by all variants, so the data segment and its patching stay as
+they are.
+
+Assert in the two all-cluster state updates that their programs use no
+temps, so that the next one to need them fails at the place that has to
+change.
+
+dEQP-VK.api.smoke.triangle goes from Fail to Pass on the GX6250 with
+this commit on top of af31a58a7f0e.
+
+Fixes: af31a58a7f0e ("pvr: convert descriptor program to pdsc")
+---
+ .../pdsc/programs/pdsc_descriptor.c           | 115 ++++++++++++------
+ .../pdsc/programs/pdsc_descriptor.h           |   6 +
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c  |  49 ++++----
+ .../vulkan/pvr_arch_query_compute.c           |   5 +-
+ src/imagination/vulkan/pvr_cmd_buffer.h       |   2 +
+ 5 files changed, 120 insertions(+), 57 deletions(-)
+
+diff --git a/src/imagination/pdsc/programs/pdsc_descriptor.c b/src/imagination/pdsc/programs/pdsc_descriptor.c
+index 8a9703d2538..4e691963a73 100644
+--- a/src/imagination/pdsc/programs/pdsc_descriptor.c
++++ b/src/imagination/pdsc/programs/pdsc_descriptor.c
+@@ -34,55 +34,103 @@ enum pvr_descriptor_patch_id {
+ #define PVR_DESCRIPTOR_PATCH_COUNT \
+    PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC1(PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
+ 
++/* Code addresses are given to the hardware in units of four instructions, so
++ * every variant of the program starts on such a boundary.
++ */
++#define PVR_DESCRIPTOR_VARIANT_ALIGN 4
++
++static unsigned pvr_descriptor_variant_instrs(unsigned buffers, bool sec_shader)
++{
++   /* With nothing to upload and no secondary shader the variant is a halt. */
++   return ALIGN_POT(MAX2(buffers + sec_shader, 1),
++                    PVR_DESCRIPTOR_VARIANT_ALIGN);
++}
++
++static unsigned
++pvr_descriptor_buffer_count(const struct pdsc_descriptor_arguments *args)
++{
++   unsigned buffers = 0;
++
++   while (buffers < PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS &&
++          args->buffer[buffers].addr)
++      buffers++;
++
++   return buffers;
++}
++
++/* The program is a table of straight-line variants, one for each number of
++ * buffers without and with the DOUTU for the secondary shader. They all use
++ * the same constants, and pdsc_descriptor_code_offset() gives the variant to
++ * run for a set of arguments.
++ *
++ * Picking the variant in the driver keeps the program free of temps, which a
++ * compare of the buffer addresses would need. The vertex stage runs it as a
++ * PDS state update on all clusters, and such an update cannot allocate temps
++ * on every core: on the GX6250, which has two clusters, the vertex tasks that
++ * follow then read garbage from their own temps, the vertex index among them.
++ */
+ pdsc_program *pdsc_descriptor_gen(void *mem_ctx, enum pdsc_feature features)
+ {
+    pdsc_program *p = pdsc_program_create(mem_ctx, features, "descriptor");
+ 
+-   ALLOC_TEMP64(p, zero64);
+-   pdsc_zero64(p, zero64);
++   for (unsigned buffers = 0; buffers <= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS;
++        buffers++) {
++      for (unsigned sec_shader = 0; sec_shader < 2; sec_shader++) {
++         unsigned instrs = 0;
++
++         for (unsigned i = 0; i < buffers; i++) {
++            pdsc_doutd(p,
++                       PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC0(i),
++                       PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC1(i),
++                       false,
++                       .mods.end = !sec_shader && i == (buffers - 1));
++            instrs++;
++         }
+ 
+-   for (unsigned i = 0; i < PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS; i++) {
+-      ALLOC_CONST64(p, addr, PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC0(i));
+-      pdsc_cmp(p, zero64, addr, .cop = PDSC_COP_EQ);
+-      pdsc_instr_t halt = pdsc_branch_push(p, PDSC_PRED_P0, true);
+-      {
+-         /* Skip doutu if src0 is zero/uninitialised. */
+-
+-         pdsc_instr_t cmp =
+-            pdsc_cmp(p,
+-                     zero64,
+-                     pdsc_ref_null() /* To be replaced after the doutu. */,
+-                     .cop = PDSC_COP_NE);
+-         /* P0 is true if doutu_src0 is non-zero. */
+-
+-         pdsc_instr_t not_p0 = pdsc_branch_push(p, PDSC_PRED_P0, true);
+-         {
+-            pdsc_instr_t doutu = pdsc_doutu(p,
+-                                            PVR_DESCRIPTOR_PATCH_ID_SEC_DOUTU,
+-                                            false,
+-                                            .mods.cc = true);
+-            pdsc_src_set(p, cmp, 1, pdsc_src_get(p, doutu, 0));
++         if (sec_shader) {
++            pdsc_doutu(p,
++                       PVR_DESCRIPTOR_PATCH_ID_SEC_DOUTU,
++                       false,
++                       .mods.end = true);
++            instrs++;
++         } else if (!buffers) {
++            pdsc_halt(p);
++            instrs++;
+          }
+-         pdsc_branch_pop(p, not_p0);
+ 
+-         pdsc_halt(p);
++         for (; instrs < pvr_descriptor_variant_instrs(buffers, sec_shader);
++              instrs++)
++            pdsc_nop(p);
+       }
+-      pdsc_branch_pop(p, halt);
+-
+-      pdsc_doutd(p,
+-                 PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC0(i),
+-                 PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC1(i),
+-                 false,
+-                 .mods.end = i == (PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS - 1));
+    }
+ 
+    return p;
+ }
+ 
++unsigned
++pdsc_descriptor_code_offset(const struct pdsc_descriptor_arguments *args)
++{
++   const unsigned buffers = pvr_descriptor_buffer_count(args);
++   const bool sec_shader = !!args->sec_shader_addr;
++   unsigned instrs = 0;
++
++   /* The same order as in pdsc_descriptor_gen(). */
++   for (unsigned b = 0; b < buffers; b++) {
++      instrs += pvr_descriptor_variant_instrs(b, false);
++      instrs += pvr_descriptor_variant_instrs(b, true);
++   }
++
++   if (sec_shader)
++      instrs += pvr_descriptor_variant_instrs(buffers, false);
++
++   return instrs * sizeof(uint32_t);
++}
++
+ void pdsc_patch_descriptor(pdsc_program *p,
+                            struct pdsc_descriptor_arguments *args,
+                            uint32_t *const_buffer)
+ {
++   const unsigned buffers = pvr_descriptor_buffer_count(args);
+    pdsc_patch patches[2 * PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS + 1] = {};
+    unsigned patch = 0;
+    for (unsigned i = 0; i < PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS; i++) {
+@@ -96,8 +144,7 @@ void pdsc_patch_descriptor(pdsc_program *p,
+ 
+       struct pdsc_doutd_src1 src1 = {
+          .ao = args->buffer[i].start,
+-         .last_issue = i == (PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS - 1) ||
+-                       !args->buffer[i + 1].addr,
++         .last_issue = (i + 1) == buffers,
+          .store_dest = PDSC_STORE_DEST_COMMON,
+          .bsize = args->buffer[i].count,
+       };
+diff --git a/src/imagination/pdsc/programs/pdsc_descriptor.h b/src/imagination/pdsc/programs/pdsc_descriptor.h
+index aaeb5cac1c9..d6d976a313c 100644
+--- a/src/imagination/pdsc/programs/pdsc_descriptor.h
++++ b/src/imagination/pdsc/programs/pdsc_descriptor.h
+@@ -31,4 +31,10 @@ void pdsc_patch_descriptor(pdsc_program *p,
+                            struct pdsc_descriptor_arguments *args,
+                            uint32_t *const_buffer);
+ 
++/* Offset in bytes, from the start of the program's code, of the code to run
++ * for these arguments.
++ */
++unsigned
++pdsc_descriptor_code_offset(const struct pdsc_descriptor_arguments *args);
++
+ #endif /* PDSC_DESCRIPTOR_H */
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 00d4efca3a4..65c53b0be8c 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -2329,8 +2329,6 @@ pvr_csb_gfx_build_view_index_ctrl_stream(struct pvr_device *const device,
+                                          struct pvr_bo **bo,
+                                          uint32_t *stride)
+ {
+-   unsigned temp_size =
+-      pdsc_program_temps_used(device->pdsc_precomp_programs.set_view_index);
+    unsigned data_size = DIV_ROUND_UP(
+       pdsc_program_data_size(device->pdsc_precomp_programs.set_view_index),
+       ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE);
+@@ -2353,7 +2351,10 @@ pvr_csb_gfx_build_view_index_ctrl_stream(struct pvr_device *const device,
+          state_update0.usc_target = ROGUE_VDMCTRL_USC_TARGET_ALL;
+          state_update0.usc_common_size = 0;
+          state_update0.usc_unified_size = 0;
+-         state_update0.pds_temp_size = temp_size;
++         /* A state update on all clusters cannot allocate PDS temps. */
++         assert(!pdsc_program_temps_used(
++            device->pdsc_precomp_programs.set_view_index));
++         state_update0.pds_temp_size = 0;
+          state_update0.pds_data_size = data_size;
+       }
+ 
+@@ -5704,7 +5705,8 @@ static VkResult pvr_setup_descriptor_mappings(
+    enum pvr_stage_allocation stage,
+    const struct pvr_stage_allocation_descriptor_state *descriptor_state,
+    const pvr_dev_addr_t *const num_worgroups_buff_addr,
+-   uint32_t *const descriptor_data_offset_out)
++   uint32_t *const descriptor_data_offset_out,
++   uint32_t *const descriptor_code_offset_out)
+ {
+    struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
+    const struct pvr_graphics_pipeline *const gfx_pipeline =
+@@ -6223,6 +6225,10 @@ static VkResult pvr_setup_descriptor_mappings(
+       pds_upload.pvr_bo->dev_addr.addr -
+       cmd_buffer->device->heaps.pds_heap->base_addr.addr;
+ 
++   *descriptor_code_offset_out =
++      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset +
++      pdsc_descriptor_code_offset(&args);
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -6273,16 +6279,13 @@ static void pvr_compute_update_shared(struct pvr_cmd_buffer *cmd_buffer,
+       DIV_ROUND_UP(pdsc_program_temps_used(
+                       cmd_buffer->device->pdsc_precomp_programs.descriptor),
+                    ROGUE_CDMCTRL_KERNEL0_PDS_TEMP_SIZE_UNIT_SIZE);
+-   info.pds_code_offset =
+-      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset;
++   info.pds_code_offset = state->pds_compute_descriptor_code_offset;
+ 
+    info.pds_data_offset = state->pds_compute_descriptor_data_offset;
+    info.pds_data_size =
+       DIV_ROUND_UP(pdsc_program_data_size(
+                       cmd_buffer->device->pdsc_precomp_programs.descriptor),
+                    ROGUE_CDMCTRL_KERNEL0_PDS_DATA_SIZE_UNIT_SIZE);
+-   info.pds_code_offset =
+-      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset;
+ 
+    /* We don't need to pad the workgroup size. */
+ 
+@@ -6664,7 +6667,8 @@ static void pvr_cmd_dispatch(
+          PVR_STAGE_ALLOCATION_COMPUTE,
+          &compute_pipeline->descriptor_state,
+          NULL,
+-         &state->pds_compute_descriptor_data_offset);
++         &state->pds_compute_descriptor_data_offset,
++         &state->pds_compute_descriptor_code_offset);
+       if (result != VK_SUCCESS)
+          goto end_cmd_dispatch;
+    }
+@@ -6758,7 +6762,8 @@ static uint32_t pvr_calc_shared_regs_count(
+ static void
+ pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
+                          struct pvr_sub_cmd_gfx *const sub_cmd,
+-                         const uint32_t pds_vertex_descriptor_data_offset)
++                         const uint32_t pds_vertex_descriptor_data_offset,
++                         const uint32_t pds_vertex_descriptor_code_offset)
+ {
+    const struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
+    const pco_data *const vs_data = &state->gfx_pipeline->vs_data;
+@@ -6778,10 +6783,10 @@ pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
+                          cmd_buffer->device->pdsc_precomp_programs.descriptor),
+                       ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE);
+ 
+-      state0.pds_temp_size =
+-         DIV_ROUND_UP(pdsc_program_temps_used(
+-                         cmd_buffer->device->pdsc_precomp_programs.descriptor),
+-                      ROGUE_VDMCTRL_PDS_STATE0_PDS_TEMP_SIZE_UNIT_SIZE);
++      /* A state update on all clusters cannot allocate PDS temps. */
++      assert(!pdsc_program_temps_used(
++         cmd_buffer->device->pdsc_precomp_programs.descriptor));
++      state0.pds_temp_size = 0;
+    }
+ 
+    pvr_csb_emit (csb, VDMCTRL_PDS_STATE1, state1) {
+@@ -6795,8 +6800,7 @@ pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
+    }
+ 
+    pvr_csb_emit (csb, VDMCTRL_PDS_STATE2, state2) {
+-      state2.pds_code_addr = PVR_DEV_ADDR(
+-         cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset);
++      state2.pds_code_addr = PVR_DEV_ADDR(pds_vertex_descriptor_code_offset);
+    }
+ 
+    pvr_csb_clear_relocation_mark(csb);
+@@ -7696,8 +7700,7 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
+    pvr_csb_pack (&ppp_state->pds.texture_uniform_code_base,
+                  TA_STATE_PDS_TEXUNICODEBASE,
+                  tex_base) {
+-      tex_base.addr = PVR_DEV_ADDR(
+-         cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset);
++      tex_base.addr = PVR_DEV_ADDR(state->pds_fragment_descriptor_code_offset);
+    }
+ 
+    pvr_csb_pack (&ppp_state->pds.size_info1, TA_STATE_PDS_SIZEINFO1, info1) {
+@@ -8788,7 +8791,8 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+          PVR_STAGE_ALLOCATION_FRAGMENT,
+          &state->gfx_pipeline->shader_state.fragment.descriptor_state,
+          NULL,
+-         &state->pds_fragment_descriptor_data_offset);
++         &state->pds_fragment_descriptor_data_offset,
++         &state->pds_fragment_descriptor_code_offset);
+       if (result != VK_SUCCESS) {
+          mesa_loge("Could not setup fragment descriptor mappings.");
+          return result;
+@@ -8797,13 +8801,15 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+ 
+    if (state->dirty.vertex_descriptors) {
+       uint32_t pds_vertex_descriptor_data_offset;
++      uint32_t pds_vertex_descriptor_code_offset;
+ 
+       result = pvr_setup_descriptor_mappings(
+          cmd_buffer,
+          PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY,
+          &state->gfx_pipeline->shader_state.vertex.descriptor_state,
+          NULL,
+-         &pds_vertex_descriptor_data_offset);
++         &pds_vertex_descriptor_data_offset,
++         &pds_vertex_descriptor_code_offset);
+       if (result != VK_SUCCESS) {
+          mesa_loge("Could not setup vertex descriptor mappings.");
+          return result;
+@@ -8811,7 +8817,8 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
+ 
+       pvr_emit_dirty_pds_state(cmd_buffer,
+                                sub_cmd,
+-                               pds_vertex_descriptor_data_offset);
++                               pds_vertex_descriptor_data_offset,
++                               pds_vertex_descriptor_code_offset);
+    }
+ 
+    pvr_emit_dirty_ppp_state(cmd_buffer, sub_cmd);
+diff --git a/src/imagination/vulkan/pvr_arch_query_compute.c b/src/imagination/vulkan/pvr_arch_query_compute.c
+index 61f4b265eb0..ba3190e6a0f 100644
+--- a/src/imagination/vulkan/pvr_arch_query_compute.c
++++ b/src/imagination/vulkan/pvr_arch_query_compute.c
+@@ -142,6 +142,9 @@ static VkResult pvr_write_compute_query_pds_data_section(
+    pipeline->pds_shared_update_data_offset =
+       pvr_bo->dev_addr.addr -
+       cmd_buffer->device->heaps.pds_heap->base_addr.addr;
++   pipeline->pds_shared_update_code_offset =
++      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset +
++      pdsc_descriptor_code_offset(&args);
+ 
+    return VK_SUCCESS;
+ }
+@@ -281,8 +284,6 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
+       device->pdsc_precomp_programs.compute_shader_code.code_offset;
+    pipeline.pds_data_offset = query_prog->pds_prim_code.data_offset;
+ 
+-   pipeline.pds_shared_update_code_offset =
+-      device->pdsc_precomp_programs.descriptor_code.code_offset;
+    pipeline.pds_data_size_dw = query_prog->primary_data_size_dw;
+    pipeline.pds_temps_used = query_prog->primary_num_temps;
+ 
+diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
+index d6320afabb2..67258919dbc 100644
+--- a/src/imagination/vulkan/pvr_cmd_buffer.h
++++ b/src/imagination/vulkan/pvr_cmd_buffer.h
+@@ -558,7 +558,9 @@ struct pvr_cmd_buffer_state {
+    uint32_t pds_vertex_attrib_offset;
+ 
+    uint32_t pds_fragment_descriptor_data_offset;
++   uint32_t pds_fragment_descriptor_code_offset;
+    uint32_t pds_compute_descriptor_data_offset;
++   uint32_t pds_compute_descriptor_code_offset;
+ };
+ 
+ /* Do not change this. This is the format used for the depth_bias_array
