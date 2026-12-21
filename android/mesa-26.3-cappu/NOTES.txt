@@ -1,13 +1,13 @@
 Mesa 26.3.1 for the Mi Pad 3: the patch series
 ==============================================
 
-Fourteen commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
+Sixteen commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
 bring-up patch; the build recipe is ../mesa-26.3-BUILD-NOTES.txt. Each patch carries its
 own description. This file is about what they were for and what was measured on the
 tablet. The same commits are a branch of a Mesa fork: github.com/t-chamb/mesa, branch
 cappu-26.3.
 
-0001 to 0007 are in the Android build. 0008 to 0014 were written and measured under
+0001 to 0007 are in the Android build. 0008 to 0016 were written and measured under
 Ubuntu 26.04 on the same tablet; Android's Mesa libraries have not been rebuilt with them.
 
 Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
@@ -142,7 +142,7 @@ What the hardware does, as measured on the GX6250:
     fragments that fail the depth test too. Feedback therefore cannot stand in for early
     fragment tests, which is why 0011 uses the transparent object.
 
-Results, stock 26.3.1 with 0001 to 0007 against all fourteen:
+Results, stock 26.3.1 with 0001 to 0007 against the first fourteen:
   Full-screen textured quads drawn back to front, 1536x2048 off screen, ms per frame:
     1 / 2 / 4 opaque layers          21.9 / 39.4 / 75.5   ->   20.5 / 20.9 / 20.8
     1 blended layer under 1 opaque          39.4          ->          22.3
@@ -207,11 +207,88 @@ before the regression. Textured layers are faster on main than on 26.3.1 (16.0 a
 Phosh with a full-screen GLES client runs at 15.0 frames per second on main with all ten
 commits and at 15.1 with the 26.3.1 package, measured one after the other.
 
+Uniforms read from memory in every fragment (2026-12-21): 0015, 0016
+--------------------------------------------------------------------
+
+With 0008 to 0014 Phosh still ran a full-screen es2gears at 15 frames per second, at
+display scale 1 as at scale 2. The GPU scheduler's trace events gave phoc's fragment job
+47 ms per frame; mutter's, for the same client in a GNOME session, takes 10.7 ms. A
+GALLIUM_TRACE of phoc shows what it draws for every client frame, back to front and
+without scissor: a rectangle over the whole output in one colour (wlroots' quad shader,
+"uniform vec4 color", blending off), the wallpaper (1536x2048, blended), the client, the
+top panel and the home bar (blended). Replayed off screen, the frame takes 54 ms, and the
+rectangle alone takes 45.7 of them, against 7.6 ms for the same rectangle with the
+colour written into the shader. (The wallpaper is blended, so the rectangle under it has
+to be shaded.)
+
+The compiler turned every load from a uniform buffer into a memory load that each
+fragment issues and waits for. zink passes GL uniforms as a uniform buffer, loads them
+one float at a time, and turns on robust buffer access and null descriptors, so each of
+the four floats of the colour got a bounds check and a memory load of its own. Push
+constants and inline uniform blocks did not have the problem: the driver copies those to
+the shared registers once per draw.
+
+  0015  a compiler pass that picks the parts of uniform buffers a shader loads with
+        constant offsets and turns those loads into reads of shared registers. Up to
+        four buffers per shader, 128 registers between them; what does not fit stays a
+        memory load.
+  0016  the driver side: the PDS descriptor program copies zeroes to the registers of a
+        range and then the part of the range that is inside the descriptor's range, so a
+        load from outside of it, or from a null descriptor, reads zero. The address and
+        the size of the copy are written when the draw is recorded.
+
+Results, all sixteen against the first fourteen (1536x2048 off screen, ms per frame of
+one full-screen draw with blending off):
+    constant colour                                 7.6   ->    7.6
+    constant colour with one uniform float in it   14.2   ->    8.0
+    uniform vec4 colour                            45.7   ->    7.8
+    texture                                        20.8   ->   20.8
+    texture * uniform float                        21.8   ->   20.8
+    phoc's frame around one maximized client       54.2   ->   24.0
+  Phosh with a full-screen es2gears: 15.0 -> 28.3 frames per second with the installed
+  package (mesa-cappu 26.3.1+cappu16), phoc's fragment job 46.9 -> 18.4 ms. That is two
+  refreshes per frame; one needs the frame under 16.6 ms.
+  dEQP-VK, 29632 cases (ubo, robustness.buffer_access, glsl, the uniform buffer cases of
+  binding_model, push_descriptor and others): 14258 pass, 37 fail, 15337 not supported
+  before and after, the same result for every case, with assertions on. The 53
+  off-screen GLES outputs are identical. A GLES shader that reads sixteen uniform floats
+  gets, with the range of the buffer cut short in a test build, the floats inside the
+  range and zeroes for the others.
+  The first version of 0015 loaded whole vectors. nir_opt_shrink_vectors drops unused
+  leading components of a load_uniform and adds their size in bytes to its offset, which
+  is in registers here: two matrix tests of the 29632 caught it. The loads are scalar now.
+
+Known difference: a uniform buffer descriptor that a shader uses statically is read at
+every draw, also when the load would never have been executed. An application that
+leaves such a descriptor unwritten is invalid, but used to get away with it.
+
+On Mesa's main branch 0015 applies as it is. 0016 is a different and much shorter patch
+there: main's descriptor program takes its buffers as arguments when the draw is
+recorded, so the two copies per range are two more buffers and the PDS generator is not
+involved. On main (a9441627c9a) with the three GX6250 fixes, without and with the two
+commits, medians of three runs:
+
+    constant colour                                16.8   ->   17.6  ms
+    constant colour with one uniform float in it   18.9   ->   17.3
+    uniform vec4 colour                            49.2   ->   17.7
+    texture                                        23.8   ->   23.1
+    texture * uniform float                        26.1   ->   23.7
+    phoc's frame around one maximized client       64.7   ->   47.6
+
+(Nothing is opaque there without 0008 to 0014, hence the 17 ms for a solid fill. With
+those seven under both sides the uniform colour goes from 49.0 to 9.7 ms and the frame
+from 53.9 to 21.6.) The 53 outputs are identical. The 29632 dEQP cases are not stable
+on main on this tablet: 25 glsl.builtin.precision cases and 4 descriptor_update cases
+pass in some runs and fail in others, with or without the two commits (17 cases differ
+between two runs of the same driver). The other 29603 gave the same result in all six
+runs, three without and three with.
+
 Open:
-  - Nothing of 0008 to 0014 has been sent upstream, and neither have the zink bug and
+  - Nothing of 0008 to 0016 has been sent upstream, and neither have the zink bug and
     the three GX6250 fixes for main.
   - The fragment metadata is uploaded again when the blend constants, the front face or
     the colour write enables change, but not when only a dynamic sample mask, alpha to
     coverage or sample count does. That was so before the series and is left alone.
   - A textured full-screen layer takes 20 ms where a solid one takes 6.4 ms. Not looked
-    into.
+    into. It is what keeps Phosh at two refreshes per frame; mutter's whole frame for the
+    same client is 10.7 ms and that has not been explained either.

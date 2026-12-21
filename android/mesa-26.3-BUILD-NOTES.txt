@@ -84,8 +84,9 @@ whose recipe is in mesa-BUILD-NOTES.txt; the build directories are separate, so 
    plane offsets of YUV dma-bufs and the checks around them (video in the GPU stack was
    green and magenta); 0007 writes shader stores through on the GX6250 (write-back
    stores lose data there). NOTES.txt in that directory has what each was for and what
-   was measured. Seven more followed on 2026-12-21 (0008 to 0014, opaque draws in the
-   PowerVR driver; measured under Ubuntu, not yet in the Android build).
+   was measured. Nine more followed on 2026-12-21 (0008 to 0014, opaque draws in the
+   PowerVR driver; 0015 and 0016, uniform buffer loads from shared registers; measured
+   under Ubuntu, not yet in the Android build).
    Build as in 2 (ninja rebuilds what changed), then copy the four libraries to
    out-android/ and to device/xiaomi/cappu_ml/mesa-prebuilt/lib64/ under their installed
    names. For the PowerVR driver alone the target is

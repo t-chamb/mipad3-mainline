@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 12:19:10 -0600
+Subject: [PATCH 16/16] pvr: preload uniform buffer ranges into shared
+ registers
+
+Mark plain uniform buffer bindings with a single descriptor as
+preloadable, give the ranges the compiler picks shared registers, and
+have the PDS descriptor program copy them in ahead of the shader.
+
+Each range takes two DOUTDs. The first copies zeroes from the device's
+zero page to its registers. The second copies the range from the buffer
+and gets both its address and its control word at draw time, when the
+descriptor is known: the copy is cut to the DWORDs that are inside the
+descriptor's range, and for a null descriptor, or one whose range ends
+ahead of the preloaded one, it copies zeroes again. A load from outside
+of the descriptor's range therefore returns zero, as robust buffer
+access asks for, and so does a load from a null descriptor. This uses
+the UBO buffer types and const map entries that the PDS code still
+carried from the time before the descriptor rework; the entry now
+holds what is needed to patch the control word.
+
+The descriptor is read when the draw or dispatch is recorded. That is
+enough: the driver has no update-after-bind for uniform buffers, so a
+set cannot change while it is bound, and push descriptors are
+instantiated before the mappings are set up. Dynamic uniform buffers
+and arrays of buffers are left alone.
+
+One difference in behaviour is left: a uniform buffer descriptor that a
+shader uses statically is now read for every draw, where before its
+buffer was only accessed if a load was executed. An application that
+leaves such a descriptor unwritten, which is invalid, could get away
+with it before.
+
+zink passes GL uniforms as a uniform buffer, so every GLES shader with
+uniforms is affected. On a GX6250 (MT8176) with zink, 1536x2048, ms per
+frame for one full-screen draw before and after:
+
+  constant colour                                   7.6     7.6
+  constant colour with one uniform float in it     14.2     8.0
+  uniform vec4 colour                              45.7     7.8
+  texture                                          20.8    20.8
+  texture * uniform float                          21.8    20.8
+
+The frame the wlroots GLES2 renderer draws for Phosh around one
+maximized client (a uniform colour rectangle, a blended wallpaper, the
+client and two blended panels) goes from 54.2 to 24.0 ms, and Phosh
+with a full-screen GLES client from 15.0 to 28.3 frames per second.
+
+29632 dEQP-VK cases (ubo, robustness.buffer_access, glsl, the uniform
+buffer cases of binding_model, push_descriptor and others) give 14258
+passes, 37 failures and 15337 not supported before and after, with the
+same result for each case, in a build with assertions. 53 off-screen
+GLES scenes are identical byte for byte. With the range of the buffer
+cut short, a GLES shader that reads sixteen uniform floats gets the
+ones inside the range and zeroes for the rest.
+---
+ src/imagination/vulkan/pds/pvr_pds.h          | 20 ++++-
+ src/imagination/vulkan/pds/pvr_pipeline_pds.c | 90 +++++++++++++++----
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c  | 73 +++++++++++++++
+ src/imagination/vulkan/pvr_arch_pipeline.c    | 40 +++++++++
+ 4 files changed, 201 insertions(+), 22 deletions(-)
+
+diff --git a/src/imagination/vulkan/pds/pvr_pds.h b/src/imagination/vulkan/pds/pvr_pds.h
+index fe133bc..0021f22 100644
+--- a/src/imagination/vulkan/pds/pvr_pds.h
++++ b/src/imagination/vulkan/pds/pvr_pds.h
+@@ -1107,23 +1107,35 @@ struct pvr_const_map_entry_descriptor_set {
+    uint32_t offset_in_dwords;
+ } PVR_PACKED;
+ 
++/* A range of a uniform buffer that is copied to the common store
++ * (PVR_BUFFER_TYPE_UBO). The address and the size of the copy are only known
++ * when the descriptor is: the part of the range that lies outside of the
++ * descriptor's range is not copied, so the control word of the DOUTD is
++ * written together with the address instead of as a literal. An entry of this
++ * type directly follows the zeroing entry for the same registers.
++ */
+ struct pvr_const_map_entry_constant_buffer {
+    uint8_t type;
+    uint8_t const_offset;
+ 
+-   uint16_t buffer_id;
++   /* Offset of the DOUTD control word, and the word without its size. */
++   uint8_t control_const_offset;
++   uint32_t control;
++
+    uint16_t desc_set;
+    uint16_t binding;
+-   uint32_t offset;
++   uint32_t offset; /* In dwords. */
+    uint32_t size_in_dwords;
+ } PVR_PACKED;
+ 
++/* Zeroes copied to the registers of a uniform buffer range
++ * (PVR_BUFFER_TYPE_UBO_ZEROING) ahead of the range itself: what a load from
++ * outside of the descriptor's range, or from a null descriptor, returns.
++ */
+ struct pvr_const_map_entry_constant_buffer_zeroing {
+    uint8_t type;
+    uint8_t const_offset;
+ 
+-   uint16_t buffer_id;
+-   uint32_t offset;
+    uint32_t size_in_dwords;
+ } PVR_PACKED;
+ 
+diff --git a/src/imagination/vulkan/pds/pvr_pipeline_pds.c b/src/imagination/vulkan/pds/pvr_pipeline_pds.c
+index 0b58cba..4932b8f 100644
+--- a/src/imagination/vulkan/pds/pvr_pipeline_pds.c
++++ b/src/imagination/vulkan/pds/pvr_pipeline_pds.c
+@@ -175,6 +175,24 @@ static ALWAYS_INLINE uint32_t pvr_pds_encode_doutu(uint32_t cc,
+                                    PVR_ROGUE_PDSINST_DSTDOUT_DOUTU);
+ }
+ 
++static uint32_t pvr_burst_control(bool last_dma,
++                                  unsigned int dma_size_in_dwords,
++                                  unsigned int destination,
++                                  unsigned int store)
++{
++   uint32_t control;
++
++   control = dma_size_in_dwords
++             << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_BSIZE_SHIFT;
++   control |= destination << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_AO_SHIFT;
++   control |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_CMODE_CACHED | store;
++
++   if (last_dma)
++      control |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_LAST_EN;
++
++   return control;
++}
++
+ static uint32_t
+ pvr_encode_burst(struct pvr_pds_const_map_entry_write_state *entry_write_state,
+                  bool last_dma,
+@@ -188,15 +206,8 @@ pvr_encode_burst(struct pvr_pds_const_map_entry_write_state *entry_write_state,
+    uint32_t literal_value;
+ 
+    /* Encode literal value. */
+-   literal_value = dma_size_in_dwords
+-                   << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_BSIZE_SHIFT;
+-   literal_value |= destination
+-                    << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_AO_SHIFT;
+-   literal_value |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_CMODE_CACHED |
+-                    store;
+-
+-   if (last_dma)
+-      literal_value |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_LAST_EN;
++   literal_value =
++      pvr_burst_control(last_dma, dma_size_in_dwords, destination, store);
+ 
+    /* Create const map entry. */
+    struct pvr_const_map_entry_literal32 *literal_entry;
+@@ -1650,19 +1661,62 @@ void pvr_pds_generate_descriptor_upload_program(
+          special_buffer_entry->buffer_index = compile_time_buffer_index++;
+          break;
+       }
++      case PVR_BUFFER_TYPE_UBO_ZEROING: {
++         struct pvr_const_map_entry_constant_buffer_zeroing *zeroing_entry;
++
++         zeroing_entry =
++            pvr_prepare_next_pds_const_map_entry(&entry_write_state,
++                                                 sizeof(*zeroing_entry));
++         zeroing_entry->type =
++            PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER_ZEROING;
++         zeroing_entry->size_in_dwords = buffer->size_in_dwords;
++         break;
++      }
++      case PVR_BUFFER_TYPE_UBO: {
++         struct pvr_const_map_entry_constant_buffer *constant_buffer_entry;
++
++         constant_buffer_entry =
++            pvr_prepare_next_pds_const_map_entry(&entry_write_state,
++                                                 sizeof(*constant_buffer_entry));
++         constant_buffer_entry->type =
++            PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER;
++         constant_buffer_entry->control_const_offset = next_const32;
++         constant_buffer_entry->control = pvr_burst_control(
++            last_dma,
++            0,
++            buffer->destination,
++            PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_COMMON_STORE);
++         constant_buffer_entry->desc_set = buffer->desc_set;
++         constant_buffer_entry->binding = buffer->binding;
++         constant_buffer_entry->offset = buffer->source_offset;
++         constant_buffer_entry->size_in_dwords = buffer->size_in_dwords;
++         break;
++      }
+       }
+ 
+       entry_write_state.entry->const_offset = next_const64 * 2;
+ 
+-      PVR_PDS_MODE_TOGGLE(code_section,
+-                          instruction,
+-                          pvr_encode_burst_cs(&entry_write_state,
+-                                              last_dma,
+-                                              halt,
+-                                              next_const32,
+-                                              next_const64,
+-                                              buffer->size_in_dwords,
+-                                              buffer->destination));
++      if (buffer->type == PVR_BUFFER_TYPE_UBO) {
++         /* The control word comes with the address, not as a literal. */
++         PVR_PDS_MODE_TOGGLE(
++            code_section,
++            instruction,
++            pvr_pds_inst_encode_dout(0,
++                                     halt,
++                                     R32_C(next_const32),
++                                     R64_C(next_const64),
++                                     PVR_ROGUE_PDSINST_DSTDOUT_DOUTD));
++      } else {
++         PVR_PDS_MODE_TOGGLE(code_section,
++                             instruction,
++                             pvr_encode_burst_cs(&entry_write_state,
++                                                 last_dma,
++                                                 halt,
++                                                 next_const32,
++                                                 next_const64,
++                                                 buffer->size_in_dwords,
++                                                 buffer->destination));
++      }
+ 
+       next_const64++;
+       next_const32++;
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 05369f8..a75e6d6 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -5885,6 +5885,79 @@ static VkResult pvr_setup_descriptor_mappings(
+          break;
+       }
+ 
++      case PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER_ZEROING: {
++         const struct pvr_const_map_entry_constant_buffer_zeroing
++            *zeroing_entry =
++               (struct pvr_const_map_entry_constant_buffer_zeroing *)entries;
++         const struct pvr_bo *zero_bo = device->null_state.zero_bo;
++
++         assert(PVR_DW_TO_BYTES(zeroing_entry->size_in_dwords) <=
++                zero_bo->vma->size);
++
++         PVR_WRITE(qword_buffer,
++                   zero_bo->vma->dev_addr.addr,
++                   zeroing_entry->const_offset,
++                   pds_info->data_size_in_dwords);
++
++         entries += sizeof(*zeroing_entry);
++         break;
++      }
++
++      case PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER: {
++         const struct pvr_const_map_entry_constant_buffer *ubo_entry =
++            (struct pvr_const_map_entry_constant_buffer *)entries;
++         const uint32_t offset = PVR_DW_TO_BYTES(ubo_entry->offset);
++         const struct pvr_descriptor_set_layout_binding *layout_binding;
++         const struct pvr_descriptor_set *descriptor_set;
++         struct pvr_buffer_descriptor buffer_desc;
++         uint32_t size_in_dwords = 0;
++         pvr_dev_addr_t addr;
++
++         assert(ubo_entry->desc_set < PVR_MAX_DESCRIPTOR_SETS);
++
++         descriptor_set = desc_state->sets[ubo_entry->desc_set];
++         assert(descriptor_set);
++
++         assert(ubo_entry->binding < descriptor_set->layout->binding_count);
++         layout_binding = &descriptor_set->layout->bindings[ubo_entry->binding];
++         assert(layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
++
++         memcpy(&buffer_desc,
++                (const uint8_t *)descriptor_set->mapping + layout_binding->offset,
++                sizeof(buffer_desc));
++
++         /* The dwords of the range that are inside the descriptor's range;
++          * none for a null descriptor.
++          */
++         if (buffer_desc.addr && buffer_desc.size > offset) {
++            size_in_dwords = MIN2((buffer_desc.size - offset) / sizeof(uint32_t),
++                                  ubo_entry->size_in_dwords);
++         }
++
++         if (size_in_dwords) {
++            addr = PVR_DEV_ADDR(buffer_desc.addr + offset);
++         } else {
++            /* A copy cannot be empty: zeroes once more. */
++            addr = device->null_state.zero_bo->vma->dev_addr;
++            size_in_dwords = ubo_entry->size_in_dwords;
++         }
++
++         PVR_WRITE(qword_buffer,
++                   addr.addr,
++                   ubo_entry->const_offset,
++                   pds_info->data_size_in_dwords);
++
++         PVR_WRITE(dword_buffer,
++                   ubo_entry->control |
++                      (size_in_dwords
++                       << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_BSIZE_SHIFT),
++                   ubo_entry->control_const_offset,
++                   pds_info->data_size_in_dwords);
++
++         entries += sizeof(*ubo_entry);
++         break;
++      }
++
+       case PVR_PDS_CONST_MAP_ENTRY_TYPE_DESCRIPTOR_SET: {
+          const struct pvr_const_map_entry_descriptor_set *desc_set_entry =
+             (struct pvr_const_map_entry_descriptor_set *)entries;
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index acf6a70..4607ecb 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -544,6 +544,28 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
+       };
+    }
+ 
++   /* Each preloaded uniform buffer range is copied on top of zeroes: only
++    * the part of it that is inside the descriptor's range gets copied.
++    */
++   for (unsigned u = 0; u < data->common.ubo_preload_count; ++u) {
++      const pco_ubo_preload *preload = &data->common.ubo_preloads[u];
++
++      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
++         .type = PVR_BUFFER_TYPE_UBO_ZEROING,
++         .size_in_dwords = preload->range.count,
++         .destination = preload->range.start,
++      };
++
++      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
++         .type = PVR_BUFFER_TYPE_UBO,
++         .size_in_dwords = preload->range.count,
++         .destination = preload->range.start,
++         .desc_set = preload->desc_set,
++         .binding = preload->binding,
++         .source_offset = preload->offset,
++      };
++   }
++
+    if (stage == MESA_SHADER_FRAGMENT && data->fs.blend_consts.count > 0) {
+       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+          .type = PVR_BUFFER_TYPE_BLEND_CONSTS,
+@@ -627,6 +649,8 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
+       };
+    }
+ 
++   assert(program.buffer_count <= ARRAY_SIZE(program.buffers));
++
+    pds_info->entries_size_in_bytes = const_entries_size_in_bytes;
+ 
+    pvr_pds_generate_descriptor_upload_program(&program, NULL, pds_info);
+@@ -2543,6 +2567,15 @@ static void pvr_init_descriptors(pco_data *data,
+ 
+          binding_data->is_inline_ubo = layout_binding->type ==
+                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
++
++         /* The address and range of such a buffer are in the descriptor set
++          * when a draw or dispatch is recorded and stay as they are: uniform
++          * buffers cannot be updated after they have been bound. Dynamic
++          * uniform buffers and arrays are left as they are.
++          */
++         binding_data->ubo_preloadable =
++            layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
++            layout_binding->descriptor_count == 1;
+       }
+    }
+ }
+@@ -2676,6 +2709,13 @@ static void pvr_setup_descriptors(pco_data *data,
+       data->common.shareds += count;
+    }
+ 
++   for (unsigned u = 0; u < data->common.ubo_preload_count; ++u) {
++      pco_range *range = &data->common.ubo_preloads[u].range;
++
++      range->start = data->common.shareds;
++      data->common.shareds += range->count;
++   }
++
+    if (data->common.uses.point_sampler) {
+       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+       data->common.point_sampler = (pco_range){

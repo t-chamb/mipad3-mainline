@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Mon, 21 Dec 2026 12:19:10 -0600
+Subject: [PATCH 15/16] pco: add a pass that has uniform buffer ranges
+ preloaded
+
+A load from a uniform buffer is compiled to a memory load that every
+instance of the shader issues and then waits for. In a fragment shader
+that is one round trip to memory per pixel for each load, for values
+that are the same for the whole draw. Only push constants and inline
+uniform blocks avoid it: the driver copies those to shared registers
+ahead of the shader.
+
+Add pco_nir_preload_ubos, which does the same for the parts of uniform
+buffers that are loaded with constant offsets. For each buffer that the
+driver marks as preloadable in its binding data, the pass records a
+range that starts at the lowest offset the shader loads from, and turns
+the 32-bit loads inside the range into load_uniform, which reads the
+shared registers that the driver assigns to the range. Up to four
+buffers per shader get a range and the ranges share 128 registers:
+shared registers are a limited resource, and the more of them a
+fragment shader uses, the fewer tiles the hardware works on at a time.
+Everything else stays a memory load: loads beyond the ranges, loads
+with offsets that are not constant, and all loads of a compute shader
+that uses shared memory, which is sized against the whole store.
+
+The pass runs ahead of the robust buffer access and null descriptor
+lowerings. The driver is to fill the registers with what a load may
+return when it is out of range or its descriptor is null, so the
+rewritten loads get neither a bounds check nor a descriptor check. The
+offsets nir_lower_explicit_io builds from constant array indices are
+folded first, and dead code is removed afterwards so that a descriptor
+set which is left without loads is not counted as used.
+
+The loads are emitted one register at a time, like the push constant
+loads: nir_opt_shrink_vectors takes the offset of a load_uniform to be
+in bytes when it drops leading components, and these are in DWORDs.
+
+No driver marks a binding yet, so nothing changes.
+---
+ src/imagination/pco/pco_data.h      |  31 +++
+ src/imagination/pco/pco_internal.h  |   1 +
+ src/imagination/pco/pco_nir.c       |  15 ++
+ src/imagination/pco/pco_nir_vk.c    | 284 ++++++++++++++++++++++++++++
+ src/imagination/pco/pco_trans_nir.c |  16 ++
+ 5 files changed, 347 insertions(+)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 9a4bf75..9a3ca35 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -184,6 +184,13 @@ typedef struct _pco_binding_data {
+ 
+    /** Whether the descriptor binding is an inline uniform block. */
+    bool is_inline_ubo;
++
++   /**
++    * Whether the descriptor binding is a single uniform buffer whose address
++    * and range are known when a draw or dispatch is recorded, so that parts of
++    * it can be preloaded into shared registers.
++    */
++   bool ubo_preloadable;
+ } pco_binding_data;
+ 
+ /** PCO descriptor set data. */
+@@ -197,6 +204,26 @@ typedef struct _pco_descriptor_set_data {
+    bool used; /** Whether the descriptor set is used by the shader. */
+ } pco_descriptor_set_data;
+ 
++/** Maximum number of preloaded uniform buffer ranges per shader. */
++#define PCO_MAX_UBO_PRELOADS 4U
++
++/** Maximum size of all preloaded uniform buffer ranges of a shader in DWORDs. */
++#define PCO_MAX_UBO_PRELOAD_DWORDS 128U
++
++/**
++ * PCO preloaded uniform buffer range.
++ *
++ * A range of a uniform buffer that is loaded into shared registers before the
++ * shader runs. Loads from it with constant offsets read the registers and need
++ * no memory access per instance.
++ */
++typedef struct _pco_ubo_preload {
++   unsigned desc_set; /** Descriptor set of the uniform buffer. */
++   unsigned binding; /** Descriptor binding of the uniform buffer. */
++   unsigned offset; /** First DWORD of the uniform buffer in the range. */
++   pco_range range; /** Shared registers the range is loaded into. */
++} pco_ubo_preload;
++
+ /** PCO push constant data. */
+ typedef struct _pco_push_const_data {
+    pco_range range; /** Push constant range. */
+@@ -215,6 +242,10 @@ typedef struct _pco_common_data {
+    /** Push constant data. */
+    pco_push_const_data push_consts;
+ 
++   /** Preloaded uniform buffer ranges. */
++   unsigned ubo_preload_count;
++   pco_ubo_preload ubo_preloads[PCO_MAX_UBO_PRELOADS];
++
+    pco_range point_sampler;
+    pco_range ia_sampler;
+ 
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 6cd6559..0060159 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1837,6 +1837,7 @@ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
+ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_point_size(nir_shader *shader);
+ bool pco_nir_point_size_xfb(nir_shader *shader);
++bool pco_nir_preload_ubos(nir_shader *shader, pco_data *data);
+ bool pco_nir_prop_access(nir_shader *shader);
+ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
+ bool pco_opt(pco_shader *shader);
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 14c8224..535d4c8 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -985,6 +985,21 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+             NULL,
+             NULL);
+ 
++   /* Ahead of the robustness and null descriptor lowerings, which preloaded
++    * loads do not need. The offsets that nir_lower_explicit_io built from
++    * constant array indices have to be folded for the pass to see them.
++    */
++   NIR_PASS(_, nir, nir_opt_constant_folding);
++
++   bool preloaded = false;
++   NIR_PASS(preloaded, nir, pco_nir_preload_ubos, data);
++
++   /* A descriptor set that is left without loads must not look used to
++    * pco_nir_lower_vk: used sets are themselves copied to shared registers.
++    */
++   if (preloaded)
++      NIR_PASS(_, nir, nir_opt_dce);
++
+    if (data->common.robust_buffer_access) {
+       NIR_PASS(_,
+                nir,
+diff --git a/src/imagination/pco/pco_nir_vk.c b/src/imagination/pco/pco_nir_vk.c
+index bb071fb..b212aff 100644
+--- a/src/imagination/pco/pco_nir_vk.c
++++ b/src/imagination/pco/pco_nir_vk.c
+@@ -341,3 +341,287 @@ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data)
+ 
+    return progress;
+ }
++
++/** State of the uniform buffer preload pass. */
++struct preload_ubos_state {
++   pco_common_data *common;
++
++   enum {
++      PRELOAD_UBOS_FIND, /** Find the buffers and where their ranges start. */
++      PRELOAD_UBOS_SIZE, /** Find where the ranges end. */
++      PRELOAD_UBOS_REWRITE, /** Rewrite the loads from the ranges. */
++   } step;
++
++   /** One past the last DWORD of each range. */
++   unsigned end[PCO_MAX_UBO_PRELOADS];
++};
++
++/**
++ * \brief Works out the offset of a uniform buffer load if it is constant.
++ *
++ * Ahead of pco_nir_lower_vk the offset is still a sum of constants and the
++ * offset component of the descriptor, which that pass sets to zero.
++ *
++ * \param[in] scalar Offset, or a part of it.
++ * \param[out] offset Its value.
++ * \return True if the offset is constant.
++ */
++static bool const_ubo_offset(nir_scalar scalar, unsigned *offset)
++{
++   scalar = nir_scalar_chase_movs(scalar);
++
++   if (nir_scalar_is_const(scalar)) {
++      *offset = nir_scalar_as_uint(scalar);
++      return true;
++   }
++
++   if (nir_scalar_is_alu(scalar) && nir_scalar_alu_op(scalar) == nir_op_iadd) {
++      unsigned offsets[2];
++
++      if (!const_ubo_offset(nir_scalar_chase_alu_src(scalar, 0), &offsets[0]) ||
++          !const_ubo_offset(nir_scalar_chase_alu_src(scalar, 1), &offsets[1])) {
++         return false;
++      }
++
++      *offset = offsets[0] + offsets[1];
++      return true;
++   }
++
++   if (nir_scalar_is_intrinsic(scalar) && scalar.comp == 2 &&
++       nir_scalar_as_intrinsic(scalar)->intrinsic ==
++          nir_intrinsic_load_vulkan_descriptor) {
++      *offset = 0;
++      return true;
++   }
++
++   return false;
++}
++
++/**
++ * \brief Checks whether a load can be served from a preloaded range.
++ *
++ * It can if it reads whole DWORDs at a constant offset from a uniform buffer
++ * that the driver marked as preloadable.
++ *
++ * \param[in] intr NIR intrinsic instruction.
++ * \param[in] common Shader common data.
++ * \param[out] desc_set Descriptor set of the uniform buffer.
++ * \param[out] binding Descriptor binding of the uniform buffer.
++ * \param[out] start First DWORD that is loaded.
++ * \param[out] count Number of DWORDs that are loaded.
++ * \return True if the load is a candidate.
++ */
++static bool is_preloadable_ubo_load(const nir_intrinsic_instr *intr,
++                                    const pco_common_data *common,
++                                    unsigned *desc_set,
++                                    unsigned *binding,
++                                    unsigned *start,
++                                    unsigned *count)
++{
++   if (intr->intrinsic != nir_intrinsic_load_ubo)
++      return false;
++
++   unsigned offset;
++   if (intr->def.bit_size != 32 ||
++       !const_ubo_offset(nir_get_scalar(intr->src[1].ssa, 0), &offset) ||
++       offset % sizeof(uint32_t)) {
++      return false;
++   }
++
++   nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
++   if (!nir_scalar_is_intrinsic(scalar))
++      return false;
++
++   nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
++   if (load_vk_desc->intrinsic != nir_intrinsic_load_vulkan_descriptor)
++      return false;
++
++   nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(load_vk_desc->src[0]);
++   if (!vk_res_idx ||
++       vk_res_idx->intrinsic != nir_intrinsic_vulkan_resource_index) {
++      return false;
++   }
++
++   *desc_set = nir_intrinsic_desc_set(vk_res_idx);
++   *binding = nir_intrinsic_binding(vk_res_idx);
++
++   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[*desc_set];
++   if (!desc_set_data->bindings || *binding >= desc_set_data->binding_count)
++      return false;
++
++   if (!desc_set_data->bindings[*binding].ubo_preloadable)
++      return false;
++
++   *start = offset / sizeof(uint32_t);
++   *count = intr->def.num_components;
++
++   return true;
++}
++
++static bool
++preload_ubos_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
++{
++   struct preload_ubos_state *state = cb_data;
++   pco_common_data *common = state->common;
++   unsigned desc_set;
++   unsigned binding;
++   unsigned start;
++   unsigned count;
++
++   if (!is_preloadable_ubo_load(intr,
++                                common,
++                                &desc_set,
++                                &binding,
++                                &start,
++                                &count)) {
++      return false;
++   }
++
++   unsigned index;
++   for (index = 0; index < common->ubo_preload_count; ++index) {
++      if (common->ubo_preloads[index].desc_set == desc_set &&
++          common->ubo_preloads[index].binding == binding) {
++         break;
++      }
++   }
++
++   pco_ubo_preload *preload = &common->ubo_preloads[index];
++
++   switch (state->step) {
++   case PRELOAD_UBOS_FIND:
++      if (index == common->ubo_preload_count) {
++         if (index == PCO_MAX_UBO_PRELOADS)
++            return false;
++
++         *preload = (pco_ubo_preload){
++            .desc_set = desc_set,
++            .binding = binding,
++            .offset = start,
++         };
++
++         ++common->ubo_preload_count;
++      }
++
++      preload->offset = MIN2(preload->offset, start);
++      return false;
++
++   case PRELOAD_UBOS_SIZE:
++      if (index == common->ubo_preload_count)
++         return false;
++
++      if (start + count <= preload->offset + PCO_MAX_UBO_PRELOAD_DWORDS)
++         state->end[index] = MAX2(state->end[index], start + count);
++
++      return false;
++
++   case PRELOAD_UBOS_REWRITE:
++      break;
++   }
++
++   if (index == common->ubo_preload_count ||
++       start + count > preload->offset + preload->range.count) {
++      return false;
++   }
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   /* One load per register, as for push constants: the offsets are in DWORDs,
++    * which a load of a vector could not keep if nir_opt_shrink_vectors were
++    * to drop its leading components.
++    */
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned c = 0; c < count; ++c) {
++      comps[c] = nir_load_uniform(b,
++                                  1,
++                                  32,
++                                  nir_imm_int(b, start - preload->offset + c),
++                                  .base = index,
++                                  .range = preload->range.count,
++                                  .dest_type = nir_type_uint32);
++   }
++
++   nir_def_replace(&intr->def, nir_vec(b, comps, count));
++
++   return true;
++}
++
++/**
++ * \brief Uniform buffer preload pass.
++ *
++ * A load from a uniform buffer is a memory access that every instance of the
++ * shader makes and then waits for. The values are the same for all instances
++ * of a draw or dispatch, however. This pass picks ranges of uniform buffers
++ * that are loaded with constant offsets, has the driver load them into shared
++ * registers ahead of the shader (see pco_common_data::ubo_preloads), and
++ * turns the loads into load_uniform, which reads those registers; its base is
++ * the index of the range and its offset is in DWORDs.
++ *
++ * A range starts at the lowest offset its buffer is loaded from. The ranges of
++ * a shader share PCO_MAX_UBO_PRELOAD_DWORDS registers: shared registers are
++ * not plentiful, and the more a fragment shader uses, the fewer tiles the
++ * hardware can work on at a time. Loads beyond the ranges, loads with offsets
++ * that are not constant, and loads from further buffers once there are
++ * PCO_MAX_UBO_PRELOADS ranges stay memory accesses.
++ *
++ * The driver gives the registers of a range the values that a load is allowed
++ * to return when the buffer is too small or its descriptor is null, so these
++ * loads need neither the bounds checks of robust buffer access nor a null
++ * descriptor check. This pass therefore has to run ahead of those lowerings.
++ *
++ * \param[in,out] shader NIR shader.
++ * \param[in,out] data Shader data.
++ * \return True if the pass made progress.
++ */
++bool pco_nir_preload_ubos(nir_shader *shader, pco_data *data)
++{
++   struct preload_ubos_state state = {
++      .common = &data->common,
++   };
++
++   assert(!data->common.ubo_preload_count);
++
++   /* Shared memory of a compute shader is kept in the same store and is sized
++    * against all of it; do not take registers away from it.
++    */
++   if (shader->info.stage == MESA_SHADER_COMPUTE && shader->info.shared_size)
++      return false;
++
++   state.step = PRELOAD_UBOS_FIND;
++   nir_shader_intrinsics_pass(shader,
++                              preload_ubos_intr,
++                              nir_metadata_all,
++                              &state);
++
++   if (!data->common.ubo_preload_count)
++      return false;
++
++   state.step = PRELOAD_UBOS_SIZE;
++   nir_shader_intrinsics_pass(shader,
++                              preload_ubos_intr,
++                              nir_metadata_all,
++                              &state);
++
++   /* Hand out the registers in the order the buffers are first loaded from;
++    * buffers that are left with none keep their memory accesses.
++    */
++   unsigned budget = PCO_MAX_UBO_PRELOAD_DWORDS;
++   for (unsigned u = 0; u < data->common.ubo_preload_count; ++u) {
++      pco_ubo_preload *preload = &data->common.ubo_preloads[u];
++
++      /* The load that the range starts at always fits. */
++      assert(state.end[u] > preload->offset);
++      preload->range.count = MIN2(state.end[u] - preload->offset, budget);
++      budget -= preload->range.count;
++
++      if (!preload->range.count) {
++         data->common.ubo_preload_count = u;
++         break;
++      }
++   }
++
++   state.step = PRELOAD_UBOS_REWRITE;
++   return nir_shader_intrinsics_pass(shader,
++                                     preload_ubos_intr,
++                                     nir_metadata_control_flow,
++                                     &state);
++}
+diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
+index 4b659a2..b0d3e9d 100644
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -2651,6 +2651,22 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
+                                  &tctx->shader->data.common.push_consts.range);
+       break;
+ 
++   /* A load from a preloaded uniform buffer range. */
++   case nir_intrinsic_load_uniform: {
++      pco_common_data *common = &tctx->shader->data.common;
++      unsigned index = nir_intrinsic_base(intr);
++
++      assert(index < common->ubo_preload_count);
++      instr = trans_load_common_store(tctx,
++                                      intr,
++                                      dest,
++                                      src[0],
++                                      0u,
++                                      false,
++                                      &common->ubo_preloads[index].range);
++      break;
++   }
++
+    case nir_intrinsic_load_blend_const_color_rgba:
+       assert(tctx->stage == MESA_SHADER_FRAGMENT);
+       instr = trans_load_common_store(tctx,
