@@ -1,9 +1,12 @@
 #!/bin/bash
 # Build the 7.4 spike kernel for the Mi Pad 3 and a fastboot-bootable image. Never flashes.
 set -e
-S=/mnt/aosp/mainline/src/linux
+# S: kernel source tree, O: build directory (both can be set from the environment, for a
+# build of another worktree that leaves the usual build directory alone); made absolute,
+# since make runs in the source tree
+S=$(realpath "${S:-/mnt/aosp/mainline/src/linux}")
 D=/mnt/aosp/mainline/mipad3-dts
-O=/mnt/aosp/mainline/build-cappu
+O=$(realpath -m "${O:-/mnt/aosp/mainline/build-cappu}")
 mkdir -p $O
 export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
 cd $S

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Host side of the staged sleep tests for the Mi Pad 3 (LineageOS 24, mainline kernel).
 # Written from the sources before the first run, so every expectation below is a
-# prediction; what happened is in the README ("The rest of the hardware", Sleep).
+# prediction; what happened is in the README ("The rest of the hardware", Sleep, for 0
+# to E; "Deep sleep" for F to I).
 #
 #   sleep-test.sh STAGE [ARGS]      one stage; prints RESULT: PASS | FAIL | RESET | LOST
 #
@@ -46,6 +47,19 @@
 #                     taken offline first (their power domains go off), to see what that is
 #                     worth. Link: down for the ten minutes. The longest unguarded sleep.
 #
+# Deep sleep (kernels with mtk-spm-suspend; /sys/power/mem_sleep lists "deep"). Each stage
+# selects deep for its one sleep and puts back the mode that was set before.
+# F1 deeptest platform    as A3 with "mem" in place of "freeze". Link: as A2.
+# F2 deeptest processors  the same plus the secondary CPUs offline and back.
+# F3 deeptest core        the same plus the syscore callbacks; all but the sleep itself.
+# G  deep 10              a real deep sleep, RTC alarm 10 s ahead, watchdog NOT stopped
+#                         (guard 2). Expect rc 0 after 10..12 s and the driver's "woke by"
+#                         line in the log. Link: drops for the sleep.
+# H  deepdrain 10         as E in deep sleep.
+# I  autodrain 20 [awake|deep|s2idle]  Android's own suspends for 20 minutes with the
+#                         charger's input off: average current and the time spent suspended.
+#                         Without a mode, the kernel's default. Link: down for most of it.
+#
 # RESET means the tablet restarted during the stage (boot_id changed): the kernel log of
 # the failed attempt is then in /sys/fs/pstore, saved next to the stage's log.
 # LOST means nothing answered in time: wait for the tablet's own dead-man (150 s of awake
@@ -85,6 +99,9 @@ case "$stage" in
 pre)     wait=40 ;;
 pmtest)  wait=90 ;;
 s2idle)  wait=$(( ${1:-10} + 120 )) ;;
+deeptest) wait=90 ;;
+deep)    wait=$(( ${1:-10} + 120 )) ;;
+deepdrain) wait=$(( ${1:-10} * 60 + 180 )) ;;
 auto)    wait=$(( ${1:-60} + 150 )) ;;
 drain)   wait=$(( ${1:-10} * 60 + 180 )) ;;
 autodrain) wait=$(( ${1:-15} * 60 + 240 )) ;;
@@ -102,6 +119,7 @@ while [ $((SECONDS - t0)) -lt $wait ]; do
 		tok=$($A shell "grep -o 'token [0-9]*' $T/sleep-test.log 2>/dev/null | tail -1" | tr -d '\r' | cut -d' ' -f2)
 		[ -n "$tok" ] && $A shell "touch $T/sleep-host-ok.$tok" >/dev/null 2>&1
 		$A shell "grep -q 'stage $stage finished' $T/sleep-test.log 2>/dev/null" && { done=1; break; }
+		$A shell "grep -q 'stage $stage refused' $T/sleep-test.log 2>/dev/null" && { done=2; break; }
 		[ "$($A shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')" != "$boot0" ] && break
 	fi
 	sleep 2
@@ -120,17 +138,18 @@ if [ "$boot1" != "$boot0" ]; then
 	echo "RESULT: RESET (logs in $run)"; exit 4
 fi
 cat "$run/tablet.log"
+[ $done = 2 ] && { echo "RESULT: FAIL (the tablet refused the stage, see its log; logs in $run)"; exit 5; }
 if [ $done != 1 ]; then echo "RESULT: FAIL (the stage did not finish in $wait s; logs in $run)"; exit 5; fi
 case "$stage" in
 pre)	# both counters one higher in the second listing
 	awk '/irq mt6397-rtc count/ {r[++n]=$NF} /irq mt6397-pmic count/ {p[++m]=$NF} END {exit !(n==2 && m==2 && r[2]>r[1] && p[2]>p[1])}' "$run/tablet.log" \
 		&& echo "RESULT: PASS (the RTC alarm interrupt arrives)" || { echo "RESULT: FAIL (no RTC alarm interrupt: do not go on to stage B)"; exit 5; } ;;
-pmtest|s2idle)
+pmtest|s2idle|deeptest|deep)
 	grep -q "write returned 0" "$run/tablet.log" && echo "RESULT: PASS (logs in $run)" || { echo "RESULT: FAIL (see last_failed_dev above; logs in $run)"; exit 5; } ;;
 auto)
 	grep -q "auto: [1-9][0-9]* successful suspends" "$run/tablet.log" && echo "RESULT: PASS (logs in $run)" || { echo "RESULT: FAIL (Android did not suspend: see the active wakeup sources above)"; exit 5; } ;;
 autodrain)
 	grep -q "charger hiz now 0" "$run/tablet.log" && echo "RESULT: PASS (logs in $run)" || { echo "RESULT: FAIL (logs in $run; check f_en_hiz)"; exit 5; } ;;
-drain)
+drain|deepdrain)
 	grep -q "write returned 0" "$run/tablet.log" && grep -q "charger hiz now 0" "$run/tablet.log" && echo "RESULT: PASS (logs in $run)" || { echo "RESULT: FAIL (logs in $run; check f_en_hiz)"; exit 5; } ;;
 esac

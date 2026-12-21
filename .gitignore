@@ -15,6 +15,8 @@ iomem-ram.txt
 patches/
 # local settings for the tools (adb serial)
 tools/local.env
+# logs of hardware test runs on this particular tablet (kernel logs with serial numbers)
+tools/hw-tests/runs/
 # build products of the bare-metal test payloads
 canary/*.bin
 canary/*.gz

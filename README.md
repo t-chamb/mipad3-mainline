@@ -7,9 +7,11 @@ branch, `cappu-ashmem`, adds Android's ashmem driver to it; that one has only ru
 virtual machine so far.
 
 See also `github.com/Neur-alx/nura-xiaomi-cappu`, Nura Linux (with postmarketOS
-packaging) for the same tablet on v7.4-rc7. It has deep sleep through the SPM (Ryan
-Brue's driver) and a driver for the lens focus motor (DW9763), both missing here; its
-cameras run on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
+packaging) for the same tablet on v7.4-rc7. It had deep sleep through the SPM (Ryan
+Brue's driver) first; a v7.4-rc7 branch of the kernel here, not published yet, now
+carries it as well (see "Deep sleep" below). It also has a driver for the lens focus motor
+(DW9763), missing here, and its cameras run on the seninf and CAMSV drivers of MediaTek's
+ISP 3.0 series.
 
 ## Status (2026-11-29)
 
@@ -29,24 +31,24 @@ cameras run on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
 | USB | serial and network gadget; the high-speed receive side cannot take long runs of 0xCC (see "a packet the tablet cannot receive"): a PHY termination setting and dm-crypt on the block devices keep it out of the way, cause open |
 | Bluetooth | BCM4356 over UART1 (hci_bcm, patch RAM from the stock blob); under Android the generic AIDL HAL on hci0's user channel: on, own address, scans. Pairing and profiles with audio not tried |
 | Audio | card "cappu": MT8173 AFE, RT5659, two TFA9891. Speakers and built-in microphone work (measured with a tone and the microphone), under Android through the generic AIDL HAL; the amplifiers have no speaker protection, so their level is capped. Headphones not tried |
-| Sleep | suspend-to-idle works and Android suspends by itself when told it may (`persist.vendor.cappu.sleep`); 172 mA asleep against about 370 mA awake with the panel off. Deep sleep (SPM) not tried |
+| Sleep | suspend-to-idle works and Android suspends by itself when told it may (`persist.vendor.cappu.sleep`); 172 mA asleep against about 370 mA awake with the panel off (15 minutes, 2026-11-26). Deep sleep through the SPM (2026-12-21) works on the v7.4-rc7 branch (not published yet) and is its default: about 27 mA over 20 minutes of Android's own suspends, against 156 mA with suspend-to-idle in the same test |
 | USB host | works: the port changes role (xHCI, the charger's boost as VBUS, or the hub's own power), opt-in with `persist.vendor.cappu.usbhost=1`. Tried with a USB 2.0 hub that passes a charger's power through and a card reader with a 478 GiB exFAT card: found by itself after boot, mounted, battery charging meanwhile. Not tried: a bare stick or keyboard (the boost), unplugging while mounted |
 | Sensors | BMI160 accelerometer and gyroscope, AK09916 compass and CM3232 light sensor through IIO; under Android an AIDL sensors HAL of the tablet's own, with AOSP's fusion sensors on top |
 | Cameras | both work through new drivers: S5K3L8 (rear, up to 4208x3120) and S5K5E8 (front, 2592x1944) at 30 fps through the MT8173 sensor interface and CAMSV. Under Android through libcamera and its software ISP: preview, photos and video in the LineageOS camera app, slowly (preview about 15 fps in a dim room, recording 13 to 15 fps with the hardware encoder) |
 | Video | the MT8173 hardware codecs with the VPU firmware of linux-firmware: H.264 and VP9 decode up to 4K, VP8 decode (tried at 720p), H.264 and VP8 encode. Under Android as Codec2 components through v4l2_codec2, offered up to 1080p |
 | Lights | panel brightness from Android, notification and battery LED (KTD2026), the light of the keys |
-| Not yet | deep sleep (SPM) and cpuidle; headphones and Bluetooth pairing are untried; WebView pages stay blank (the fix, the ashmem kernel and a change to the vendor image, has not run on the tablet) |
+| Not yet | cpuidle; waking from deep sleep by the Power key or the cover (2026-12-21: only the RTC alarm so far); headphones and Bluetooth pairing are untried; WebView pages stay blank (the fix, the ashmem kernel and a change to the vendor image, has not run on the tablet) |
 
 ## Layout
 
 | Path | What |
 |------|------|
-| `mt8176-xiaomi-cappu.dts` | working copy of the board device tree; the kernel branch has the same file |
+| `mt8176-xiaomi-cappu.dts` | working copy of the board device tree; the kernel branch has the same file, except the deep-sleep nodes at the end (the `mcucfg` syscon and `spm-suspend`), which only the unpublished v7.4-rc7 branch has a driver for |
 | `cappu-spike.config` | kernel config fragment on top of the arm64 defconfig: the board and the bring-up aids |
 | `cappu-trim.config` | takes out what a Mi Pad 3 cannot use (other SoC families, PCI, SCSI, ...), to stay under LK's 28 MB |
 | `cappu-android.config` | what Android needs: Rust binder, dma-heaps, f2fs, zram, the netfilter set of AOSP's base fragment, userfaultfd, tracepoints for BPF |
 | `cappu-camera.config`, `cappu-sensors.config`, `cappu-vcodec.config` | one fragment each for the cameras, the IIO sensors and the video codecs |
-| `cappu-sleep.config` | the debug options used for the work on suspend |
+| `cappu-sleep.config` | the debug options used for the work on suspend, and the SPM deep-sleep driver (`CONFIG_MTK_SPM_SUSPEND`, v7.4-rc7 branch only; a build of `cappu-mainline` reports it as NOT APPLIED) |
 | `android/` | the LineageOS 24 device tree (`device/xiaomi/cappu_ml`), the changes to other projects of the Android tree (`source-patches/`), and the recipes and patches for Mesa on Android |
 | `panel-nt35523-sharp.md` | the panel, as the vendor driver describes it |
 | `lk-display-registers.txt`, `los-display-registers.txt` | display registers as LK hands them over, and under the stock kernel |
@@ -233,7 +235,7 @@ and BL31 of the same generation, and it has already solved what this board needs
 | `4a87648e82c7` watchdog: mediatek: Apply the driver's mode to a watchdog left running | LK-started watchdog |
 | `cfd7817312d0` rtc: mt6397: provide the 32 kHz output as a clock (+ binding) | BCM4356 sleep clock |
 | `5aad8eb6cec9`, `a02827d916fb` MT6397 power controller / poweroff | power-off (BL31 SYSTEM_OFF never returns) |
-| `072fdf6319ef`, `828a47ddf9bc` suspend-to-RAM through the SPM | later |
+| `072fdf6319ef`, `828a47ddf9bc` suspend-to-RAM through the SPM | taken in the MT8176 form of the Nura port, see "Deep sleep" |
 | `devices/amazon-suez` `4c370bbd1ba0` ramoops "of every reboot" | ramoops at 0x90000000; recovery clears 0x44400000 |
 
 They also found that the SMI larb driver gates the display clocks under LK's live
@@ -1613,8 +1615,7 @@ that is how it is meant to work.
   waking by the Power key has not been tried by hand.
 - 15 minutes with the charger's input off and Android free to suspend (it sleeps a
   minute at a time, healthd's alarm): 43 mAh, 172 mA. Awake with the panel off just
-  before: 373 mA. Deep sleep through the SPM (the Fire HD 10 port's driver, same PCM
-  image as this vendor kernel's) is the next step and has not been tried.
+  before: 373 mA. Deep sleep through the SPM came later, see "Deep sleep".
 
 **USB host.** One SSUSB controller, USB 2.0 only; the TUSB320's ID output is GPIO16, and
 host VBUS is the bq24297's boost. `USB_MTU3_DUAL_ROLE`, a `gpio-usb-b-connector` with
@@ -2074,6 +2075,71 @@ Status on 2026-11-29.
   from the kernel, and a load test at 18 % through 50 s of them. The shutdown at 0 % is not tried.
 - LK's fastboot does not charge the battery (two and a half hours at 18 % without a
   change). A tablet that is low is charged from LineageOS 19.1.
+
+### Deep sleep (2026-12-21)
+
+On a v7.4-rc7 branch that is not published yet. The driver is the SPM suspend-to-RAM
+driver of the Fire HD 10 port (Ryan Brue) in the form Neur-alx gave it for this tablet in
+Nura (`0a56de8cb947`): the PCM program's address moved up by 0x40000000 for 4 GiB of DRAM,
+and `SPM_MD32_SRAM_CON` saved and restored. The driver as Ryan Brue wrote it already sets
+ACINACTM for both clusters. It loads the vendor kernel's PCM program into the SPM and
+leaves the CPUs in WFI with their power on; a wake-up through the EINT controller ends the
+sleep (the RTC alarm comes that way, from the PMIC). It registers `platform_suspend_ops`,
+so `/sys/power/mem_sleep` offers `s2idle deep`. This tree has the board-file side: an
+`mcucfg` syscon and the `spm-suspend` node under `&scpsys`, and `CONFIG_MTK_SPM_SUSPEND=y`
+in `cappu-sleep.config`.
+
+| test | result |
+|---|---|
+| pm_test platform, processors, core (`sleep-test.sh deeptest LEVEL`) | pass (processors on the second try, the first refused by alarmtimer) |
+| 10 s deep sleeps ended by the RTC alarm, LineageOS 24 (`deep 10`) | 9 of 10, the tenth refused by alarmtimer (-EBUSY) before any device suspended; two of the nine ended early (8 s, 4 s) on Android alarms; driver log "woke by EINT", CPUs 1 to 5 back, Wi-Fi and panel as before |
+| `systemctl suspend` under Ubuntu, RTC alarm 30 s ahead | 3 of 3; Phosh locked as it should, the panel came back, es2gears 28.5 to 30.2 fps after unlocking (28.3 to 28.6 earlier that day) |
+| 20 minutes of LineageOS 24's own suspends, charger input off (`autodrain 20 MODE`) | deep: about 27 mA (9 mAh), 1159 of the 1201 s suspended, 22 suspends; suspend-to-idle: 156 mA, 22 suspends |
+
+Android wakes about once a minute for its own alarms, in both modes, so the 27 mA include
+those wake-ups. Deep sleep is the default now: `mem_sleep_default=s2idle` is gone from the
+built-in command line, and "mem" means deep sleep for Android's autosuspend and for logind
+alike. `echo s2idle > /sys/power/mem_sleep` goes back.
+
+Two things a sleep test on Android has to expect. The alarmtimer refuses a suspend with
+-EBUSY when an alarm is due within 2 s (`last_failed_dev alarmtimer.1.auto`); one refused
+attempt is not a driver fault. And Android's alarms end a sleep early through the RTC, so a
+stage that sleeps for a fixed time measures less than it asks for; `autodrain` measures
+over a window of Android's own suspends instead. In deep sleep the time suspended is
+the time the monotonic clock stood still; a suspend-to-idle without a cpuidle driver stops
+no clock, and there the stage adds up the kernel log's "suspend entry" to "suspend exit"
+spans of the suspends that were not refused.
+
+After a resume the gadget enumerates again, and on the host NetworkManager takes the
+network interface back unless it is set to unmanaged (`tools/link-up.sh`).
+
+Not tried yet: waking from deep sleep by the Power key or the cover, by hand.
+
+### adb under LineageOS 19.1 (2026-12-21)
+
+adb over USB with LineageOS 19.1 on the 3.18 kernel garbled about one stretch of data per
+50 to 150 MB and hung now and then. Android 12's adbd uses FunctionFS with AIO only, a path
+the stock Android 7 never took, and the 3.18 `f_fs.c` had three upstream bugs on it, now
+backported on a local branch of the 19.1 kernel:
+
+- 38740a5b87d5 "usb: gadget: f_fs: Fix use-after-free": `io_data->kiocb->private = NULL`
+  after `aio_complete()` wrote into a freed kiocb at every completion (CVE-2016-7912);
+- addfc5823dbf "usb: gadget: ffs: handle I/O completion in-order": completions went
+  through `schedule_work()` and could reach adbd out of order on six cores; now one
+  ordered workqueue per FunctionFS instance;
+- d52e4d0c0c42 "usb: gadget: ffs: Fix BUG when userland exits with submitted AIO transfers".
+
+The boot image is the build's `boot.img` with the new kernel, run through
+`tools/los-boot-ramoops.py` as before (applied to the old kernel's image, that tool gives
+what was in the boot slot byte for byte). `tools/hw-tests/adb-usb-integrity.sh` (whole
+files of 256 MiB each way, no pieces, no retries, SHA-256 on both ends) then moved 12 GiB
+in three runs: one push arrived damaged, everything else intact, no hang, 900 of 900 shell
+round trips. Push 26 to 28 MiB/s, pull 34 to 40 MiB/s (second and third run; the first
+timed the push together with the hash). So the rate fell from one damaged
+stretch per 50 to 150 MB to one in about 12 GiB, but it is not zero. The damaged push was
+not kept; with `KEEP=DIR` the script now fetches a damaged file back a MiB at a time, each
+piece checked against the tablet's own hash, and `adb-corrupt-where.py` shows where it
+differs and whether the wrong bytes are zeros or a copy of other data from the stream.
 
 ### The control channel must survive its own changes (second lesson of 2026-11-22)
 
