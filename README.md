@@ -4,14 +4,15 @@ Bring-up notes and tools for running mainline Linux on the Mi Pad 3 (MediaTek MT
 MT8173 family) from its stock bootloader. The kernel changes are in
 `github.com/t-chamb/linux`, branch `cappu-mainline` (v7.4-rc3 plus 109 commits). A second
 branch, `cappu-ashmem`, adds Android's ashmem driver to it; that one has only run in a
-virtual machine so far.
+virtual machine so far. `cappu-rc7` is `cappu-mainline` rebased onto v7.4-rc7, and
+`cappu-rc7-next` adds deep sleep, Ryan Brue's fixes to the GPU driver, the USB gadget
+and pinctrl, and compressed firmware to it; the tablet runs `cappu-rc7-next`.
 
 See also `github.com/Neur-alx/nura-xiaomi-cappu`, Nura Linux (with postmarketOS
 packaging) for the same tablet on v7.4-rc7. It had deep sleep through the SPM (Ryan
-Brue's driver) first; a v7.4-rc7 branch of the kernel here, not published yet, now
-carries it as well (see "Deep sleep" below). It also has a driver for the lens focus motor
-(DW9763), missing here, and its cameras run on the seninf and CAMSV drivers of MediaTek's
-ISP 3.0 series.
+Brue's driver) first; `cappu-rc7-next` now carries it as well (see "Deep sleep" below).
+It also has a driver for the lens focus motor (DW9763), missing here, and its cameras run
+on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
 
 ## Status (2026-11-29)
 
@@ -31,7 +32,7 @@ ISP 3.0 series.
 | USB | serial and network gadget; the high-speed receive side cannot take long runs of 0xCC (see "a packet the tablet cannot receive"): a PHY termination setting and dm-crypt on the block devices keep it out of the way, cause open |
 | Bluetooth | BCM4356 over UART1 (hci_bcm, patch RAM from the stock blob); under Android the generic AIDL HAL on hci0's user channel: on, own address, scans. Pairing and profiles with audio not tried |
 | Audio | card "cappu": MT8173 AFE, RT5659, two TFA9891. Speakers and built-in microphone work (measured with a tone and the microphone), under Android through the generic AIDL HAL; the amplifiers have no speaker protection, so their level is capped. Headphones not tried |
-| Sleep | suspend-to-idle works and Android suspends by itself when told it may (`persist.vendor.cappu.sleep`); 172 mA asleep against about 370 mA awake with the panel off (15 minutes, 2026-11-26). Deep sleep through the SPM (2026-12-21) works on the v7.4-rc7 branch (not published yet) and is its default: about 27 mA over 20 minutes of Android's own suspends, against 156 mA with suspend-to-idle in the same test |
+| Sleep | suspend-to-idle works and Android suspends by itself when told it may (`persist.vendor.cappu.sleep`); 172 mA asleep against about 370 mA awake with the panel off (15 minutes, 2026-11-26). Deep sleep through the SPM (2026-12-21) works on `cappu-rc7-next` and is its default: about 27 mA over 20 minutes of Android's own suspends, against 156 mA with suspend-to-idle in the same test |
 | USB host | works: the port changes role (xHCI, the charger's boost as VBUS, or the hub's own power), opt-in with `persist.vendor.cappu.usbhost=1`. Tried with a USB 2.0 hub that passes a charger's power through and a card reader with a 478 GiB exFAT card: found by itself after boot, mounted, battery charging meanwhile. Not tried: a bare stick or keyboard (the boost), unplugging while mounted |
 | Sensors | BMI160 accelerometer and gyroscope, AK09916 compass and CM3232 light sensor through IIO; under Android an AIDL sensors HAL of the tablet's own, with AOSP's fusion sensors on top |
 | Cameras | both work through new drivers: S5K3L8 (rear, up to 4208x3120) and S5K5E8 (front, 2592x1944) at 30 fps through the MT8173 sensor interface and CAMSV. Under Android through libcamera and its software ISP: preview, photos and video in the LineageOS camera app, slowly (preview about 15 fps in a dim room, recording 13 to 15 fps with the hardware encoder) |
@@ -43,12 +44,12 @@ ISP 3.0 series.
 
 | Path | What |
 |------|------|
-| `mt8176-xiaomi-cappu.dts` | working copy of the board device tree; the kernel branch has the same file, except the deep-sleep nodes at the end (the `mcucfg` syscon and `spm-suspend`), which only the unpublished v7.4-rc7 branch has a driver for |
+| `mt8176-xiaomi-cappu.dts` | working copy of the board device tree; `cappu-rc7-next` has the same file. `cappu-mainline` lacks the deep-sleep nodes at the end (the `mcucfg` syscon and `spm-suspend`) and their driver |
 | `cappu-spike.config` | kernel config fragment on top of the arm64 defconfig: the board and the bring-up aids |
 | `cappu-trim.config` | takes out what a Mi Pad 3 cannot use (other SoC families, PCI, SCSI, ...), to stay under LK's 28 MB |
 | `cappu-android.config` | what Android needs: Rust binder, dma-heaps, f2fs, zram, the netfilter set of AOSP's base fragment, userfaultfd, tracepoints for BPF |
 | `cappu-camera.config`, `cappu-sensors.config`, `cappu-vcodec.config` | one fragment each for the cameras, the IIO sensors and the video codecs |
-| `cappu-sleep.config` | the debug options used for the work on suspend, and the SPM deep-sleep driver (`CONFIG_MTK_SPM_SUSPEND`, v7.4-rc7 branch only; a build of `cappu-mainline` reports it as NOT APPLIED) |
+| `cappu-sleep.config` | the debug options used for the work on suspend, and the SPM deep-sleep driver (`CONFIG_MTK_SPM_SUSPEND`, `cappu-rc7-next` only; a build of `cappu-mainline` reports it as NOT APPLIED) |
 | `android/` | the LineageOS 24 device tree (`device/xiaomi/cappu_ml`), the changes to other projects of the Android tree (`source-patches/`), and the recipes and patches for Mesa on Android |
 | `panel-nt35523-sharp.md` | the panel, as the vendor driver describes it |
 | `lk-display-registers.txt`, `los-display-registers.txt` | display registers as LK hands them over, and under the stock kernel |
@@ -2078,7 +2079,7 @@ Status on 2026-11-29.
 
 ### Deep sleep (2026-12-21)
 
-On a v7.4-rc7 branch that is not published yet. The driver is the SPM suspend-to-RAM
+On the `cappu-rc7-next` branch. The driver is the SPM suspend-to-RAM
 driver of the Fire HD 10 port (Ryan Brue) in the form Neur-alx gave it for this tablet in
 Nura (`0a56de8cb947`): the PCM program's address moved up by 0x40000000 for 4 GiB of DRAM,
 and `SPM_MD32_SRAM_CON` saved and restored. The driver as Ryan Brue wrote it already sets
