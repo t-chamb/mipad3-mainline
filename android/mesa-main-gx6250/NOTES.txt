@@ -64,4 +64,5 @@ the multisample.misc cases and some renderpass attachment_allocation cases, many
 fragment lockup and a page fault at 0x8000cc1540. 72 of the multisample.misc failures
 are the cases that reach the UNREACHABLE above; not looked into further.
 
-Not sent upstream yet.
+The three commits are branch pvr-gx6250-pdsc-fixes of github.com/t-chamb/mesa, on
+a9441627c9a. Not sent upstream yet: the merge request is written but not submitted.

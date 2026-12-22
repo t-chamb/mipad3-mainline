@@ -4,7 +4,7 @@
 # qemu-user (binfmt), with a local version suffix (+cappuN), so that apt installs it over
 # Ubuntu's build and a later Ubuntu update replaces it.
 #
-# Why: GStreamer 1.24 and later crash in v4l2h264enc / v4l2vp8enc on mtk-vcodec-enc
+# Why: GStreamer 1.22.6, 1.24 and later crash in v4l2h264enc / v4l2vp8enc on mtk-vcodec-enc
 # (patches/0001, the reason is in its header); patches/0002 is the upstream 1.28 branch
 # commit that gives multi-plane formats an allocation size (first in 1.28.9); with
 # patches/0003 v4l2h264enc keeps the first frame (the driver's stream header in a buffer

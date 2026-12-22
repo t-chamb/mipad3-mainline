@@ -2,6 +2,8 @@
 # Host side of cut.sh: start it on the tablet, wait until the tablet's USB link has been
 # quiet for 20 s, fetch the logs and print where the cuts landed.
 # usage: runcut.sh TAG R FROM_US TO_US STEP_US [ROUNDS]
+# When adb does not come back it restarts adbd through tools/spike-shell.py, called at its
+# path on the machine this was written on.
 export ANDROID_ADB_SERVER_PORT=5038
 W=${ADB_WIFI:?set ADB_WIFI to host:5555 of the tablet on the wireless network}; D=$(cd "$(dirname "$0")" && pwd); T=/data/local/tmp/usbdiag; TAG=$1
 conn() { for i in 1 2 3 4 5 6; do [ "$(timeout 6 adb -s $W get-state 2>/dev/null)" = device ] && return 0; adb disconnect $W >/dev/null 2>&1; timeout 6 adb connect $W >/dev/null 2>&1; sleep 2; done; return 1; }

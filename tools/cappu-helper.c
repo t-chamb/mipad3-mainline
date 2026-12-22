@@ -49,6 +49,9 @@
 #include <linux/fb.h>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
+#include <linux/input.h>
+#include <linux/reboot.h>
+#include <sys/syscall.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2759,43 +2762,302 @@ static int nbdprobe(const char *host, int port)
  *   nbd /dev/nbdN PORT
  *   crypt CIPHER HEXKEY	(dm-crypt on every nbd device, in their order: dm-0, dm-1, ...)
  *   sleep on		(standalone boot only: do not take the "cappu-bringup" wakelock)
+ *   local PARTITION DIR	(standalone: image files in DIR on PARTITION, see "image")
+ *   image NAME ro|MiB
+ *   lvm PARTITION VG	(standalone: logical volumes; PARTITION is a device path or the
+ *			 name of a GPT partition)
+ *   volume NAME [ro]	(Android's volumes in the order of its fstab: dm-0, dm-1, ...)
+ *   linux LV [INIT]	(a volume with a Linux root file system, for the boot menu)
+ *   menu SECONDS [android|linux|rescue|stock]
+ *			(show the boot menu; start the default after SECONDS, 0 = wait)
+ *   shell TTY		(where the command shell listens; default /dev/ttyGS0, the USB
+ *			 serial gadget)
+ *   gadget off		(standalone boots: leave the USB gadget alone, for a system
+ *			 that sets up its own)
  */
-static int android_boot(void)
-{
-	char ip[32] = "10.77.0.2", mask[32] = "255.255.255.0", host[32] = "10.77.0.1";
-	char dev_mac[32] = "02:77:00:00:00:02", host_mac[32] = "02:77:00:00:00:01";
-	static char line[400], cipher[48], key[260], local_part[64], local_dir[64];
-	static char sleep_conf[8];
-	static struct local_image img[8];
-	struct { char dev[32]; int port; } nbd[8];
-	int n_nbd = 0, n_img = 0, i, tries;
-	FILE *f = fopen(ANDROID_CONF, "r");
-	pid_t pid;
+struct volume { char name[64]; int ro; };
 
+static struct boot_conf {
+	int read;
+	char ip[32], mask[32], host[32], dev_mac[32], host_mac[32];
+	char cipher[48], key[260], local_part[64], local_dir[64], sleep_conf[8];
+	struct local_image img[8];
+	struct { char dev[32]; int port; } nbd[8];
+	int n_nbd, n_img;
+	char lvm_part[64], lvm_vg[64];
+	struct volume vol[8];
+	int n_vol;
+	char linux_lv[64], linux_init[64];
+	int menu, menu_seconds;
+	char menu_default[16];
+	char shell_tty[64], gadget[8];
+} bc = {
+	.shell_tty = "/dev/ttyGS0",
+	.ip = "10.77.0.2", .mask = "255.255.255.0", .host = "10.77.0.1",
+	.dev_mac = "02:77:00:00:00:02", .host_mac = "02:77:00:00:00:01",
+};
+
+static void conf_read(void)
+{
+	static char line[400];
+	FILE *f;
+
+	if (bc.read)
+		return;
+	bc.read = 1;
+	f = fopen(ANDROID_CONF, "r");
 	while (f && fgets(line, sizeof(line), f)) {
-		if (sscanf(line, "ip %31s %31s %31s", ip, mask, host) == 3 ||
-		    sscanf(line, "mac %31s %31s", dev_mac, host_mac) == 2 ||
-		    sscanf(line, "crypt %47s %259s", cipher, key) == 2 ||
-		    sscanf(line, "sleep %7s", sleep_conf) == 1 ||
-		    sscanf(line, "local %63s %63s", local_part, local_dir) == 2)
+		if (sscanf(line, "ip %31s %31s %31s", bc.ip, bc.mask, bc.host) == 3 ||
+		    sscanf(line, "mac %31s %31s", bc.dev_mac, bc.host_mac) == 2 ||
+		    sscanf(line, "crypt %47s %259s", bc.cipher, bc.key) == 2 ||
+		    sscanf(line, "sleep %7s", bc.sleep_conf) == 1 ||
+		    sscanf(line, "local %63s %63s", bc.local_part, bc.local_dir) == 2 ||
+		    sscanf(line, "lvm %63s %63s", bc.lvm_part, bc.lvm_vg) == 2 ||
+		    sscanf(line, "shell %63s", bc.shell_tty) == 1 ||
+		    sscanf(line, "gadget %7s", bc.gadget) == 1)
 			continue;
-		if (n_img < 8 && !strncmp(line, "image ", 6)) {
+		if (!strncmp(line, "menu ", 5)) {
+			bc.menu = 1;
+			sscanf(line, "menu %d %15s", &bc.menu_seconds, bc.menu_default);
+			continue;
+		}
+		if (!strncmp(line, "linux ", 6)) {
+			sscanf(line, "linux %63s %63s", bc.linux_lv, bc.linux_init);
+			continue;
+		}
+		if (bc.n_vol < 8 && !strncmp(line, "volume ", 7)) {
 			char mode[16] = "";
 
-			img[n_img].mb = 0;
-			if (sscanf(line, "image %63s %15s", img[n_img].name, mode) >= 1) {
-				img[n_img].ro = !strcmp(mode, "ro");
-				if (!img[n_img].ro)
-					img[n_img].mb = atol(mode);
-				n_img++;
+			if (sscanf(line, "volume %63s %15s", bc.vol[bc.n_vol].name, mode) >= 1) {
+				bc.vol[bc.n_vol].ro = !strcmp(mode, "ro");
+				bc.n_vol++;
 			}
 			continue;
 		}
-		if (n_nbd < 8 && sscanf(line, "nbd %31s %d", nbd[n_nbd].dev, &nbd[n_nbd].port) == 2)
-			n_nbd++;
+		if (bc.n_img < 8 && !strncmp(line, "image ", 6)) {
+			char mode[16] = "";
+
+			bc.img[bc.n_img].mb = 0;
+			if (sscanf(line, "image %63s %15s", bc.img[bc.n_img].name, mode) >= 1) {
+				bc.img[bc.n_img].ro = !strcmp(mode, "ro");
+				if (!bc.img[bc.n_img].ro)
+					bc.img[bc.n_img].mb = atol(mode);
+				bc.n_img++;
+			}
+			continue;
+		}
+		if (bc.n_nbd < 8 &&
+		    sscanf(line, "nbd %31s %d", bc.nbd[bc.n_nbd].dev, &bc.nbd[bc.n_nbd].port) == 2)
+			bc.n_nbd++;
 	}
 	if (f)
 		fclose(f);
+}
+
+/* Run a program and wait for it. What it prints goes to the kernel log, line by line. */
+static int run_tool(char *const argv[])
+{
+	const char *base = strrchr(argv[0], '/');
+	char line[400];
+	int p[2], status = 0;
+	pid_t pid;
+	FILE *f;
+
+	base = base ? base + 1 : argv[0];
+	if (pipe(p) < 0) {
+		klog("%s: pipe: %s", base, strerror(errno));
+		return -1;
+	}
+	pid = fork();
+	if (pid < 0) {
+		klog("%s: fork: %s", base, strerror(errno));
+		close(p[0]);
+		close(p[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		int nul = open("/dev/null", O_RDONLY);
+
+		close(p[0]);
+		dup2(nul, 0);
+		dup2(p[1], 1);
+		dup2(p[1], 2);
+		if (nul > 2)
+			close(nul);
+		if (p[1] > 2)
+			close(p[1]);
+		execv(argv[0], argv);
+		dprintf(2, "exec %s: %s\n", argv[0], strerror(errno));
+		_exit(127);
+	}
+	close(p[1]);
+	f = fdopen(p[0], "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\n")] = 0;
+		if (line[0])
+			klog("%s: %s", base, line);
+	}
+	if (f)
+		fclose(f);
+	else
+		close(p[0]);
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/*
+ * Logical volumes. One partition of the eMMC is an LVM physical volume, and every
+ * system but LineageOS 19.1 lives in volumes of its group: they can be made, grown and
+ * removed without touching the partition table again, and no system's files sit inside
+ * another system's file system. The lvm tool in the initramfs does the work (settings
+ * in /etc/lvm/lvm.conf: no udev, only the eMMC's partitions are looked at).
+ */
+#define LVM	"/bin/lvm"
+
+/* dm-N of the device-mapper device called NAME, or -1 */
+static int dm_minor_of(const char *name)
+{
+	char path[64], have[160];
+	int n;
+
+	for (n = 0; n < 32; n++) {
+		FILE *f;
+
+		snprintf(path, sizeof(path), "/sys/block/dm-%d/dm/name", n);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (!fgets(have, sizeof(have), f))
+			have[0] = 0;
+		fclose(f);
+		have[strcspn(have, "\n")] = 0;
+		if (!strcmp(have, name))
+			return n;
+	}
+	return -1;
+}
+
+static int lvm_wait_part(void)
+{
+	char dev[300];
+	int tries;
+
+	/* the eMMC is probed in the background */
+	for (tries = 0; tries < 100; tries++) {
+		if (bc.lvm_part[0] == '/' ? access(bc.lvm_part, F_OK) == 0 :
+		    partition_by_name("", bc.lvm_part, dev, sizeof(dev)))
+			return 0;
+		usleep(100000);
+	}
+	klog("lvm: no partition %s", bc.lvm_part);
+	return -1;
+}
+
+/* Activate one volume; returns the number of its dm device, or -1. */
+static int lvm_activate(const char *lv, int ro)
+{
+	static char target[140], config[220], name[140];
+	char *argv[8];
+	int n = 0, ret;
+
+	if (strchr(lv, '-') || strchr(bc.lvm_vg, '-')) {
+		/* device-mapper doubles them in the device's name; keep to underscores */
+		klog("lvm: no '-' in the names of volumes and groups (%s/%s)", bc.lvm_vg, lv);
+		return -1;
+	}
+	mkdir("/run", 0755);
+	mkdir("/run/lock", 0755);
+	mkdir("/run/lock/lvm", 0700);
+	snprintf(target, sizeof(target), "%s/%s", bc.lvm_vg, lv);
+	snprintf(name, sizeof(name), "%s-%s", bc.lvm_vg, lv);
+	argv[n++] = LVM;
+	argv[n++] = "lvchange";
+	argv[n++] = "-ay";
+	argv[n++] = "--sysinit";
+	if (ro) {
+		/* read-only for this activation; the volume's own flag is not changed */
+		snprintf(config, sizeof(config), "activation{read_only_volume_list=[\"%s\"]}",
+			 target);
+		argv[n++] = "--config";
+		argv[n++] = config;
+	}
+	argv[n++] = target;
+	argv[n] = NULL;
+	ret = run_tool(argv);
+	if (ret != 0) {
+		klog("lvm: activating %s: exit %d", target, ret);
+		return -1;
+	}
+	ret = dm_minor_of(name);
+	if (ret < 0)
+		klog("lvm: %s is not there after its activation", name);
+	return ret;
+}
+
+/*
+ * Android's volumes, in the order of the configuration. Its fstab knows them by
+ * number (dm-0, dm-1, ...), so a volume that comes up under another number stops the
+ * boot here: better no Android than one with /data mounted from the wrong device.
+ */
+static int lvm_volumes(void)
+{
+	int i, minor;
+
+	if (lvm_wait_part() < 0)
+		return -1;
+	for (i = 0; i < bc.n_vol; i++) {
+		minor = lvm_activate(bc.vol[i].name, bc.vol[i].ro);
+		if (minor < 0)
+			return -1;
+		if (minor != i) {
+			klog("lvm: %s is dm-%d, the fstab expects dm-%d", bc.vol[i].name, minor, i);
+			return -1;
+		}
+		klog("lvm: dm-%d is %s/%s%s", i, bc.lvm_vg, bc.vol[i].name,
+		     bc.vol[i].ro ? " (read-only)" : "");
+	}
+	return 0;
+}
+
+static void standalone_gadget(void)
+{
+	int tries;
+
+	if (!strcmp(bc.gadget, "off"))
+		return;
+	if (gadget_setup(bc.dev_mac, bc.host_mac) == 0) {
+		for (tries = 0; tries < 50 && if_config("usb0", bc.ip, bc.mask) < 0; tries++)
+			usleep(100000);
+		rule_subnet_to_main(bc.ip, bc.mask);
+	}
+}
+
+static int android_boot(void)
+{
+	const char *ip = bc.ip, *mask = bc.mask, *host = bc.host;
+	const char *dev_mac = bc.dev_mac, *host_mac = bc.host_mac;
+	const char *cipher = bc.cipher, *key = bc.key;
+	const char *local_part = bc.local_part, *local_dir = bc.local_dir;
+	const char *sleep_conf = bc.sleep_conf;
+	int n_nbd, n_img, i, tries, standalone;
+	pid_t pid;
+
+	conf_read();
+	n_nbd = bc.n_nbd;
+	n_img = bc.n_img;
+	standalone = local_part[0] || bc.lvm_vg[0];
+
+	if (bc.lvm_vg[0]) {
+		/* standing alone, as below, with volumes in the place of image files */
+		standalone_gadget();
+		if (lvm_volumes() < 0)
+			return -1;
+		if (host_seen)
+			host_seen->limit = 0;
+		klog("android: %d volumes of %s on %s", bc.n_vol, bc.lvm_vg, bc.lvm_part);
+		goto handover;
+	}
 
 	if (local_part[0]) {
 		/*
@@ -2803,12 +3065,8 @@ static int android_boot(void)
 		 * may be plugged in (adb on the network link, the serial shell), and
 		 * nothing waits for one: no restart when the host stays silent.
 		 */
-		if (gadget_setup(dev_mac, host_mac) == 0) {
-			for (tries = 0; tries < 50 && if_config("usb0", ip, mask) < 0; tries++)
-				usleep(100000);
-			rule_subnet_to_main(ip, mask);
-		}
-		if (local_images(local_part, local_dir, img, n_img, cipher, key) < 0)
+		standalone_gadget();
+		if (local_images(local_part, local_dir, bc.img, n_img, cipher, key) < 0)
 			return -1;
 		if (host_seen)
 			host_seen->limit = 0;
@@ -2843,10 +3101,10 @@ static int android_boot(void)
 
 	for (i = 0; i < n_nbd; i++) {
 		/* the host brings its side up and starts serving when it sees the link */
-		for (tries = 0; tries < 300 && nbd_attach(nbd[i].dev, host, nbd[i].port) < 0; tries++)
+		for (tries = 0; tries < 300 && nbd_attach(bc.nbd[i].dev, host, bc.nbd[i].port) < 0; tries++)
 			usleep(200000);
 		if (tries == 300) {
-			klog("android: no answer from %s:%d for %s", host, nbd[i].port, nbd[i].dev);
+			klog("android: no answer from %s:%d for %s", host, bc.nbd[i].port, bc.nbd[i].dev);
 			gadget_revert("no block device server on the host");
 			return -1;
 		}
@@ -2856,7 +3114,7 @@ static int android_boot(void)
 		char name[32];
 
 		snprintf(name, sizeof(name), "cappu-crypt%d", i);
-		if (dm_crypt(name, nbd[i].dev, cipher, key) < 0) {
+		if (dm_crypt(name, bc.nbd[i].dev, cipher, key) < 0) {
 			gadget_revert("no dm-crypt device");
 			return -1;
 		}
@@ -2872,9 +3130,9 @@ handover:
 	 * configuration says "sleep on" does not take it at all. Without either the
 	 * tablet never suspends, as before.
 	 */
-	if (!local_part[0])
+	if (!standalone)
 		write_file("/sys/power/wake_lock", "cappu-netroot");
-	if (local_part[0] && !strcmp(sleep_conf, "on"))
+	if (standalone && !strcmp(sleep_conf, "on"))
 		klog("android: \"sleep on\": no bring-up wakelock, Android may suspend");
 	else
 		write_file("/sys/power/wake_lock", "cappu-bringup");
@@ -2890,7 +3148,7 @@ handover:
 	pid = fork();
 	if (pid == 0) {
 		android_mode = 1;
-		_exit(serve("/dev/ttyGS0"));
+		_exit(serve(bc.shell_tty));
 	}
 
 	/*
@@ -2947,6 +3205,560 @@ static void screen_quiet(int on)
 	}
 }
 
+/*
+ * The keys the boot menu takes: the volume keys (the keypad matrix) and the power key
+ * (the PMIC), each an input device of its own, and the arrow keys and Enter of a USB
+ * keyboard. The devices come up while the menu is already on the panel, so the caller
+ * opens them again until it has seen them.
+ */
+#define MENU_KEYDEVS	8
+
+static int key_wanted(int code)
+{
+	return code == KEY_VOLUMEUP || code == KEY_VOLUMEDOWN || code == KEY_POWER ||
+	       code == KEY_UP || code == KEY_DOWN || code == KEY_ENTER;
+}
+
+static int keys_open(int *fds)
+{
+	static const int want[] = { KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_POWER, KEY_ENTER };
+	unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1];
+	int n = 0, i;
+	unsigned int k;
+
+	for (i = 0; i < 16 && n < MENU_KEYDEVS; i++) {
+		char path[32];
+		int fd, has = 0;
+
+		snprintf(path, sizeof(path), "/dev/input/event%d", i);
+		fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		memset(bits, 0, sizeof(bits));
+		if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) >= 0)
+			for (k = 0; k < sizeof(want) / sizeof(want[0]); k++)
+				has |= !!(bits[want[k] / (8 * sizeof(long))] &
+					  (1ul << (want[k] % (8 * sizeof(long)))));
+		if (has)
+			fds[n++] = fd;
+		else
+			close(fd);
+	}
+	return n;
+}
+
+/* The code of the next key pressed on any of the devices, 0 after MS milliseconds. */
+static int key_wait(int *fds, int n, int ms)
+{
+	struct pollfd p[MENU_KEYDEVS];
+	struct timespec t0, t;
+	int i, left = ms;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (;;) {
+		for (i = 0; i < n; i++) {
+			p[i].fd = fds[i];
+			p[i].events = POLLIN;
+		}
+		if (poll(p, n, left) > 0) {
+			for (i = 0; i < n; i++) {
+				struct input_event ev;
+
+				while (read(fds[i], &ev, sizeof(ev)) == sizeof(ev))
+					if (ev.type == EV_KEY && ev.value == 1 && key_wanted(ev.code))
+						return ev.code;
+			}
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		left = ms - (int)((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000);
+		if (left <= 0)
+			return 0;
+	}
+}
+
+/*
+ * The boot menu, on the panel's text console. What the recovery slot's kernel can
+ * start: Android or a Linux from their volumes, the helper's own shell for a host on
+ * the USB port (the place to repair or resize volumes from), LineageOS 19.1 by a
+ * restart into the boot slot, or nothing. Volume keys move, the power key starts;
+ * the default starts by itself after the configured time, and a key stops that clock.
+ * A menu nobody touches for two minutes starts the default as well, so that a tablet
+ * woken in a bag does not sit there with the panel lit.
+ */
+enum { BOOT_ANDROID, BOOT_LINUX, BOOT_RESCUE, BOOT_STOCK, BOOT_OFF, BOOT_CHOICES };
+
+static int boot_menu(void)
+{
+	static const char *const label[BOOT_CHOICES] = {
+		"LineageOS 24", "Linux", "Rescue shell (USB)", "LineageOS 19.1 (restart)",
+		"Power off",
+	};
+	static const char *const word[BOOT_CHOICES] = { "android", "linux", "rescue", "stock", "off" };
+	int item[BOOT_CHOICES], n = 0, sel = 0, i, left, idle = 0;
+	int fds[MENU_KEYDEVS], nfd = 0;
+	int tty = open("/dev/tty1", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+
+	if (access(ANDROID_INIT, X_OK) == 0 && (bc.lvm_vg[0] || bc.local_part[0] || bc.n_nbd))
+		item[n++] = BOOT_ANDROID;
+	if (bc.lvm_vg[0] && bc.linux_lv[0])
+		item[n++] = BOOT_LINUX;
+	item[n++] = BOOT_RESCUE;
+	item[n++] = BOOT_STOCK;
+	item[n++] = BOOT_OFF;
+	for (i = 0; i < n; i++)
+		if (!strcmp(bc.menu_default, word[item[i]]))
+			sel = i;
+	left = bc.menu_seconds > 0 ? bc.menu_seconds : -1;
+	klog("menu: %d entries, default \"%s\", %d s", n, label[item[sel]], bc.menu_seconds);
+
+	for (;;) {
+		int key;
+
+		if (tty >= 0) {
+			dprintf(tty, "\033[2J\033[H\033[?25l\n\n\n     Mi Pad 3\n\n\n");
+			for (i = 0; i < n; i++)
+				dprintf(tty, "   %s  %-28s\033[0m\n\n", i == sel ? "\033[7m >" : "  ",
+					label[item[i]]);
+			if (left >= 0)
+				dprintf(tty, "\n     starts in %d s\n", left);
+			dprintf(tty, "\n     Volume keys: move     Power key: start\n");
+		}
+		if (nfd < 2) {
+			while (nfd > 0)
+				close(fds[--nfd]);
+			nfd = keys_open(fds);
+		}
+		key = key_wait(fds, nfd, 1000);
+		if (!key) {
+			if (left > 0 && --left == 0)
+				break;
+			if (left < 0 && ++idle >= 120)
+				break;
+			continue;
+		}
+		left = -1;
+		idle = 0;
+		if (key == KEY_VOLUMEDOWN || key == KEY_DOWN)
+			sel = (sel + 1) % n;
+		else if (key == KEY_VOLUMEUP || key == KEY_UP)
+			sel = (sel + n - 1) % n;
+		else
+			break;
+	}
+	while (nfd > 0)
+		close(fds[--nfd]);
+	if (tty >= 0) {
+		dprintf(tty, "\033[2J\033[H\n\n\n     %s ...\n", label[item[sel]]);
+		close(tty);
+	}
+	klog("menu: \"%s\"", label[item[sel]]);
+	return item[sel];
+}
+
+/* A restart with a word for the kernel: "recovery" is the boot slot (LineageOS 19.1). */
+static int restart_to(const char *arg)
+{
+	sync();
+	klog("restart: to \"%s\"", arg);
+	syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2, arg);
+	klog("restart: reboot(2) failed: %s", strerror(errno));
+	return restart();
+}
+
+/*
+ * The helper's shell is what somebody chose, or all that is left: nothing restarts the
+ * tablet behind a file system check or a resize that takes its time. The hardware
+ * watchdog stays (a hung kernel is still reset).
+ */
+static void rescue_mode(void)
+{
+	if (deadman_pid > 0) {
+		kill(deadman_pid, SIGKILL);
+		waitpid(deadman_pid, NULL, 0);
+		deadman_pid = 0;
+	}
+	if (host_seen)
+		host_seen->limit = 0;
+	screen_quiet(0);
+	klog("rescue: shell on the USB serial port, no restart timers");
+}
+
+/*
+ * A Linux system from a volume: mount it, hand /dev, /proc and /sys over as an
+ * initramfs does, and start its init in the place of this process. The serial shell
+ * stays in a child, as under Android, and runs its commands in the new root.
+ */
+static int linux_boot(void)
+{
+	static const char *const inits[] = { "/sbin/init", "/usr/lib/systemd/systemd",
+					     "/lib/systemd/systemd", "/init" };
+	static const char *const fstypes[] = { "ext4", "f2fs" };
+	static const char *const moved[] = { "dev", "proc", "sys" };
+	const char *init = NULL;
+	char dev[160], path[160];
+	struct stat st;
+	unsigned int i;
+	pid_t pid;
+
+	if (!bc.lvm_vg[0] || !bc.linux_lv[0]) {
+		klog("linux: no \"lvm\" and \"linux\" lines in the configuration");
+		return -1;
+	}
+	standalone_gadget();
+	if (lvm_wait_part() < 0 || lvm_activate(bc.linux_lv, 0) < 0)
+		return -1;
+	snprintf(dev, sizeof(dev), "/dev/mapper/%s-%s", bc.lvm_vg, bc.linux_lv);
+	mkdir("/newroot", 0755);
+	for (i = 0; i < sizeof(fstypes) / sizeof(fstypes[0]); i++)
+		if (mount(dev, "/newroot", fstypes[i], 0, NULL) == 0)
+			break;
+	if (i == sizeof(fstypes) / sizeof(fstypes[0])) {
+		klog("linux: no ext4 or f2fs file system on %s: %s", dev, strerror(errno));
+		return -1;
+	}
+	klog("linux: %s mounted (%s)", dev, fstypes[i]);
+	/* lstat: an absolute link (/sbin/init to systemd) only resolves in the new root */
+	if (bc.linux_init[0]) {
+		snprintf(path, sizeof(path), "/newroot%s", bc.linux_init);
+		if (lstat(path, &st) == 0)
+			init = bc.linux_init;
+	}
+	for (i = 0; !init && i < sizeof(inits) / sizeof(inits[0]); i++) {
+		snprintf(path, sizeof(path), "/newroot%s", inits[i]);
+		if (lstat(path, &st) == 0)
+			init = inits[i];
+	}
+	if (!init) {
+		klog("linux: no init in %s", dev);
+		umount2("/newroot", MNT_DETACH);
+		return -1;
+	}
+	if (host_seen)
+		host_seen->limit = 0;
+	if (deadman_pid > 0) {
+		kill(deadman_pid, SIGKILL);
+		waitpid(deadman_pid, NULL, 0);
+		deadman_pid = 0;
+	}
+	android_handover = mono_now();
+	pid = fork();
+	if (pid == 0) {
+		android_mode = 1;
+		_exit(serve(bc.shell_tty));
+	}
+	screen_quiet(0);
+	klog("linux: starting %s", init);
+	sync();
+	umount2("/tmp", MNT_DETACH);
+	for (i = 0; i < sizeof(moved) / sizeof(moved[0]); i++) {
+		char from[16];
+
+		snprintf(from, sizeof(from), "/%s", moved[i]);
+		snprintf(path, sizeof(path), "/newroot/%s", moved[i]);
+		mkdir(path, 0755);
+		if (mount(from, path, NULL, MS_MOVE, NULL) < 0) {
+			klog("linux: moving %s: %s", from, strerror(errno));
+			umount2(from, MNT_DETACH);
+		}
+	}
+	if (chdir("/newroot") < 0 || mount(".", "/", NULL, MS_MOVE, NULL) < 0 ||
+	    chroot(".") < 0 || chdir("/") < 0) {
+		klog("linux: switching root: %s", strerror(errno));
+		return -1;
+	}
+	execl(init, init, (char *)NULL);
+	klog("linux: exec %s: %s", init, strerror(errno));
+	return -1;
+}
+
+/*
+ * ext4size DEVICE: the size of the ext4 file system on it, from its superblock, as
+ * "BLOCKS BLOCKSIZE BYTES". What a partition must not be made smaller than.
+ */
+static int ext4_size(const char *dev, uint64_t *bytes)
+{
+	unsigned char sb[1024];
+	uint64_t blocks;
+	uint32_t bs;
+	int fd = open(dev, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 || pread(fd, sb, sizeof(sb), 1024) != sizeof(sb)) {
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	close(fd);
+	if (sb[56] != 0x53 || sb[57] != 0xef) {
+		errno = EINVAL;
+		return -1;
+	}
+	blocks = sb[4] | sb[5] << 8 | sb[6] << 16 | (uint64_t)sb[7] << 24;
+	if (sb[96] & 0x80)	/* INCOMPAT_64BIT */
+		blocks |= (uint64_t)(sb[0x150] | sb[0x151] << 8 | sb[0x152] << 16 |
+				     (uint64_t)sb[0x153] << 24) << 32;
+	bs = 1024u << (sb[24] | sb[25] << 8);
+	*bytes = blocks * bs;
+	printf("%llu %u %llu\n", (unsigned long long)blocks, bs, (unsigned long long)*bytes);
+	return 0;
+}
+
+/*
+ * gptwrite DISK PRIMARY BACKUP [write]
+ *
+ * Replace the partition table of DISK with one made on the host: PRIMARY is the image
+ * of sectors 0-33 (protective MBR, header, 128 entries), BACKUP that of the last 33
+ * sectors (entries, header). Nothing is written before every check has passed, and
+ * nothing at all without the word "write":
+ *   - both images are complete tables for a disk of exactly this size, with correct
+ *     checksums, and say the same;
+ *   - no entry reaches outside the usable area and no two overlap;
+ *   - at most 31 entries are in use (the bootloader of the Mi Pad 3 stops at a 32nd);
+ *   - an entry that starts where it started before and holds an ext4 file system is
+ *     not made smaller than that file system.
+ * The changes against the table on the disk are printed. The backup table is written
+ * first, then the primary; both are read back, and the kernel is asked to read the new
+ * table (which it refuses while a partition of the disk is in use: restart then).
+ */
+#define GPT_SECTOR	512
+#define GPT_ENTRIES	128
+#define GPT_ENTRY_SIZE	128
+#define GPT_PRIMARY_LEN	(34 * GPT_SECTOR)
+#define GPT_BACKUP_LEN	(33 * GPT_SECTOR)
+#define GPT_MAX_USED	31
+
+static uint32_t rd32(const unsigned char *p)
+{
+	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t rd64(const unsigned char *p)
+{
+	return rd32(p) | (uint64_t)rd32(p + 4) << 32;
+}
+
+static uint32_t crc32_of(const unsigned char *p, size_t n)
+{
+	return crc32_update(0, p, n);
+}
+
+/* hdr: one header sector; returns 0 when it is a sound header for a disk of SECTORS */
+static int gpt_header_ok(const char *what, unsigned char *hdr, const unsigned char *entries,
+			 uint64_t sectors, uint64_t my_lba, uint64_t alt_lba, uint64_t entries_lba)
+{
+	unsigned char copy[92];
+	uint32_t size = rd32(hdr + 12);
+
+	if (memcmp(hdr, "EFI PART", 8) || rd32(hdr + 8) != 0x00010000 || size != 92) {
+		printf("gptwrite: %s: not a GPT header\n", what);
+		return -1;
+	}
+	memcpy(copy, hdr, 92);
+	memset(copy + 16, 0, 4);
+	if (crc32_of(copy, 92) != rd32(hdr + 16)) {
+		printf("gptwrite: %s: header checksum wrong\n", what);
+		return -1;
+	}
+	if (rd64(hdr + 24) != my_lba || rd64(hdr + 32) != alt_lba || rd64(hdr + 72) != entries_lba) {
+		printf("gptwrite: %s: made for another disk size or place (this disk: %llu sectors)\n",
+		       what, (unsigned long long)sectors);
+		return -1;
+	}
+	if (rd32(hdr + 80) != GPT_ENTRIES || rd32(hdr + 84) != GPT_ENTRY_SIZE) {
+		printf("gptwrite: %s: not %d entries of %d bytes\n", what, GPT_ENTRIES, GPT_ENTRY_SIZE);
+		return -1;
+	}
+	if (crc32_of(entries, GPT_ENTRIES * GPT_ENTRY_SIZE) != rd32(hdr + 88)) {
+		printf("gptwrite: %s: entry array checksum wrong\n", what);
+		return -1;
+	}
+	if (rd64(hdr + 40) < 34 || rd64(hdr + 48) > sectors - 34 || rd64(hdr + 40) > rd64(hdr + 48)) {
+		printf("gptwrite: %s: usable area outside the disk\n", what);
+		return -1;
+	}
+	return 0;
+}
+
+static void gpt_name(const unsigned char *e, char *out)
+{
+	int i;
+
+	for (i = 0; i < 36 && e[56 + 2 * i]; i++)
+		out[i] = e[56 + 2 * i + 1] || e[56 + 2 * i] > 126 ? '?' : e[56 + 2 * i];
+	out[i] = 0;
+}
+
+static int gpt_used(const unsigned char *e)
+{
+	static const unsigned char zero[16];
+
+	return memcmp(e, zero, 16) != 0;
+}
+
+static int read_whole(const char *path, unsigned char *buf, size_t len)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	struct stat st;
+	int ok;
+
+	if (fd < 0)
+		return -1;
+	ok = fstat(fd, &st) == 0 && (size_t)st.st_size == len &&
+	     read_full(fd, buf, len) == 0;
+	close(fd);
+	return ok ? 0 : -1;
+}
+
+static int gpt_write(const char *disk, const char *pfile, const char *bfile, int do_write)
+{
+	static unsigned char pri[GPT_PRIMARY_LEN], bak[GPT_BACKUP_LEN], cur[GPT_PRIMARY_LEN];
+	static unsigned char back[GPT_PRIMARY_LEN];
+	unsigned char *pe = pri + 2 * GPT_SECTOR, *ph = pri + GPT_SECTOR;
+	unsigned char *be = bak, *bh = bak + 32 * GPT_SECTOR;
+	uint64_t bytes = 0, sectors, first_usable, last_usable;
+	int fd, i, j, used = 0, changes = 0, ret = 1;
+	char name[40], old[40];
+
+	if (read_whole(pfile, pri, sizeof(pri)) < 0 || read_whole(bfile, bak, sizeof(bak)) < 0) {
+		printf("gptwrite: %s must be %d bytes and %s %d bytes\n", pfile, GPT_PRIMARY_LEN,
+		       bfile, GPT_BACKUP_LEN);
+		return 1;
+	}
+	fd = open(disk, (do_write ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+	if (fd < 0 || ioctl(fd, BLKGETSIZE64, &bytes) < 0 || bytes % GPT_SECTOR) {
+		printf("gptwrite: %s: %s\n", disk, strerror(errno));
+		goto out;
+	}
+	sectors = bytes / GPT_SECTOR;
+	if (gpt_header_ok("primary", ph, pe, sectors, 1, sectors - 1, 2) < 0 ||
+	    gpt_header_ok("backup", bh, be, sectors, sectors - 1, 1, sectors - 33) < 0)
+		goto out;
+	if (memcmp(pe, be, GPT_ENTRIES * GPT_ENTRY_SIZE) || memcmp(ph + 56, bh + 56, 16) ||
+	    rd64(ph + 40) != rd64(bh + 40) || rd64(ph + 48) != rd64(bh + 48)) {
+		printf("gptwrite: the two images do not hold the same table\n");
+		goto out;
+	}
+	if (pri[510] != 0x55 || pri[511] != 0xaa) {
+		printf("gptwrite: primary: no protective MBR\n");
+		goto out;
+	}
+	first_usable = rd64(ph + 40);
+	last_usable = rd64(ph + 48);
+	for (i = 0; i < GPT_ENTRIES; i++) {
+		const unsigned char *e = pe + i * GPT_ENTRY_SIZE;
+
+		if (!gpt_used(e))
+			continue;
+		used++;
+		gpt_name(e, name);
+		if (rd64(e + 32) < first_usable || rd64(e + 40) > last_usable || rd64(e + 32) > rd64(e + 40)) {
+			printf("gptwrite: entry %d (%s) is outside the usable area\n", i + 1, name);
+			goto out;
+		}
+		for (j = 0; j < i; j++) {
+			const unsigned char *o = pe + j * GPT_ENTRY_SIZE;
+
+			if (gpt_used(o) && rd64(e + 32) <= rd64(o + 40) && rd64(o + 32) <= rd64(e + 40)) {
+				printf("gptwrite: entries %d and %d (%s) overlap\n", j + 1, i + 1, name);
+				goto out;
+			}
+		}
+	}
+	if (used > GPT_MAX_USED) {
+		printf("gptwrite: %d entries in use, the bootloader takes %d at most\n", used, GPT_MAX_USED);
+		goto out;
+	}
+	if (pread(fd, cur, sizeof(cur), 0) != sizeof(cur) || memcmp(cur + GPT_SECTOR, "EFI PART", 8)) {
+		printf("gptwrite: no GPT on %s to compare with\n", disk);
+		goto out;
+	}
+	if (memcmp(cur + GPT_SECTOR + 56, ph + 56, 16)) {
+		printf("gptwrite: the images are for a disk with another identifier\n");
+		goto out;
+	}
+	for (i = 0; i < GPT_ENTRIES; i++) {
+		const unsigned char *e = pe + i * GPT_ENTRY_SIZE;
+		const unsigned char *c = cur + 2 * GPT_SECTOR + i * GPT_ENTRY_SIZE;
+
+		if (!memcmp(e, c, GPT_ENTRY_SIZE))
+			continue;
+		changes++;
+		gpt_name(e, name);
+		gpt_name(c, old);
+		printf("gptwrite: entry %d: %s %llu-%llu -> %s %llu-%llu\n", i + 1,
+		       gpt_used(c) ? old : "(unused)", (unsigned long long)rd64(c + 32),
+		       (unsigned long long)rd64(c + 40), gpt_used(e) ? name : "(unused)",
+		       (unsigned long long)rd64(e + 32), (unsigned long long)rd64(e + 40));
+		/* the same start, smaller: whatever file system is there must fit */
+		if (gpt_used(e) && gpt_used(c) && rd64(e + 32) == rd64(c + 32) &&
+		    rd64(e + 40) < rd64(c + 40)) {
+			unsigned char sb[1024];
+			uint64_t fs = 0, room = (rd64(e + 40) - rd64(e + 32) + 1) * GPT_SECTOR;
+
+			if (pread(fd, sb, sizeof(sb), rd64(e + 32) * GPT_SECTOR + 1024) != sizeof(sb)) {
+				printf("gptwrite: cannot read entry %d's superblock\n", i + 1);
+				goto out;
+			}
+			if (sb[56] == 0x53 && sb[57] == 0xef) {
+				fs = rd32(sb + 4);
+				if (sb[96] & 0x80)
+					fs |= (uint64_t)rd32(sb + 0x150) << 32;
+				fs *= 1024u << rd32(sb + 24);
+				printf("gptwrite: entry %d: ext4 of %llu bytes, new room %llu bytes\n",
+				       i + 1, (unsigned long long)fs, (unsigned long long)room);
+				if (fs > room) {
+					printf("gptwrite: STOP: the file system does not fit; shrink it first\n");
+					goto out;
+				}
+			} else {
+				printf("gptwrite: STOP: entry %d shrinks and holds no ext4 that could be checked\n",
+				       i + 1);
+				goto out;
+			}
+		}
+	}
+	printf("gptwrite: %d entries in use, %d changed, checks passed\n", used, changes);
+	if (!do_write) {
+		printf("gptwrite: nothing written (no \"write\")\n");
+		ret = 0;
+		goto out;
+	}
+	if (!changes && !memcmp(cur, pri, sizeof(pri))) {
+		printf("gptwrite: the disk has this table already\n");
+		ret = 0;
+		goto out;
+	}
+	if (pwrite(fd, bak, sizeof(bak), (off_t)(sectors - 33) * GPT_SECTOR) != sizeof(bak) || fsync(fd) < 0) {
+		printf("gptwrite: writing the backup table: %s\n", strerror(errno));
+		goto out;
+	}
+	/* sectors 1 to 33: the protective MBR stays as it is */
+	if (pwrite(fd, pri + GPT_SECTOR, sizeof(pri) - GPT_SECTOR, GPT_SECTOR) !=
+	    (ssize_t)(sizeof(pri) - GPT_SECTOR) || fsync(fd) < 0) {
+		printf("gptwrite: writing the primary table: %s (the backup table is the new one)\n",
+		       strerror(errno));
+		goto out;
+	}
+	posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+	if (pread(fd, back, sizeof(pri), 0) != sizeof(pri) ||
+	    memcmp(back + GPT_SECTOR, pri + GPT_SECTOR, sizeof(pri) - GPT_SECTOR) ||
+	    pread(fd, back, sizeof(bak), (off_t)(sectors - 33) * GPT_SECTOR) != sizeof(bak) ||
+	    memcmp(back, bak, sizeof(bak))) {
+		printf("gptwrite: STOP: the table does not read back as written\n");
+		goto out;
+	}
+	printf("gptwrite: written and read back\n");
+	sync();
+	if (ioctl(fd, BLKRRPART) < 0)
+		printf("gptwrite: the kernel keeps the old table for now (%s): restart\n", strerror(errno));
+	else
+		printf("gptwrite: the kernel has read the new table\n");
+	ret = 0;
+out:
+	if (fd >= 0)
+		close(fd);
+	return ret;
+}
+
 static int init_main(void)
 {
 	static const struct { const char *src, *dir, *type; } fs[] = {
@@ -2979,15 +3791,37 @@ static int init_main(void)
 	pid = fork();
 	if (pid == 0)
 		_exit(charge_guard(adv));
-	if (access(ANDROID_INIT, X_OK) == 0) {
+	conf_read();
+	if (bc.menu) {
+		switch (boot_menu()) {
+		case BOOT_STOCK:
+			restart_to("recovery");
+			break;
+		case BOOT_OFF:
+			sync();
+			klog("init: power off");
+			reboot(RB_POWER_OFF);
+			break;
+		case BOOT_LINUX:
+			linux_boot();
+			klog("init: Linux did not start, serving the shell instead");
+			break;
+		case BOOT_ANDROID:
+			klog("init: handing over to Android");
+			android_boot();
+			klog("init: Android handover failed, serving the shell instead");
+			break;
+		}
+		rescue_mode();
+	} else if (access(ANDROID_INIT, X_OK) == 0) {
 		klog("init: %s present, handing over to Android", ANDROID_INIT);
 		android_boot();
 		/* only reached on failure, with the serial gadget back: serve the shell */
 		screen_quiet(0);
 		klog("init: Android handover failed, serving the shell instead");
 	}
-	klog("init: userspace up, serving /dev/ttyGS0");
-	return serve("/dev/ttyGS0");
+	klog("init: userspace up, serving %s", bc.shell_tty);
+	return serve(bc.shell_tty);
 }
 
 int main(int argc, char **argv)
@@ -3015,6 +3849,9 @@ int main(int argc, char **argv)
 	}
 	if (argc == 2 && !strcmp(argv[1], "restart"))
 		return restart();
+	/* restartto recovery: the boot slot (LineageOS 19.1); restartto bootloader: fastboot */
+	if (argc == 3 && !strcmp(argv[1], "restartto"))
+		return restart_to(argv[2]);
 	if (argc == 4 && !strcmp(argv[1], "nbdprobe"))
 		return nbdprobe(argv[2], atoi(argv[3]));
 	/* the pieces of the Android handover one by one, for testing them from the shell */
@@ -3024,6 +3861,51 @@ int main(int argc, char **argv)
 		return rule_subnet_to_main(argv[2], argv[3]) < 0;
 	if (argc == 3 && !strcmp(argv[1], "digholes"))
 		return dig_holes(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "ext4size")) {
+		uint64_t bytes;
+
+		if (ext4_size(argv[2], &bytes) < 0) {
+			printf("ext4size: %s: %s\n", argv[2], strerror(errno));
+			return 1;
+		}
+		return 0;
+	}
+	/*
+	 * run FILE: run the one command line that FILE holds, as the serial shell runs a
+	 * line (sh -c). The host sends a command as a file, which arrives with a checksum,
+	 * and starts it with this: toybox sh crashes on a script file (sh FILE).
+	 */
+	if (argc == 3 && !strcmp(argv[1], "run")) {
+		static char line[8192];
+		int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
+		ssize_t n = fd < 0 ? -1 : read(fd, line, sizeof(line) - 1);
+
+		if (n <= 0) {
+			printf("run: %s: %s\n", argv[2], n < 0 ? strerror(errno) : "empty");
+			return 126;
+		}
+		close(fd);
+		line[n] = 0;
+		line[strcspn(line, "\n")] = 0;
+		execl("/bin/sh", "sh", "-c", line, (char *)NULL);
+		printf("run: exec /bin/sh: %s\n", strerror(errno));
+		return 127;
+	}
+	/* minsize DEVICE MiB: exit 0 when the block device is at least that large */
+	if (argc == 4 && !strcmp(argv[1], "minsize")) {
+		uint64_t bytes = 0;
+		int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
+
+		if (fd < 0 || ioctl(fd, BLKGETSIZE64, &bytes) < 0) {
+			printf("minsize: %s: %s\n", argv[2], strerror(errno));
+			return 2;
+		}
+		close(fd);
+		printf("%s: %llu MiB\n", argv[2], (unsigned long long)(bytes >> 20));
+		return (bytes >> 20) >= strtoull(argv[3], NULL, 0) ? 0 : 1;
+	}
+	if ((argc == 5 || argc == 6) && !strcmp(argv[1], "gptwrite"))
+		return gpt_write(argv[2], argv[3], argv[4], argc == 6 && !strcmp(argv[5], "write"));
 	/* localimages MOUNTPOINT PARTITION DIR NAME[:ro|:MiB]...  (no cipher) */
 	if (argc >= 6 && !strcmp(argv[1], "localimages")) {
 		static struct local_image img[8];

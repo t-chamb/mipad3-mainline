@@ -35,3 +35,16 @@ android/device-xiaomi-cappu_ml/mesa-prebuilt/lib64/*.so
 android/device-xiaomi-cappu_ml/firmware/mediatek/mt8173/*.bin
 # Mesa libraries of an earlier layout, kept locally
 android/mesa-prebuilt/
+# partition table dumps of this particular tablet (disk and partition GUIDs), and run logs
+*.bin
+*.log
+# the GPU measurement programs once built, and the tablet's ssh host key for tablet-driver.sh
+userspace/tests/gpu-bench/known_hosts*
+userspace/tests/gpu-bench/fillbench
+userspace/tests/gpu-bench/compbench
+userspace/tests/gpu-bench/rendertest
+userspace/tests/gpu-bench/rendertest.host*
+userspace/tests/gpu-bench/ubotest
+userspace/tests/gpu-bench/deqp-cases*.txt
+userspace/tests/gpu-bench/rt/
+userspace/tests/gpu-bench/traces/

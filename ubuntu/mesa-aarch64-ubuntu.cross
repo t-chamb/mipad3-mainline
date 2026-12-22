@@ -1,0 +1,23 @@
+# Mesa for the tablet's Ubuntu 26.04 (aarch64, glibc), cross-built on the x86 host with
+# clang against the arm64 sysroot of build-sysroot.sh. The linker is binutils'
+# aarch64-linux-gnu-ld (comes with the host's cross gcc).
+[constants]
+sysroot = '/mnt/aosp/tmp/work/linux/sysroot'
+common = ['--target=aarch64-linux-gnu', '--sysroot=' + sysroot]
+pc = sysroot + '/usr/lib/aarch64-linux-gnu/pkgconfig:' + sysroot + '/usr/share/pkgconfig:' + sysroot + '/usr/lib/pkgconfig'
+
+[binaries]
+c = ['clang-21'] + common
+cpp = ['clang++-21'] + common
+ar = 'llvm-ar-21'
+strip = 'llvm-strip-21'
+pkg-config = ['env', 'PKG_CONFIG_LIBDIR=' + pc, 'PKG_CONFIG_SYSROOT_DIR=' + sysroot, '/usr/bin/pkg-config']
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'

@@ -1,8 +1,8 @@
 Mesa 26.3.1 for Android (aarch64), PowerVR Vulkan driver + zink, 2026-11-25
-(installed on 2026-11-26 after one GPU page fault in its first half hour, see the
-README; built from the patch series of item 6 since 2026-11-28. Moved up from 26.1.6,
-whose recipe is in mesa-BUILD-NOTES.txt; the build directories are separate, so the
-26.1.6 libraries can be rebuilt as they were)
+(installed on 2026-11-26 after one GPU page fault in its first half hour, see
+docs/bring-up-log.md of the bring-up notes, "Mesa 26.3.1"; built from the patch series of
+item 6 since 2026-11-28. Moved up from 26.1.6, whose recipe is in mesa-BUILD-NOTES.txt;
+the build directories are separate, so the 26.1.6 libraries can be rebuilt as they were)
 
 1. Host tools (need libclang-21-dev, libllvmspirvlib-21-dev, libclc-21-dev, llvm-21-dev;
    SPIRV-Tools libraries built from the Android tree's external/SPIRV-Tools into
@@ -85,8 +85,10 @@ whose recipe is in mesa-BUILD-NOTES.txt; the build directories are separate, so 
    green and magenta); 0007 writes shader stores through on the GX6250 (write-back
    stores lose data there). NOTES.txt in that directory has what each was for and what
    was measured. Nine more followed on 2026-12-21 (0008 to 0014, opaque draws in the
-   PowerVR driver; 0015 and 0016, uniform buffer loads from shared registers; measured
-   under Ubuntu, not yet in the Android build).
+   PowerVR driver; 0015 and 0016, uniform buffer loads from shared registers; written
+   and measured under Ubuntu). The Android libraries are built from all sixteen since
+   2026-12-21 (32b5d1f, github.com/t-chamb/mesa, branch cappu-26.3); LineageOS 24
+   reports "OpenGL ES 3.1 Mesa 26.3.1 (git-32b5d1f0c8)".
    Build as in 2 (ninja rebuilds what changed), then copy the four libraries to
    out-android/ and to device/xiaomi/cappu_ml/mesa-prebuilt/lib64/ under their installed
    names. For the PowerVR driver alone the target is

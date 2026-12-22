@@ -1,6 +1,7 @@
 #!/bin/bash
-# Pack the 7.4 spike kernel, the cappu DTB and a toybox initramfs into a boot.img for
-# `fastboot boot` (RAM only, nothing is written to the device). Header fields copy the
+# Pack the 7.4 spike kernel, the cappu DTB and a toybox initramfs into an Android boot
+# image for the recovery partition (this LK has no `fastboot boot`; nothing is written to
+# the device here). Header fields copy the
 # stock boot.img: base 0x40000000, kernel +0x80000, ramdisk +0x9000000, tags +0xe000000.
 set -e
 # S, O, DTS and OUT can be overridden from the environment (bisecting, device tree variants)
@@ -22,7 +23,7 @@ dtc -q -I dts -O dtb -o $OUT/mt8176-xiaomi-cappu.dtb $OUT/cappu.pp.dts
 
 cat $O/arch/arm64/boot/Image.gz $OUT/mt8176-xiaomi-cappu.dtb > $OUT/Image.gz-dtb
 
-# Rules from the stock LK's boot_linux_fdt (lk.bin at 0x41e1fd24, see README):
+# Rules from the stock LK's boot_linux_fdt (lk.bin at 0x41e1fd24, see docs/board.md):
 # - it copies the boot.img kernel to 0x45000000, takes the DTB from the LAST FDT magic
 #   in it, and gunzips the rest to 0x40080000 with a 0x1c00000 (28 MB) output limit;
 # - it aborts the boot if /chosen, /memory or /reserved-memory is missing, or if
@@ -95,4 +96,4 @@ python3 /mnt/aosp/lineage-19.1/system/tools/mkbootimg/mkbootimg.py \
   --cmdline "$CMDLINE" \
   -o $OUT/boot-spike.img
 ls -l $OUT/boot-spike.img
-echo "test with: fastboot boot $OUT/boot-spike.img   (RAM only; host side: screen /dev/ttyACM0)"
+echo "write it to the recovery partition, then: fastboot oem reboot-recovery (tools/spike-loop.sh does both; host side: screen /dev/ttyACM0)"

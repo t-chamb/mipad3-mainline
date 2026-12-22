@@ -1,3 +1,7 @@
+#!/system/bin/sh
+# Read display registers (DSI0/DSI1, MIPI TX, the mmsys config and the display path) under
+# the stock LineageOS 19.1 kernel through its dispsys debugfs file; run on the tablet as
+# root. Its output is docs/captures/los-display-registers.txt of the notes.
 D=/sys/kernel/debug/dispsys
 rd() { echo "regr_pa:$1" > $D; cat $D | grep -o 'regr_pa.*' ; }
 for base in 1401b000 1401c000; do for off in 00 04 08 0c 10 14 18 1c 20 24 28 2c 50 54 58 5c 60 64 90 100 104 108 110 114 118 11c 120 130; do rd $(printf '%x' $((0x$base + 0x$off))); done; done

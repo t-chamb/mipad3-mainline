@@ -1,0 +1,42 @@
+98
+renderer: zink Vulkan 1.2(PowerVR Rogue GX6250 (IMAGINATION_OPEN_SOURCE_MESA))
+version:  OpenGL ES 3.1 Mesa 26.3.1 (git-c85042196a)
+target:   1536x2048, 12 frames per case, median ms per pass
+
+dmabuf keep   nothing drawn                 7.06
+dmabuf keep   solid colour                 13.22
+dmabuf keep   GL texture, nearest          22.19
+dmabuf keep   GL texture, linear           21.67
+dmabuf keep   dmabuf texture, nearest      21.98
+dmabuf keep   dmabuf texture, linear       21.85
+dmabuf keep   half-size dmabuf, linear     22.03
+dmabuf clear  nothing drawn                 5.50
+dmabuf clear  solid colour                 10.06
+dmabuf clear  GL texture, nearest          20.00
+dmabuf clear  GL texture, linear           19.98
+dmabuf clear  dmabuf texture, nearest      20.13
+dmabuf clear  dmabuf texture, linear       20.21
+dmabuf clear  half-size dmabuf, linear     20.06
+native keep   nothing drawn                 7.18
+native keep   solid colour                 12.98
+native keep   GL texture, nearest          21.59
+native keep   GL texture, linear           21.61
+native keep   dmabuf texture, nearest      22.19
+native keep   dmabuf texture, linear       21.73
+native keep   half-size dmabuf, linear     22.24
+native clear  nothing drawn                 4.61
+native clear  solid colour                  9.77
+native clear  GL texture, nearest          19.79
+native clear  GL texture, linear           19.79
+native clear  dmabuf texture, nearest      20.01
+native clear  dmabuf texture, linear       19.97
+native clear  half-size dmabuf, linear     19.93
+native clear  half-size dmabuf, linear     20.00
+
+dmabuf target, old contents kept, dmabuf texture, linear:
+  1 opaque  layer               21.85
+  2 opaque  layers              39.39
+  4 opaque  layers              75.56
+  1 blended layer               22.81
+  2 blended layers              39.29
+  4 blended layers              76.03

@@ -1,0 +1,15 @@
+renderer: zink Vulkan 1.2(PowerVR Rogue GX6250 (IMAGINATION_OPEN_SOURCE_MESA))
+version:  OpenGL ES 2.0 Mesa 26.2.4-1ubuntu1~26.04.1
+dmabuf keep   nothing drawn                11.33
+dmabuf keep   solid colour                 17.57
+dmabuf keep   GL texture, nearest          25.14
+dmabuf keep   GL texture, linear           24.81
+dmabuf keep   dmabuf texture, nearest      26.75
+dmabuf keep   dmabuf texture, linear       24.54
+dmabuf keep   half-size dmabuf, linear     25.56
+  1 opaque  layer               26.13
+  2 opaque  layers              43.53
+  4 opaque  layers              79.32
+  1 blended layer               29.00
+  2 blended layers              47.31
+  4 blended layers              80.84

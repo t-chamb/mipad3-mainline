@@ -1,8 +1,9 @@
-# Bring-up layout: the first init of the boot image (cappu-helper) sets up dm-0..dm-3
-# (system, vendor, userdata, metadata) before it hands over to Android's init. Standalone
-# they are image files on the tablet's own storage (loop devices under dm-linear);
-# tethered, network block devices from a host under dm-crypt, so that only ciphertext
-# crosses the USB link.
+# Bring-up layout: the first init of the boot image (cappu-helper) sets up dm-0 to dm-4
+# (system, vendor, userdata, metadata, misc) before it hands over to Android's init. On
+# the tablet now they are LVM logical volumes in the volume group "cappu"; in the older
+# image-file mode they were image files on 19.1's data partition (loop devices under
+# dm-linear); tethered, network block devices from a host under dm-crypt, so that only
+# ciphertext crosses the USB link.
 #<src>            <mnt>    <type> <mnt_flags>                                    <fs_mgr_flags>
 /dev/block/dm-0   /system  ext4   ro                                             wait,first_stage_mount
 /dev/block/dm-1   /vendor  ext4   ro                                             wait,first_stage_mount

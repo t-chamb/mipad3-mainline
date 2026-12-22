@@ -1,8 +1,8 @@
 #!/system/bin/sh
 # Runs on the tablet (root): watches the overlay's frame interrupt count while the
-# display is on and reports the moment it stops advancing (twice in a row over 2 s with
-# flips being asked for), with the overlay's flow-control state. Exits 1 then, 0 after
-# SECONDS without that.
+# display is awake and reports the moment it stops advancing (three 2 s samples in a row
+# without a new interrupt while dumpsys power says Awake), with the overlay's flow-control
+# state. Exits 1 then, 0 after SECONDS without that.
 # usage: ovl-watch.sh SECONDS
 irqs() { grep "1400c000" /proc/interrupts | awk '{ print $2 }'; }
 end=$(( $(cut -d. -f1 /proc/uptime) + $1 )); bad=0; p=$(irqs)

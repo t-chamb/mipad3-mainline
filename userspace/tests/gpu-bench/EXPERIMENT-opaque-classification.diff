@@ -1,0 +1,86 @@
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * Copyright © 2024 Imagination Technologies Ltd.
+  *
+@@ -1069,7 +1070,8 @@
+       };
+       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
+       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
+-      if (!internal)
++      /* EXPERIMENT: with EXP_OPAQUE set, no sample check (a discard) in every shader */
++      if (!internal && !getenv("EXP_OPAQUE"))
+          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
+       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * Copyright © 2024 Imagination Technologies Ltd.
+  *
+@@ -553,7 +554,10 @@
+ 
+    nir_def *undef = nir_undef(b, 1, 32);
+ 
+-   nir_def *discard_cond = nir_is_helper_invocation(b, 1);
++   /* EXPERIMENT: with EXP_OPAQUE set, a shader is not treated as discarding at all
++    * (only right for shaders without discard on single-sampled targets)
++    */
++   nir_def *discard_cond = getenv("EXP_OPAQUE") ? NULL : nir_is_helper_invocation(b, 1);
+ 
+    /* Drop depth writes and discard cond if early fragment tests. */
+    if (shader->info.fs.early_fragment_tests) {
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * Copyright © 2022 Imagination Technologies Ltd.
+  *
+@@ -1381,6 +1382,11 @@
+    else
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
+ 
++   mesa_logi("EXP pipeline: pass_type %d (depth_feedback %d discard %d fbfetch %d: nir %d, colour write enable %d)",
++             fragment_state->pass_type, shader_data->fs.uses.depth_feedback,
++             shader_data->fs.uses.discard, shader_data->fs.uses.fbfetch,
++             fs ? 0 : 0, shader_data->fs.meta_present.color_write_enable);
++
+    /* We can't initialize it yet since we still need to generate the PDS
+     * programs so set it to `~0` to make sure that we set this up later on.
+     */
+@@ -2721,9 +2727,11 @@
+       if (state->ms)
+          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
+ 
+-      if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
+-          (state->cb && state->cb->color_write_enables !=
+-                           BITFIELD_MASK(MESA_VK_MAX_COLOR_ATTACHMENTS))) {
++      /* EXPERIMENT: with EXP_OPAQUE set, dynamic colour write enable is taken as "all on" */
++      if (!getenv("EXP_OPAQUE") &&
++          (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
++           (state->cb && state->cb->color_write_enables !=
++                            BITFIELD_MASK(MESA_VK_MAX_COLOR_ATTACHMENTS)))) {
+          data->fs.meta_present.color_write_enable = true;
+       }
+ 
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -7077,6 +7077,13 @@
+     * of the code. E.g. the dcmpmode, and sop1/2/3. Could we do this earlier?
+     */
+ 
++   {
++      static int exp_n;
++      if (exp_n++ < 24)
++         mesa_logi("EXP draw: pipeline pass_type %d, depth compare %d write %d, logic op %d, skip_fs %d",
++                   fragment_shader_state->pass_type, ds_state.depth.compare_op,
++                   ds_state.depth.write_enable, dynamic_state->cb.logic_op_enable, skip_fs);
++   }
+    pvr_csb_pack (&common_a, TA_STATE_ISPA, ispa) {
+       ispa.pointlinewidth = line_width;
+ 

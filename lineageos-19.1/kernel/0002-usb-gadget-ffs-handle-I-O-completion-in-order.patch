@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Keeping <john@metanate.com>
+Date: Tue, 12 Sep 2017 10:24:40 +0100
+Subject: [PATCH 2/3] usb: gadget: ffs: handle I/O completion in-order
+
+By submitting completed transfers to the system workqueue there is no
+guarantee that completion events will be queued up in the correct order,
+as in multi-processor systems there is a thread running for each
+processor and the work items are not bound to a particular core.
+
+This means that several completions are in the queue at the same time,
+they may be processed in parallel and complete out of order, resulting
+in data appearing corrupt when read by userspace.
+
+Create a single-threaded workqueue for FunctionFS so that data completed
+requests is passed to userspace in the order in which they complete.
+
+Acked-by: Michal Nazarewicz <mina86@mina86.com>
+Signed-off-by: John Keeping <john@metanate.com>
+Signed-off-by: Felipe Balbi <felipe.balbi@linux.intel.com>
+(cherry picked from commit addfc5823dbf3e6ed400e98e49c7e64b10e191d6)
+[ 3.18: struct ffs_io_data has no pointer to its ffs_data yet (upstream
+  got it with the eventfd notification), so add it and set it where an
+  asynchronous request is queued ]
+---
+ drivers/usb/gadget/function/f_fs.c | 20 ++++++++++++++++----
+ drivers/usb/gadget/function/u_fs.h |  3 +++
+ 2 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/usb/gadget/function/f_fs.c b/drivers/usb/gadget/function/f_fs.c
+index cde8b8195..3034be8ff 100644
+--- a/drivers/usb/gadget/function/f_fs.c
++++ b/drivers/usb/gadget/function/f_fs.c
+@@ -43,7 +43,8 @@
+ static void ffs_data_get(struct ffs_data *ffs);
+ static void ffs_data_put(struct ffs_data *ffs);
+ /* Creates new ffs_data object. */
+-static struct ffs_data *__must_check ffs_data_new(void) __attribute__((malloc));
++static struct ffs_data *__must_check ffs_data_new(const char *dev_name)
++	__attribute__((malloc));
+ 
+ /* Opened counter handling. */
+ static void ffs_data_opened(struct ffs_data *ffs);
+@@ -155,6 +156,8 @@ struct ffs_io_data {
+ 
+ 	struct usb_ep *ep;
+ 	struct usb_request *req;
++
++	struct ffs_data *ffs;
+ };
+ 
+ struct ffs_desc_helper {
+@@ -699,11 +702,12 @@ static void ffs_epfile_async_io_complete(struct usb_ep *_ep,
+ 					 struct usb_request *req)
+ {
+ 	struct ffs_io_data *io_data = req->context;
++	struct ffs_data *ffs = io_data->ffs;
+ 
+ 	ENTER();
+ 
+ 	INIT_WORK(&io_data->work, ffs_user_copy_worker);
+-	schedule_work(&io_data->work);
++	queue_work(ffs->io_completion_wq, &io_data->work);
+ }
+ 
+ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
+@@ -868,6 +872,7 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
+ 			io_data->buf = data;
+ 			io_data->ep = ep->ep;
+ 			io_data->req = req;
++			io_data->ffs = epfile->ffs;
+ 
+ 			req->context  = io_data;
+ 			req->complete = ffs_epfile_async_io_complete;
+@@ -1409,7 +1414,7 @@ ffs_fs_mount(struct file_system_type *t, int flags,
+ 	if (unlikely(ret < 0))
+ 		return ERR_PTR(ret);
+ 
+-	ffs = ffs_data_new();
++	ffs = ffs_data_new(dev_name);
+ 	if (unlikely(!ffs))
+ 		return ERR_PTR(-ENOMEM);
+ 	ffs->file_perms = data.perms;
+@@ -1515,6 +1520,7 @@ static void ffs_data_put(struct ffs_data *ffs)
+ 		ffs_data_clear(ffs);
+ 		BUG_ON(waitqueue_active(&ffs->ev.waitq) ||
+ 		       waitqueue_active(&ffs->ep0req_completion.wait));
++		destroy_workqueue(ffs->io_completion_wq);
+ 		kfree(ffs->dev_name);
+ 		kfree(ffs);
+ 	}
+@@ -1533,7 +1539,7 @@ static void ffs_data_closed(struct ffs_data *ffs)
+ 	ffs_data_put(ffs);
+ }
+ 
+-static struct ffs_data *ffs_data_new(void)
++static struct ffs_data *ffs_data_new(const char *dev_name)
+ {
+ 	struct ffs_data *ffs = kzalloc(sizeof *ffs, GFP_KERNEL);
+ 	if (unlikely(!ffs))
+@@ -1541,6 +1547,12 @@ static struct ffs_data *ffs_data_new(void)
+ 
+ 	ENTER();
+ 
++	ffs->io_completion_wq = alloc_ordered_workqueue("%s", 0, dev_name);
++	if (!ffs->io_completion_wq) {
++		kfree(ffs);
++		return NULL;
++	}
++
+ 	atomic_set(&ffs->ref, 1);
+ 	atomic_set(&ffs->opened, 0);
+ 	ffs->state = FFS_READ_DESCRIPTORS;
+diff --git a/drivers/usb/gadget/function/u_fs.h b/drivers/usb/gadget/function/u_fs.h
+index 7f7393ec7..ac3b350df 100644
+--- a/drivers/usb/gadget/function/u_fs.h
++++ b/drivers/usb/gadget/function/u_fs.h
+@@ -206,6 +206,9 @@ struct ffs_data {
+ 	/* Private data for our user (ie. gadget).  Managed by user. */
+ 	void				*private_data;
+ 
++	/* completed asynchronous requests go to user space in their order */
++	struct workqueue_struct		*io_completion_wq;
++
+ 	/* filled by __ffs_data_got_descs() */
+ 	/*
+ 	 * raw_descs is what you kfree, real_descs points inside of raw_descs,

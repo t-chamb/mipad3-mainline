@@ -1,7 +1,9 @@
 #!/bin/bash
-# On-tablet test sequence for the Mi Pad 3 sound card, lowest level first.
+# Test sequence for the Mi Pad 3 sound card, lowest level first, run on the host and
+# driving the tablet over adb.
 # Written from the sources before the card first played, so the expectations in it are
-# predictions; what was measured is in the README ("The rest of the hardware", Audio).
+# predictions; what was measured is in docs/bring-up-log.md ("The rest of the hardware",
+# Audio).
 # Run one step at a time and read its output:
 #     ./audio-test.sh <step>          steps: see the list at the bottom (./audio-test.sh)
 #
@@ -9,8 +11,9 @@
 # and nxp,tfa9891, both in the kernel branch) under an Android image from before it:
 # the old audio policy has no PCM device for the speaker, so the HAL asks for card 0
 # device 0 playback, which this card does not have, and leaves the card alone. Nothing
-# but these commands touches the mixer. Boot the kernel with "fastboot boot" (RAM only)
-# the first time: the command line has oops=panic.
+# but these commands touches the mixer. The command line has oops=panic. This LK has no
+# "fastboot boot": the image goes into the recovery slot (docs/bring-up-log.md, "First
+# boot results (2026-11-21)").
 # Stage A (a1..a4) wants the Android image with the card's audio policy (device tree,
 # audio/). The tones come from gen-tones.py.
 #
@@ -24,6 +27,9 @@
 # TOOLS: where tinymix/tinyplay/tinycap/tinypcminfo are on the tablet. Stage K: build
 # them in the LineageOS tree (m tinymix tinyplay tinycap tinypcminfo) and let step k0
 # push them; they need /system/lib64/libtinyalsa.so, which k0 checks. Stage A: /vendor/bin.
+# SERIAL: the adb device (default 10.77.0.2:5555). ANDROID_PRODUCT_OUT: the product
+# directory of the LineageOS build; the default is its path on the machine this was
+# written on.
 set -u
 ADB="adb -s ${SERIAL:-10.77.0.2:5555}"
 HERE=$(cd "$(dirname "$0")" && pwd)

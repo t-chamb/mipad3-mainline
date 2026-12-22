@@ -2,14 +2,18 @@
 
 Small programs written to test one thing each on the tablet. They are records of what
 was measured, in the state they were last used; none of them is a test suite to run
-unattended. Each source file starts with a comment that lists its options.
+unattended. Each program starts with a comment that says what it does and lists its
+options, if it has any.
 
 The files directly in this directory and in `android/` are the earliest ones (a
 triangle through Vulkan and through OpenGL ES, a look at what Android's Vulkan loader
-and EGL hand out, a GPU power race). The README of the repository describes them where
-they were used.
+and EGL hand out, a GPU power race). The bring-up log,
+[docs/bring-up-log.md](../../docs/bring-up-log.md), describes them where they were used;
+`android/vk_exts.c` and `android/vk_pmrace.c` are not named there, and their header
+comments say what they do.
 
-Two toolchains build everything below:
+Two toolchains build the C programs below, except those of `gpu-bench/`, which has a
+build script of its own:
 
 - `aarch64-linux-gnu-gcc` for static programs that run on any userspace. Where a program
   uses the V4L2 or media controller interface it is built against the uapi headers of
@@ -26,7 +30,7 @@ layout (`VK_EXT_image_drm_format_modifier`): single-plane images that start at a
 offset in their memory, offsets the hardware cannot address, two- and three-plane
 images, views of single planes. This is the path a hardware-decoded video frame takes
 into the GPU. It prints PASS or FAIL per check. The Mesa patches it was written for are
-in `android/mesa-26.3-cappu/`.
+in [`android/mesa-26.3-cappu/`](../../android/mesa-26.3-cappu/).
 
 `asrace.c` is the reproducer for the compute stores the driver loses on the GX6250
 (patch 0007 there, and the notes next to it). It runs one of vkplanes' checks in a
@@ -100,7 +104,8 @@ delimiters, filler data and prefix NAL units; VP8 and VP9, with odd sizes (641x3
 VP9 with `show_existing_frame`; and streams that change resolution on key frames and
 between them.
 
-For the panel's size (README, "Video at the panel's size"):
+For the panel's size ([docs/bring-up-log.md](../../docs/bring-up-log.md), "Video at the
+panel's size"):
 
 - `CodecCaps.java` prints, for every video codec of Android's codec list, the sizes,
   the performance points and, for each `WxH@fps` given, whether the size, the size at
@@ -138,19 +143,36 @@ and the same for the helpers. These carry a GPL-2.0 line.
 branch and of libcutils' use of it: mapping rules after a protection mask, passing the
 descriptor to another process, pin and unpin, purging by the shrinker and under real
 memory pressure, and the NDK's `ASharedMemory` on top. It exits with the number of
-failed checks.
+failed checks. It has run only in an x86_64 KVM guest with a kernel built from the
+same tree, as a static binary without the `ndk` test; the `cappu-ashmem` kernel has not
+run on the tablet ([docs/bring-up-log.md](../../docs/bring-up-log.md), "Shared memory
+(ashmem), lost compute stores, and a battery that shut Android down").
 
 ```sh
 $NDK/aarch64-linux-android34-clang -O2 -Wall -o ashmem-test ashmem-test.c -landroid
-aarch64-linux-gnu-gcc -static -O2 -Wall -o ashmem-test ashmem-test.c    # for a test VM, no ndk test
+gcc -static -O2 -Wall -o ashmem-test ashmem-test.c    # for the x86_64 test VM, no ndk test
 ```
 
 ## colour/
 
-Do the colours of a video on the panel match the video? `colourcheck.py` takes a
-screenshot of a clip of 8 by 4 flat colour patches on the panel and the clip itself, decodes the
-clip's first frame with ffmpeg, and reports which conversion (BT.601, BT.709 or BT.2020
-matrix, narrow or full range, and what SurfaceFlinger does to the layer afterwards)
-explains the screenshot, against the one expected. `expect.py` derives the expected one
+`colourcheck.py` checks whether the colours of a video on the panel match the video. It
+takes a screenshot of a clip of 8 by 4 flat colour patches on the panel and the clip
+itself, decodes the clip's first frame with ffmpeg, and reports which conversion
+(BT.601, BT.709 or BT.2020 matrix, narrow or full range, and what SurfaceFlinger does to
+the layer afterwards) explains the screenshot, against the one expected. `expect.py` derives the expected one
 from the layer's dataspace and from the clip's own colour tags. Host tools: Python 3
 with numpy and Pillow, ffmpeg and ffprobe.
+
+## gpu-bench/
+
+The measurements behind patches 0008 to 0016 of the Mesa series, discussed in
+[`android/mesa-26.3-cappu/NOTES.txt`](../../android/mesa-26.3-cappu/NOTES.txt). On the
+tablet they ran under Ubuntu, OpenGL ES through zink on the PowerVR Vulkan driver.
+`fillbench` and `compbench` time what a compositor's full-screen passes cost,
+`rendertest` and `rtcmp.py` compare off-screen scenes between two drivers pixel for
+pixel, `ubotest` checks which uniform words arrive, the `deqp-*.py` scripts choose,
+run and compare dEQP-VK cases, and the `trace-*.sh` scripts record the GPU scheduler
+in the Wayland session. `build-bench.sh` builds the programs for the tablet with clang
+against an arm64 sysroot of the tablet's Ubuntu (`ubuntu/build-sysroot.sh`), and
+`tablet-driver.sh` runs them on the tablet with a driver build that is not installed.
+[gpu-bench/README.md](gpu-bench/README.md) has the details.

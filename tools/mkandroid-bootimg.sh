@@ -1,17 +1,22 @@
 #!/bin/bash
-# Pack a boot image that starts Android on the Mi Pad 3 from images served by the host:
-# the spike kernel and device tree, and Android's first-stage ramdisk with cappu-helper
-# put in front of init. The helper brings up the USB network link and the network block
-# devices, then runs Android's init (kept as /init.real). Never flashes.
-# usage: [CONF=FILE] [IMG=NAME] mkandroid-bootimg.sh [RAMDISK]
+# Pack a boot image that starts Android on the Mi Pad 3: the spike kernel and device tree,
+# and Android's first-stage ramdisk with cappu-helper put in front of init. The helper does
+# what CONF says (the USB network link and block devices from the host, image files, or
+# LVM volumes and the boot menu), then runs Android's init (kept as /init.real). Never
+# flashes. S and O reach mkspike-bootimg.sh from the environment.
+# usage: [CONF=FILE] [IMG=NAME] [TOOLS=DIR] mkandroid-bootimg.sh [RAMDISK]
 #   RAMDISK: default, the ramdisk.img of the cappu_ml build
-#   CONF: what the helper is to do (default android-boot.conf: block devices from the
-#         host; android-boot-local.conf: image files on the tablet's own storage)
+#   CONF: what the helper is to do. android-boot.conf (the default): block devices from the
+#         host; android-boot-local.conf: image files on 19.1's data partition (superseded
+#         on 2026-12-20); android-boot-lvm.conf, android-boot-lvm-linux.conf and
+#         android-boot-rescue.conf: the LVM volumes and the boot menu, whose default is
+#         LineageOS 24, Linux or the rescue shell
+#   TOOLS: for a CONF with an "lvm" line, the static lvm and e2fsprogs (default
+#         multiboot/out/arm64, from multiboot/build-tools.sh)
 #   IMG: name of the result under spike/ (default boot-android.img)
 set -e
 W=/mnt/aosp/tmp/work
 D=/mnt/aosp/mainline/mipad3-dts
-S=/mnt/aosp/mainline/src/linux
 T=$W/toybox-build/toybox
 OUT=$D/spike
 RD=${1:-/mnt/aosp/lineage-24.0/out/target/product/cappu_ml/ramdisk.img}
@@ -19,6 +24,17 @@ RD=${1:-/mnt/aosp/lineage-24.0/out/target/product/cappu_ml/ramdisk.img}
 
 # kernel + DTB (and the checks against LK's rules) come from the spike packer
 $W/mkspike-bootimg.sh > $OUT/mkspike.log 2>&1 || { grep FAIL $OUT/mkspike.log; exit 1; }
+
+# multi-boot (a configuration with an "lvm" line): lvm and the file system tools go
+# into the ramdisk, static arm64 builds from multiboot/build-tools.sh
+X=${TOOLS:-$W/multiboot/out/arm64}
+LVMCONF=0
+if grep -q '^lvm ' "${CONF:-$W/android-boot.conf}"; then
+  LVMCONF=1
+  for b in lvm e2fsck resize2fs mke2fs tune2fs dumpe2fs; do
+    [ -x $X/$b ] || { echo "no $X/$b: run multiboot/build-tools.sh first" >&2; exit 1; }
+  done
+fi
 
 R=$OUT/android-ramdisk
 rm -rf $R && mkdir -p $R
@@ -45,8 +61,17 @@ esac | (cd $R && cpio -idm --no-absolute-filenames --quiet 2>/dev/null) || true
   echo "dir /bin 0755 0 0"
   echo "file /bin/toybox $T 0755 0 0"
   for a in sh ls cat dmesg mount umount ps; do echo "slink /bin/$a toybox 0777 0 0"; done
+  # the rescue shell of a multi-boot image is worked in: every command toybox has
+  [ $LVMCONF = 1 ] && for a in $(qemu-aarch64-static $T); do
+    [ "$a" = toybox ] || echo "slink /bin/$a toybox 0777 0 0"
+  done
   echo "file /bin/cappu-helper $W/cappu-init/cappu-helper 0755 0 0"
   for d in tmp mnt lib lib/firmware lib/firmware/brcm lib/firmware/powervr; do echo "dir /$d 0755 0 0"; done
+  if [ $LVMCONF = 1 ]; then
+    for d in etc etc/lvm run newroot; do echo "dir /$d 0755 0 0"; done
+    for b in lvm e2fsck resize2fs mke2fs tune2fs dumpe2fs; do echo "file /bin/$b $X/$b 0755 0 0"; done
+    echo "file /etc/lvm/lvm.conf $W/multiboot/ondevice/lvm.conf 0644 0 0"
+  fi
   # firmware for the drivers that probe before /vendor is there
   FW=/mnt/aosp/lineage-19.1/vendor/xiaomi/cappu/proprietary/etc/firmware
   echo "file /lib/firmware/powervr/rogue_4.40.2.51_v1.fw /mnt/aosp/mainline/firmware/rogue_4.40.2.51_v1.fw 0644 0 0"

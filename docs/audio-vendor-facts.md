@@ -93,8 +93,8 @@ muxes the seven I2S pins above.
 
 ## 2. RT5659
 
-The codec is on `i2c6` (`i2c@11013000`) at 0x1b; `i2c-devices.txt` of this repository lists it
-as "9-001b rt5659" under the stock kernel.
+The codec is on `i2c6` (`i2c@11013000`) at 0x1b; [captures/i2c-devices.txt](captures/i2c-devices.txt)
+lists it as "9-001b rt5659" under the stock kernel.
 
 ### Power, reset, interrupt
 
@@ -112,7 +112,7 @@ as "9-001b rt5659" under the stock kernel.
 - The rails matter beyond audio. The bootloader leaves GPIO34 and GPIO35 muxed to PCM0, so the
   codec is unpowered, and the unpowered codec holds SDA and SCL of this bus low, which also
   takes the USB-C controller (TUSB320) off the bus. Either rail on frees the bus (measured;
-  README, "USB power in the spike").
+  [bring-up-log.md](bring-up-log.md), "USB power in the spike").
 - VGP2: on mainline it is the cameras' I/O supply, held at 1.8 V by the device tree, whose
   comment calls this tablet a "p2" board; the codec node has no such supply. On 2026-11-26 the
   regulators on mainline read `codec_1v8` and `codec_ldo` enabled and VGP2 disabled, and the
@@ -281,7 +281,8 @@ a directory are under `hardware/interfaces/audio/aidl/default/`.
   (`primary/StreamPrimary.cpp:275-283`). Not settled: whether it does for a mixed output.
 - Modules are created from the policy XML (`main.cpp:79-99`). The policy has to name the three
   modules the HAL's APEX declares (default, r_submix, bluetooth), or audioserver waits for ever
-  for the missing one (README, "Audio policy").
+  for the missing one ([bring-up-log.md](bring-up-log.md), "LineageOS 24 with the framework",
+  item "Audio policy").
 - Other HALs in the tree, not used: `device/generic/goldfish/hals/audio` (HIDL 7.x on tinyalsa,
   specific to the emulator), `hardware/libhardware/modules/audio` (a stub) and `usbaudio`,
   `system/media/audio_route` (the library a routing HAL would use).

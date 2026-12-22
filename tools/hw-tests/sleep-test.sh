@@ -1,8 +1,8 @@
 #!/bin/bash
 # Host side of the staged sleep tests for the Mi Pad 3 (LineageOS 24, mainline kernel).
 # Written from the sources before the first run, so every expectation below is a
-# prediction; what happened is in the README ("The rest of the hardware", Sleep, for 0
-# to E; "Deep sleep" for F to I).
+# prediction; what happened is in docs/bring-up-log.md ("The rest of the hardware",
+# Sleep, for 0 to E; "Deep sleep" for F to I).
 #
 #   sleep-test.sh STAGE [ARGS]      one stage; prints RESULT: PASS | FAIL | RESET | LOST
 #
@@ -65,6 +65,10 @@
 # LOST means nothing answered in time: wait for the tablet's own dead-man (150 s of awake
 # time, then it restarts itself) and for the watchdog; only after that is it a case for
 # the Power key.
+#
+# ADB_ADDR: the adb device (default 10.77.0.2:5555). OUT: where the logs go (default runs/
+# beside this script). LINKUP: tools/link-up.sh; the default is its path on the machine
+# this was written on.
 set -u
 N=${ADB_ADDR:-10.77.0.2:5555}; A="adb -s $N"
 HERE=$(cd "$(dirname "$0")" && pwd)

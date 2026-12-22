@@ -1,0 +1,54 @@
+== unchanged behaviour
+      5 MESA: info: EXP pipeline: pass_type 2 (depth_feedback 0 discard 1 fbfetch 1: nir 0, colour write enable 1)
+dmabuf keep   nothing drawn                 7.09
+dmabuf keep   solid colour                 13.70
+dmabuf keep   GL texture, nearest          22.08
+dmabuf keep   GL texture, linear           22.26
+dmabuf keep   dmabuf texture, nearest      21.95
+dmabuf keep   dmabuf texture, linear       22.32
+dmabuf keep   half-size dmabuf, linear     22.55
+  1 opaque  layer               22.11
+  2 opaque  layers              40.17
+  4 opaque  layers              75.43
+  1 blended layer               22.41
+  2 blended layers              40.79
+  4 blended layers              75.95
+== EXP_OPAQUE=1
+      5 MESA: info: EXP pipeline: pass_type 1 (depth_feedback 0 discard 0 fbfetch 1: nir 0, colour write enable 1)
+dmabuf keep   nothing drawn                 6.86
+dmabuf keep   solid colour                 10.40
+dmabuf keep   GL texture, nearest          22.15
+dmabuf keep   GL texture, linear           22.43
+dmabuf keep   dmabuf texture, nearest      22.06
+dmabuf keep   dmabuf texture, linear       21.82
+dmabuf keep   half-size dmabuf, linear     21.83
+  1 opaque  layer               21.87
+  2 opaque  layers              39.23
+  4 opaque  layers              75.66
+  1 blended layer               22.14
+  2 blended layers              39.20
+  4 blended layers              75.92
+== EXP_OPAQUE=1
+      4 MESA: info: EXP pipeline: pass_type 0 (depth_feedback 0 discard 0 fbfetch 0: nir 0, colour write enable 0)
+      1 MESA: info: EXP pipeline: pass_type 1 (depth_feedback 0 discard 0 fbfetch 1: nir 0, colour write enable 0)
+dmabuf keep   nothing drawn                 6.17
+dmabuf keep   solid colour                  7.39
+dmabuf keep   GL texture, nearest          21.31
+dmabuf keep   GL texture, linear           20.49
+dmabuf keep   dmabuf texture, nearest      21.00
+dmabuf keep   dmabuf texture, linear       20.84
+dmabuf keep   half-size dmabuf, linear     20.56
+dmabuf clear  nothing drawn                 5.72
+dmabuf clear  solid colour                  6.20
+dmabuf clear  GL texture, nearest          20.03
+dmabuf clear  GL texture, linear           19.91
+dmabuf clear  dmabuf texture, nearest      20.08
+dmabuf clear  dmabuf texture, linear       20.04
+dmabuf clear  half-size dmabuf, linear     20.23
+dmabuf target, old contents kept, dmabuf texture, linear:
+  1 opaque  layer               20.59
+  2 opaque  layers              21.01
+  4 opaque  layers              20.54
+  1 blended layer               21.88
+  2 blended layers              39.88
+  4 blended layers              76.32

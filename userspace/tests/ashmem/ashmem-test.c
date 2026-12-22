@@ -1,5 +1,7 @@
 /*
- * ashmem-test: unit test of the ashmem driver and of libcutils' use of it, run as root on the tablet.
+ * ashmem-test: unit test of the ashmem driver and of libcutils' use of it, meant to run as
+ * root on the tablet; so far it has run only in a virtual machine (x86-64, KVM) with the
+ * cappu-ashmem kernel.
  *
  *   ashmem-test basic     create, name, size, prot mask, mmap rules (read-only shared
  *                         mappings after SET_PROT_MASK, VM_MAYWRITE gone for mprotect and

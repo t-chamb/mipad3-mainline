@@ -1,3 +1,4 @@
+#!/system/bin/sh
 # Runs on the tablet with the display asleep: drive the panel supply enables by hand and
 # watch the TPS65132's voltage registers. GPIO8 = ENP, GPIO13 = ENN, GPIO71 = 1.8 V.
 t() { cut -d" " -f1 /proc/uptime; }

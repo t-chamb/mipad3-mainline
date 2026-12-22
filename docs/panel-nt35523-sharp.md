@@ -1,7 +1,16 @@
 # Mi Pad 3 panel: Sharp 1536x2048, NT35523 (spec for a mainline DRM panel driver)
 
-Source: the stock LCM driver,
-`/mnt/aosp/kbuild-gcc/src/drivers/misc/mediatek/lcm/nt35523_wqxga_dsi_vdo_sharp/`.
+Written from the vendor driver before `panel-novatek-nt35523` existed. The "Mainline gaps"
+list at the end is closed: dual-link DSI, UFOE in left/right mode and the panel driver have
+worked since 2026-11-22 ([bring-up-log.md](bring-up-log.md), "Display on mainline DRM:
+dual-link DSI works (2026-11-22)"), and SMI and the IOMMU have been enabled since the same
+day ([bring-up-log.md](bring-up-log.md), "Display behind the IOMMU, and Vulkan on the panel
+(2026-11-22)"). The path that runs has SPLIT1 between UFOE and the two DSI links, which
+the list below leaves out, and its panel mode is not the vendor's timings below: the log
+section on dual-link DSI has the mode and the reason.
+
+Source: the stock LCM driver, `drivers/misc/mediatek/lcm/nt35523_wqxga_dsi_vdo_sharp/` in
+the stock 3.18 kernel sources (a local copy, not in this repository).
 
 ## Link
 

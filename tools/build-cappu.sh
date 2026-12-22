@@ -1,5 +1,7 @@
 #!/bin/bash
-# Build the 7.4 spike kernel for the Mi Pad 3 and a fastboot-bootable image. Never flashes.
+# Build the 7.4 kernel for the Mi Pad 3 (Image.gz and the modules) from the arm64 defconfig
+# and the cappu-*.config fragments. The device tree is compiled by mkspike-bootimg.sh.
+# Packs nothing and never flashes.
 set -e
 # S: kernel source tree, O: build directory (both can be set from the environment, for a
 # build of another worktree that leaves the usual build directory alone); made absolute,

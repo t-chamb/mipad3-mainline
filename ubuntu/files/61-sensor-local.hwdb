@@ -1,0 +1,10 @@
+# Xiaomi Mi Pad 3 (xiaomi,cappu), BMI160 accelerometer.
+#
+# The device tree's mount-matrix follows the kernel binding (iio/mount-matrix.txt) and
+# Android: held upright the tablet reads +g on y, with its left edge down +g on x.
+# iio-sensor-proxy (orientation.c) takes y > 0 as "bottom-up" and x > 0 as "left-up",
+# the opposite sign on both axes, so with the kernel's matrix the screen is turned
+# upside down. This is the device tree's matrix (0, 1, 0; 1, 0, 0; 0, 0, -1) turned half
+# a turn about z; z keeps its sign, so face-up and face-down stay as they are.
+sensor:modalias:of:NimuT*Cbosch,bmi160:*
+ ACCEL_MOUNT_MATRIX=0, -1, 0; -1, 0, 0; 0, 0, -1

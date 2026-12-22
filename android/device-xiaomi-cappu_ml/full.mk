@@ -84,7 +84,8 @@ PRODUCT_COPY_FILES += \
 # Hardware video decode: the MT8173 decoder (mtk-vcodec-dec) through v4l2_codec2's
 # AIDL Codec2 service, with its MT21C output converted to YV12 or NV12 on the CPU (libmt21c,
 # device/xiaomi/cappu_ml/mt21c; init.cappu.rc picks the layout for the rendering stack).
-# See "Hardware video" in the README of the bring-up notes.
+# See "Hardware video" in docs/bring-up-log.md of the bring-up notes
+# (github.com/t-chamb/mipad3-mainline).
 PRODUCT_SOONG_NAMESPACES += external/v4l2_codec2
 PRODUCT_PACKAGES += \
     android.hardware.media.c2-service-v4l2 \

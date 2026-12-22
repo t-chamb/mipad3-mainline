@@ -4,8 +4,8 @@
      decoder writes MT21C, which V4L2Decoder converts on the CPU (libmt21c) to NV12 for
      the GPU rendering stack or YV12 for SwiftShader (ro.vendor.v4l2_codec2.mt21c.
      output_format, set by init.cappu.rc), so the limits below are set by the converter
-     as much as by the hardware; see "Hardware video" in the README of the bring-up
-     notes.
+     as much as by the hardware; see "Hardware video" in docs/bring-up-log.md of the
+     bring-up notes (github.com/t-chamb/mipad3-mainline).
 
      The decoders go up to the panel, 1536x2048 and 2048x1536 (12288 macroblocks): all
      three decode it bit-exact, and flat out through MediaCodec to a Surface at 53 to 57
@@ -29,7 +29,8 @@
      wrong (a stream that sends the map once: 1 of 90 frames as libvpx decodes them, at
      1280x720 as at the panel size; 90 of 90 at 1024 pixels wide and less): the VPU
      firmware keeps the map in the decoder's SRAM, with room for 64 macroblocks a row,
-     and the kernel cannot move it (notes README, "Video at the panel's size").
+     and the kernel cannot move it (docs/bring-up-log.md of the bring-up notes, "Video
+     at the panel's size").
      Encoding: about 3 dB less chroma PSNR than libvpx at the same bitrate, and portrait
      sizes taller than 1088 lines fail at start, which CCodec does not catch at configure.
 -->

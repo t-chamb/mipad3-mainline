@@ -7,8 +7,11 @@ own description. This file is about what they were for and what was measured on 
 tablet. The same commits are a branch of a Mesa fork: github.com/t-chamb/mesa, branch
 cappu-26.3.
 
-0001 to 0007 are in the Android build. 0008 to 0016 were written and measured under
-Ubuntu 26.04 on the same tablet; Android's Mesa libraries have not been rebuilt with them.
+All sixteen are in the Android build since 2026-12-21: the prebuilt libraries of the
+device tree were rebuilt from 32b5d1f, and LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.1
+(git-32b5d1f0c8)". 0008 to 0016 were written and measured under Ubuntu 26.04 on the same
+tablet; the Ubuntu package mesa-cappu (26.3.1+cappu16.g32b5d1f-1) is built from 32b5d1f
+as well.
 
 Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
 -------------------------------------------------------------------
@@ -285,7 +288,10 @@ runs, three without and three with.
 
 Open:
   - Nothing of 0008 to 0016 has been sent upstream, and neither have the zink bug and
-    the three GX6250 fixes for main.
+    the three GX6250 fixes for main. The ports to main are branches of
+    github.com/t-chamb/mesa on a9441627c9a: pvr-gx6250-pdsc-fixes (the three fixes),
+    pvr-gx6250-fixes-opaque (those and 0008 to 0014) and pvr-ubo-preload (the three
+    fixes and 0015, 0016). Merge requests for them are written but not submitted.
   - The fragment metadata is uploaded again when the blend constants, the front face or
     the colour write enables change, but not when only a dynamic sample mask, alpha to
     coverage or sample count does. That was so before the series and is left alone.

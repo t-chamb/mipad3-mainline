@@ -1,7 +1,13 @@
 #!/bin/bash
-# Copy the working scripts from the scratch directory into this directory, with the
-# tablet's serial number taken out: the copies read it from ANDROID_SERIAL, which
-# tools/local.env (not tracked) may set.
+# Bring this repository up to date from the places the work is done: the scripts of the
+# scratch directory into tools/ (with the tablet's serial number taken out: the copies
+# read it from ANDROID_SERIAL, which tools/local.env, not tracked, may set), the
+# multi-boot tools into tools/multiboot/, the Ubuntu scripts into ubuntu/, the GPU
+# measurements into userspace/tests/gpu-bench/, LineageOS 19.1's kernel patches and build
+# scripts into lineageos-19.1/, the LineageOS 24 device tree and the changes to other
+# projects of the Android tree into android/, the Mesa recipes and series, and the
+# Android test programs into userspace/tests/android/. Ends with a check that no file
+# git would take holds the serial number.
 set -e
 W=${CAPPU_WORK:-/mnt/aosp/tmp/work}
 T=$(cd "$(dirname "$0")" && pwd)
@@ -17,7 +23,8 @@ cp -p $W/cappu-init/cappu-helper.c $W/spike-shell.py $W/mkspike-bootimg.sh $W/bu
       $W/android-sleepwake-soak.sh $W/android-sleepwake-loop.sh $W/hangwatch.sh \
       $W/gputrace-setup.sh $W/stallcap.sh $W/disp-regs.sh $W/ovl-watch.sh \
       $W/android-try-libs.sh $W/android-coldstart-loop.sh $W/hwr-watch.sh \
-      $W/exit-test.sh $W/soak-monitor.sh $W/preloader-peek.py $W/los-boot-ramoops.py $T/
+      $W/exit-test.sh $W/soak-monitor.sh $W/preloader-peek.py $W/los-boot-ramoops.py \
+      $W/android-boot-lvm.conf $W/android-boot-lvm-linux.conf $W/android-boot-rescue.conf $T/
 # the configuration the boot image's toybox was built with
 cp -p $W/toybox-build/.config $T/toybox.config
 for f in spike-loop.sh spike-park.sh pull-crashlog.sh wait-then-loop.sh spike-soak.sh \
@@ -28,6 +35,30 @@ for f in spike-loop.sh spike-park.sh pull-crashlog.sh wait-then-loop.sh spike-so
     $W/$f > $T/$f
   chmod +x $T/$f
 done
+
+# multi-boot: the storage conversion, the static LVM tools' build, and the rehearsal in
+# QEMU (sources only: the GPT dumps of the tablet, logs and binaries stay out)
+MB=$W/multiboot
+mkdir -p $T/multiboot/ondevice $T/multiboot/vm
+cp -p $MB/build-tools.sh $MB/build-vmkernel.sh $MB/build-vmkernel-x86.sh $MB/gpt-plan.py \
+      $MB/multiboot-convert.py $MB/multiboot-fill.sh $MB/backup-19.1.sh $MB/vendor-manifest.py \
+      $MB/volumes.map $T/multiboot/
+cp -p $MB/ondevice/lvm.conf $MB/ondevice/lvm-android.conf $MB/ondevice/android-boot-lvm.conf \
+      $T/multiboot/ondevice/
+cp -p $MB/vm/*.c $MB/vm/*.sh $MB/vm/*.py $MB/vm/*.conf $T/multiboot/vm/
+
+# Ubuntu: the root file system, the Mesa package, the GStreamer package, and the GPU
+# measurements behind android/mesa-26.3-cappu/NOTES.txt (sources, scripts and results)
+L=$W/linux; UB=$T/../ubuntu; GB=$T/../userspace/tests/gpu-bench
+mkdir -p $UB/files $UB/gst-plugins-good/patches $GB
+cp -p $L/build-rootfs.sh $L/build-sysroot.sh $L/build-mesa.sh $L/build-deqp.sh \
+      $L/mesa-aarch64-ubuntu.cross $UB/
+cp -p $L/files/61-sensor-local.hwdb $UB/files/
+cp -p $L/gst-good/build-gst-good.sh $UB/gst-plugins-good/
+rm -f $UB/gst-plugins-good/patches/*.patch
+cp -p $L/gst-good/patches/*.patch $UB/gst-plugins-good/patches/
+cp -p $L/bench/*.c $L/bench/*.py $L/bench/*.sh $L/bench/fillbench-*.txt \
+      $L/bench/EXPERIMENT-opaque-classification.diff $GB/
 
 # the Android device tree, without its binaries: the prebuilt Mesa libraries (built as
 # android/mesa-26.3-BUILD-NOTES.txt says) and the VPU firmware (from linux-firmware, see
@@ -46,7 +77,8 @@ if [ -d $R/external/minigbm ]; then
   git -C $R/external/drm_hwcomposer diff > $P/external-drm_hwcomposer.diff
   git -C $R/external/libyaml diff > $P/external-libyaml.diff
   git -C $R/hardware/lineage/interfaces diff > $P/hardware-lineage-interfaces.diff
-  git -C $R/frameworks/base diff > $P/frameworks-base-screenrecord-size.diff
+  # frameworks/base: one commit on a local branch
+  git -C $R/frameworks/base diff c467c3641187 cappu-screenrecord > $P/frameworks-base-screenrecord-size.diff
   # minigbm: two commits and the working tree
   git -C $R/external/minigbm diff ce79bbee67b3e2ea7abb110e1415e9ceceaa6471 > $P/external-minigbm.diff
   # v4l2_codec2: a series
@@ -74,19 +106,28 @@ if git -C $MS rev-parse -q --verify cappu-26.3-wt >/dev/null 2>&1; then
   git -C $MS format-patch -q --no-signature --zero-commit \
     fec8830e9c94b1d67f3d8469467d5529fb2978cd..cappu-26.3-wt -o $T/../android/mesa-26.3-cappu
 fi
-# the kernel's working tree against its branch head, and the panel driver in full
-K=${CAPPU_KERNEL:-/mnt/aosp/mainline/src/linux}
-[ -d $K/.git ] && git -C $K diff > $T/../patches/linux-uncommitted.diff \
-  && cp -p $K/drivers/gpu/drm/panel/panel-novatek-nt35523.c $T/../patches/
+# the kernel itself is published as branches of github.com/t-chamb/linux (README)
+# LineageOS 19.1's kernel: the f_fs backports its boot image carries (README of lineageos-19.1/)
+K19=${CAPPU_KERNEL19:-/mnt/aosp/lineage-19.1/kernel/xiaomi/cappu}
+if git -C $K19 rev-parse -q --verify cappu-19.1-ffs-aio >/dev/null 2>&1; then
+  rm -f $T/../lineageos-19.1/kernel/0*.patch
+  git -C $K19 format-patch -q --no-signature --zero-commit \
+    t-chamb/cappu-lineage-19.1-ddk19..cappu-19.1-ffs-aio -o $T/../lineageos-19.1/kernel
+fi
+KB=${CAPPU_KBUILD19:-/mnt/aosp/kbuild-gcc}
+[ -f $KB/build19.sh ] && cp -p $KB/build19.sh $KB/mkboot19.sh $T/../lineageos-19.1/
 # test programs for the Android side
 U=${CAPPU_USERSPACE:-/mnt/aosp/mainline/userspace}
 [ -d $U/tests/android ] && mkdir -p $T/../userspace/tests/android \
   && cp -p $U/tests/android/*.c $T/../userspace/tests/android/
 # the other directories of userspace/tests and docs/ are kept by hand
-# nothing that names the tablet may be left in what gets published
+# nothing that names the tablet may be left in what gets published: every file git would
+# take (tracked, or new and not ignored)
 if [ -f $T/local.env ]; then
   SERIAL=$(sed -n 's/^ANDROID_SERIAL=//p' $T/local.env)
-  if [ -n "$SERIAL" ] && grep -rl --exclude=local.env "$SERIAL" $T $T/../android $T/../patches $T/../userspace $T/../docs $T/../README.md; then
-    echo "the tablet's serial number is left in the files above" >&2; exit 1
+  [ -n "$SERIAL" ] && HITS=$(cd $T/.. && git ls-files -z -c -o --exclude-standard |
+      grep -zv '^tools/local.env$' | xargs -0 grep -l -F -e "$SERIAL" -- || true)
+  if [ -n "${HITS:-}" ]; then
+    echo "$HITS"; echo "the tablet's serial number is left in the files above" >&2; exit 1
   fi
 fi
