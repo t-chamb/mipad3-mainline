@@ -36,7 +36,7 @@ on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
 | USB host | works: the port changes role (xHCI, the charger's boost as VBUS, or the hub's own power), opt-in with `persist.vendor.cappu.usbhost=1`. Tried with a USB 2.0 hub that passes a charger's power through and a card reader with a 478 GiB exFAT card: found by itself after boot, mounted, battery charging meanwhile. Not tried: a bare stick or keyboard (the boost), unplugging while mounted |
 | Sensors | BMI160 accelerometer and gyroscope, AK09916 compass and CM3232 light sensor through IIO; under Android an AIDL sensors HAL of the tablet's own, with AOSP's fusion sensors on top |
 | Cameras | both work through new drivers: S5K3L8 (rear, up to 4208x3120) and S5K5E8 (front, 2592x1944) at 30 fps through the MT8173 sensor interface and CAMSV. Under Android through libcamera and its software ISP: preview, photos and video in the LineageOS camera app, slowly (preview about 15 fps in a dim room, recording 13 to 15 fps with the hardware encoder) |
-| Video | the MT8173 hardware codecs with the VPU firmware of linux-firmware: H.264 and VP9 decode up to 4K, VP8 decode (tried at 720p), H.264 and VP8 encode. Under Android as Codec2 components through v4l2_codec2, offered up to 1080p |
+| Video | the MT8173 hardware codecs with the VPU firmware of linux-firmware: H.264, VP9 and VP8 decode, bit-exact at the panel's 1536x2048 both ways, H.264 and VP9 up to 4K (VP8 frames wider than 1024 pixels that keep a segment map come out wrong: a firmware limit), H.264 and VP8 encode up to 1920x1088, the MDP scales and converts. Under Android as Codec2 components through v4l2_codec2, decoders offered at the panel's size, the screen recorder at 1088x1450; under Ubuntu the encoders and the MDP through GStreamer (a rebuilt gst-plugins-good), decoding at the V4L2 level only |
 | Lights | panel brightness from Android, notification and battery LED (KTD2026), the light of the keys |
 | Not yet | cpuidle; waking from deep sleep by the Power key or the cover (2026-12-21: only the RTC alarm so far); headphones and Bluetooth pairing are untried; WebView pages stay blank (the fix, the ashmem kernel and a change to the vendor image, has not run on the tablet) |
 
@@ -50,6 +50,7 @@ on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
 | `cappu-android.config` | what Android needs: Rust binder, dma-heaps, f2fs, zram, the netfilter set of AOSP's base fragment, userfaultfd, tracepoints for BPF |
 | `cappu-camera.config`, `cappu-sensors.config`, `cappu-vcodec.config` | one fragment each for the cameras, the IIO sensors and the video codecs |
 | `cappu-sleep.config` | the debug options used for the work on suspend, and the SPM deep-sleep driver (`CONFIG_MTK_SPM_SUSPEND`, `cappu-rc7-next` only; a build of `cappu-mainline` reports it as NOT APPLIED) |
+| `ubuntu/` | packages rebuilt for the tablet's Ubuntu 26.04: `gst-plugins-good/`, Ubuntu's source package with three patches for the V4L2 encoders, and its build script |
 | `android/` | the LineageOS 24 device tree (`device/xiaomi/cappu_ml`), the changes to other projects of the Android tree (`source-patches/`), and the recipes and patches for Mesa on Android |
 | `panel-nt35523-sharp.md` | the panel, as the vendor driver describes it |
 | `lk-display-registers.txt`, `los-display-registers.txt` | display registers as LK hands them over, and under the stock kernel |
@@ -1982,7 +1983,8 @@ offers `c2.v4l2.avc.decoder`, `c2.v4l2.vp8.decoder`, `c2.v4l2.vp9.decoder`,
 `c2.v4l2.avc.encoder` and `c2.v4l2.vp8.encoder` through the AIDL Codec2 service. 79 of 82
 runs of a test corpus through MediaCodec are bit-exact; the three misses are odd picture
 sizes in byte-buffer mode, which the software decoders miss too. The hardware VP8 codecs
-are ranked behind libvpx. The codec list offers decoding up to 1920x1920: 4K decodes but
+are ranked behind libvpx. The codec list offered decoding up to 1920x1920 at first, and
+offers the panel's size since 2026-12-21 ("Video at the panel's size"); 4K decodes but
 does not keep up (about 24 frames per second).
 
 The MT21C format, the converter's tests and its speed are described in
@@ -2141,6 +2143,115 @@ stretch per 50 to 150 MB to one in about 12 GiB, but it is not zero. The damaged
 not kept; with `KEEP=DIR` the script now fetches a damaged file back a MiB at a time, each
 piece checked against the tablet's own hash, and `adb-corrupt-where.py` shows where it
 differs and whether the wrong bytes are zeros or a copy of other data from the stream.
+
+### Video at the panel's size (2026-12-21)
+
+The panel is 1536x2048, or 2048x1536 turned: 12,288 macroblocks, half as many again as
+1080p. What each part of the video hardware takes, on kernel `7.4.0-rc7-00125-gb7de9ee683d6`:
+
+| part | the panel's size | limit |
+|---|---|---|
+| decoder: H.264, VP9, VP8 | yes, both orientations, bit-exact (one VP8 fault, below) | 4096x2304 |
+| MDP: scaling and colour conversion | yes | 4096x4096; no RGB input |
+| H.264 encoder | no | 1920x1088, or 1088x1920 turned; level 4.2 (8,704 macroblocks) |
+| VP8 encoder | no | 1920x1088, landscape only |
+
+The encoders' limits come from the VPU firmware (1.2.0 of linux-firmware): it does not
+report the capability for 4K encoding, and the driver then caps the size
+(`vidioc_try_fmt_out`, `mtk_vcodec_enc.c`). A recording of the whole panel therefore
+goes through a scaler first.
+
+Under Android:
+
+- The codec list offered the three hardware decoders up to 1920x1920 and 8,160
+  macroblocks, so `MediaCodecList` said no to the panel's size for them and Media3
+  went by that. It now offers 2048x2048 and 12,288 macroblocks, with a performance
+  point of 1536x2048 at 30 frames per second and measured rates
+  (`android/device-xiaomi-cappu_ml/codec2/`). `userspace/tests/video/CodecCaps.java`
+  prints what the list says for given sizes, before and after.
+- Flat out to a Surface (`c2dec -i -M -l 12`): H.264 57.1 and 55.3, VP9 56.4 and 55.0,
+  VP8 54.2 and 53.3 frames per second, upright and turned; the v4l2 service keeps about
+  2.9 cores busy, most of it converting MT21C. Every panel-size clip is bit-exact (60
+  of 60 frames each), and Glimpse (Media3 1.10) plays them on the hardware decoders.
+- SystemUI's screen recorder took the recording's size from the decoder alone: it
+  asked for 1440x1920 (10,800 macroblocks), the encoder refused it, and the recording
+  did not start. With the decoders at the panel's size it would have taken 1536x2048,
+  which only the software encoder takes, and it falls far behind at that size (9 frames
+  written in a `screenrecord` test, covering half a second). It now takes the
+  largest size that both the decoder and the encoder MediaRecorder tries first support
+  (`android/source-patches/frameworks-base-screenrecord-size.diff`): 1088x1450 upright,
+  1452x1088 turned, H.264 Main at level 4.2 from `c2.v4l2.avc.encoder`, also while a
+  panel-size video plays. `screenrecord` from a shell falls back to 720x1280 by itself;
+  `--size 1088x1450` gives the largest.
+- At most two hardware decoders run at a time
+  (`ro.vendor.v4l2_codec2.decode_concurrent_instances=2`). Glimpse keeps the decoder of
+  each viewer opened from outside the app, so a third video opened that way can be
+  refused (it showed a playback error once in testing).
+
+Under Ubuntu, GStreamer 1.28.2 had no usable encoder: `v4l2h264enc` and `v4l2vp8enc`
+crashed on the first frame. The driver asks for room for 32 more lines of luma and 16
+more of chroma than the frame has, and GStreamer then placed the chroma plane inside the
+luma plane's memory and wrote past its end (a regression from GStreamer 170dcd58db,
+1.22.6 and 1.24.0). With that fixed, `v4l2h264enc` lost the first two frames, the IDR picture among them: the driver
+returns the SPS and PPS in a buffer of their own by default, GStreamer took that buffer
+for the first frame and dropped the IDR picture as a buffer too many. Ubuntu's own
+source package with three patches (`ubuntu/gst-plugins-good/`), built as
+`1.28.2-2ubuntu0.7+cappu2` and installed with apt over Ubuntu's, fixes both: 0001
+sizes the memory of each plane at the plane's size, 0003 asks for the stream header
+together with the first frame (as Chromium does), and 0002 is the upstream 1.28 commit
+that gives multi-plane formats an allocation size. With it, 60
+frames of the panel clips as NV12 (`userspace/tests/video/gst-panel-test.sh`, PSNR
+against the frames that went in by `gst-panel-compare.sh`):
+
+| pipeline | frames | PSNR (Y) |
+|---|---|---|
+| H.264 1280x720 | 60 | 47.9 dB |
+| H.264 1408x1056 | 60 | 44.4 dB |
+| H.264 816x1088 | 60 | 48.6 dB |
+| VP8 1280x720 | 60 | 43.9 dB |
+| VP8 1408x1056 | 60 | 42.2 dB |
+| 2048x1536 through the MDP (`v4l2convert`) to 1408x1056, then H.264 | 60 | 42.6 dB |
+| 1536x2048 through the MDP to 816x1088, then H.264 | 60 | 44.4 dB |
+| 2048x1536 through the MDP to 1280x720, no encoder | 60 | 45.1 dB |
+
+Both encoders at the driver's default bitrate, 4 Mbit/s; H.264 in High profile at level
+4.2. For the MDP rows the reference is the panel frames scaled by FFmpeg (lanczos). Two things
+to give GStreamer: the caps of the stream, as in `video/x-h264,profile=high,level=(string)4.2`
+(without a level it picks the lowest the driver offers, and the stream says level 1.0),
+and sizes in steps of 16 lines, which is what the driver enumerates: 1080 lines and
+portrait frames taller than 1088 lines cannot be negotiated, so the largest frames at
+the panel's 3:4 are 816x1088 upright and 1408x1056 turned.
+
+There is no hardware decoder in GStreamer or FFmpeg on this tablet: the decoder writes
+only MT21C, which neither knows, so under Ubuntu hardware decoding is there at the V4L2
+level only (`vdec-test`, which converts with the MDP or the CPU, bit-exact at the
+panel's size).
+
+One VP8 decoder fault depends on the width. VP8 frames that keep the previous frame's
+segment map come out wrong when the picture is wider than 1024 pixels (64 macroblocks).
+A stream that sends the map once is right on its first frame only (1 of 90 frames as
+libvpx decodes them) at 1104x576, 1280x720, 1920x1080 and the panel's 1536x2048, partly
+right at 1040x576 (61 of 90), and right throughout at 1024 pixels and narrower, whatever
+the height (1024x2304 and 640x2048: 90 of 90). A stream that sends the map with every
+frame is right throughout (60 of 60 at 1920x1080). It is the same under Android and
+through V4L2 alone under Ubuntu. `userspace/tests/video/vp8seg-enc.c` makes such streams
+with libvpx.
+
+The cause is in how the firmware uses the hardware. VPU firmware 1.2.0 decodes VP8 with
+the decoder's row storage in its internal SRAM and keeps the segment map there too, at
+a fixed address with room for 64 macroblocks per row. A test kernel that read the whole
+SRAM before and after each frame found the map at the same place and of the same size
+at 1024 and 1104 pixels wide; it grew with the height only (16 words a macroblock row,
+128 rows at 1536x2048). The SRAM keeps its contents from one frame to the next, so the
+driver's save and restore of it (which the stock library does as well) plays no part.
+MediaTek's own library for this decoder has a mode that keeps the map in a 256 KiB buffer
+in memory instead (its address in VLD_TOP 0x3c), and the driver for the later chips
+gives their SCP firmware such a buffer, but the VPU firmware's interface has none, and the
+firmware sets VLD_TOP 0x2c, 0x3c and 0x40 itself at the start of every frame: values the
+test kernel wrote there beforehand were gone after each frame, and the buffer stayed
+empty. The kernel cannot move the map, then; a firmware that keeps it in memory would
+be needed. The hardware VP8 decoder ranks after libvpx, so only an app that asks for
+`c2.v4l2.vp8.decoder` by name uses it.
 
 ### The control channel must survive its own changes (second lesson of 2026-11-22)
 

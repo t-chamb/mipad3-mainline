@@ -1,0 +1,106 @@
+diff --git a/packages/SystemUI/src/com/android/systemui/screenrecord/ScreenMediaRecorder.java b/packages/SystemUI/src/com/android/systemui/screenrecord/ScreenMediaRecorder.java
+index f8072c678..ba6512083 100644
+--- a/packages/SystemUI/src/com/android/systemui/screenrecord/ScreenMediaRecorder.java
++++ b/packages/SystemUI/src/com/android/systemui/screenrecord/ScreenMediaRecorder.java
+@@ -309,23 +309,27 @@ public class ScreenMediaRecorder {
+                 .getVideoCapabilities();
+         decoder.release();
+ 
+-        // Check if we can support screen size as-is
+-        int width = vc.getSupportedWidths().getUpper();
+-        int height = vc.getSupportedHeights().getUpper();
++        // and from the encoder MediaRecorder tries first (the first one of the type), which
++        // can take less than the decoder: a size only the decoder supports makes
++        // MediaRecorder fall back to a software encoder, or fail
++        MediaCodec encoder = MediaCodec.createEncoderByType(videoType);
++        MediaCodecInfo.VideoCapabilities ec = encoder.getCodecInfo().getCapabilitiesForType(
++                        videoType)
++                .getVideoCapabilities();
++        encoder.release();
+ 
+-        int screenWidthAligned = screenWidth;
+-        if (screenWidthAligned % vc.getWidthAlignment() != 0) {
+-            screenWidthAligned -= (screenWidthAligned % vc.getWidthAlignment());
+-        }
+-        int screenHeightAligned = screenHeight;
+-        if (screenHeightAligned % vc.getHeightAlignment() != 0) {
+-            screenHeightAligned -= (screenHeightAligned % vc.getHeightAlignment());
+-        }
++        int widthAlignment = Math.max(vc.getWidthAlignment(), ec.getWidthAlignment());
++        int heightAlignment = Math.max(vc.getHeightAlignment(), ec.getHeightAlignment());
++
++        // Check if we can support screen size as-is
++        int screenWidthAligned = screenWidth - screenWidth % widthAlignment;
++        int screenHeightAligned = screenHeight - screenHeight % heightAlignment;
+ 
+-        if (width >= screenWidthAligned && height >= screenHeightAligned
+-                && vc.isSizeSupported(screenWidthAligned, screenHeightAligned)) {
++        if (isSizeSupported(vc, ec, screenWidthAligned, screenHeightAligned)) {
+             // Desired size is supported, now get the rate
+-            int maxRate = getSupportedFrameRateFor(vc, screenWidthAligned, screenHeightAligned);
++            int maxRate = Math.min(
++                    getSupportedFrameRateFor(vc, screenWidthAligned, screenHeightAligned),
++                    getSupportedFrameRateFor(ec, screenWidthAligned, screenHeightAligned));
+ 
+             if (maxRate < refreshRate) {
+                 refreshRate = maxRate;
+@@ -339,21 +343,35 @@ public class ScreenMediaRecorder {
+             return parameters;
+         }
+ 
+-        // Otherwise, resize for max supported size
+-        double scale = Math.min(((double) width / screenWidth),
+-                ((double) height / screenHeight));
+-
+-        int scaledWidth = (int) (screenWidth * scale);
+-        int scaledHeight = (int) (screenHeight * scale);
+-        if (scaledWidth % vc.getWidthAlignment() != 0) {
+-            scaledWidth -= (scaledWidth % vc.getWidthAlignment());
+-        }
+-        if (scaledHeight % vc.getHeightAlignment() != 0) {
+-            scaledHeight -= (scaledHeight % vc.getHeightAlignment());
++        // Otherwise, resize for max supported size: first to the largest width and height
++        // of both codecs, then down in steps of the width alignment, because a codec can
++        // also limit the number of macroblocks or the smaller dimension (an encoder that
++        // takes 1920x1088 and 1088x1920 does not take 1440x1920)
++        double scale = Math.min(
++                Math.min((double) vc.getSupportedWidths().getUpper() / screenWidth,
++                        (double) vc.getSupportedHeights().getUpper() / screenHeight),
++                Math.min((double) ec.getSupportedWidths().getUpper() / screenWidth,
++                        (double) ec.getSupportedHeights().getUpper() / screenHeight));
++
++        int scaledWidth = (int) (screenWidth * Math.min(scale, 1.0));
++        scaledWidth -= scaledWidth % widthAlignment;
++        int scaledHeight;
++        while (true) {
++            scaledHeight = (int) ((long) screenHeight * scaledWidth / screenWidth);
++            scaledHeight -= scaledHeight % heightAlignment;
++            if (isSizeSupported(vc, ec, scaledWidth, scaledHeight)) {
++                break;
++            }
++            scaledWidth -= widthAlignment;
++            if (scaledWidth <= 0 || scaledHeight <= 0) {
++                throw new IOException("No size supported by both " + videoType
++                        + " codecs for the screen " + screenWidth + "x" + screenHeight);
++            }
+         }
+ 
+         // Find max supported rate for size
+-        int maxRate = getSupportedFrameRateFor(vc, scaledWidth, scaledHeight);
++        int maxRate = Math.min(getSupportedFrameRateFor(vc, scaledWidth, scaledHeight),
++                getSupportedFrameRateFor(ec, scaledWidth, scaledHeight));
+         if (maxRate < refreshRate) {
+             refreshRate = maxRate;
+         }
+@@ -367,6 +385,11 @@ public class ScreenMediaRecorder {
+         return parameters;
+     }
+ 
++    private static boolean isSizeSupported(MediaCodecInfo.VideoCapabilities decoder,
++            MediaCodecInfo.VideoCapabilities encoder, int width, int height) {
++        return decoder.isSizeSupported(width, height) && encoder.isSizeSupported(width, height);
++    }
++
+     /**
+      * Start screen recording
+      */

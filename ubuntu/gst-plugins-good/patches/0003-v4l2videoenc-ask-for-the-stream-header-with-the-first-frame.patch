@@ -1,0 +1,97 @@
+Description: v4l2videoenc: ask for the stream header with the first frame
+ The output loop matches each CAPTURE buffer to a frame by its timestamp and
+ finishes that frame with it. A stateful encoder that returns the H.264 (or
+ HEVC) parameter sets in a buffer of their own, as
+ V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE asks (mtk-vcodec-enc's default), gives
+ that buffer the first frame's timestamp. The header then finishes the first
+ frame, and the first frame's own buffer, the IDR picture, finds no frame and
+ is dropped ("Encoder is producing too many buffers"): the stream starts with
+ a P picture that refers to a picture it does not contain, and a decoder
+ shows nothing until the next key frame.
+ .
+ Where the driver has the control, set it to
+ V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME when the device is opened,
+ unless the extra-controls property sets it. Chromium's V4L2 encoder asks
+ for the same mode.
+ .
+ On an MT8173 (mtk-vcodec-enc), 60 frames of 1280x720 NV12 into
+ v4l2h264enc: 58 frames came out, the first a P picture, PSNR 29 dB against
+ the input in frame order; with the header joined, 60 frames, an IDR first,
+ 47 dB.
+Forwarded: no
+Last-Update: 2026-12-21
+---
+--- a/sys/v4l2/gstv4l2videoenc.c
++++ b/sys/v4l2/gstv4l2videoenc.c
+@@ -106,6 +106,62 @@
+   }
+ }
+ 
++/* TRUE if the extra-controls property sets the control @cid */
++static gboolean
++gst_v4l2_video_enc_extra_controls_set (GstV4l2Object * v4l2object, guint32 cid)
++{
++  guint i, n;
++
++  if (!v4l2object->extra_controls)
++    return FALSE;
++
++  n = gst_structure_n_fields (v4l2object->extra_controls);
++  for (i = 0; i < n; i++) {
++    const gchar *name =
++        gst_structure_nth_field_name (v4l2object->extra_controls, i);
++
++    if (GPOINTER_TO_UINT (g_datalist_get_data (&v4l2object->controls,
++                name)) == cid)
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
++/* The output loop matches each CAPTURE buffer to a frame by its timestamp and
++ * finishes that frame with it. A driver that returns the stream header (the
++ * H.264 or HEVC parameter sets) in a buffer of its own gives that buffer the
++ * timestamp of the first frame: the header was taken for the first frame, and
++ * the first frame's own buffer, the key frame, dropped as one buffer too many.
++ * Ask for the header together with the first frame where the driver offers
++ * the choice, unless the extra-controls property sets it. */
++static void
++gst_v4l2_video_enc_join_header (GstV4l2VideoEnc * self)
++{
++  GstV4l2Object *v4l2object = self->v4l2output;
++  struct v4l2_queryctrl query = {.id = V4L2_CID_MPEG_VIDEO_HEADER_MODE };
++  gint mode;
++
++  if (gst_v4l2_video_enc_extra_controls_set (v4l2object,
++          V4L2_CID_MPEG_VIDEO_HEADER_MODE))
++    return;
++
++  if (v4l2object->ioctl (v4l2object->video_fd, VIDIOC_QUERYCTRL, &query) < 0
++      || (query.flags & V4L2_CTRL_FLAG_DISABLED))
++    return;
++
++  if (!gst_v4l2_get_attribute (v4l2object, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
++          &mode) || mode == V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME)
++    return;
++
++  if (gst_v4l2_set_attribute (v4l2object, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
++          V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME))
++    GST_DEBUG_OBJECT (self, "stream header joined with the first frame");
++  else
++    GST_WARNING_OBJECT (self, "the driver returns the stream header in a "
++        "buffer of its own, which takes the place of the first frame");
++}
++
+ static gboolean
+ gst_v4l2_video_enc_open (GstVideoEncoder * encoder)
+ {
+@@ -121,6 +177,8 @@
+   if (!gst_v4l2_object_open_shared (self->v4l2capture, self->v4l2output))
+     goto failure;
+ 
++  gst_v4l2_video_enc_join_header (self);
++
+   self->probed_sinkcaps = gst_v4l2_object_probe_caps (self->v4l2output,
+       gst_v4l2_object_get_raw_caps ());
+ 

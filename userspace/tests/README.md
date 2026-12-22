@@ -100,6 +100,22 @@ delimiters, filler data and prefix NAL units; VP8 and VP9, with odd sizes (641x3
 VP9 with `show_existing_frame`; and streams that change resolution on key frames and
 between them.
 
+For the panel's size (README, "Video at the panel's size"):
+
+- `CodecCaps.java` prints, for every video codec of Android's codec list, the sizes,
+  the performance points and, for each `WxH@fps` given, whether the size, the size at
+  that rate and a performance point cover it. Built against the SDK's `android.jar`
+  with javac and `d8 --min-api 30`, then
+  `CLASSPATH=/data/local/tmp/codeccaps.dex app_process /system/bin CodecCaps 1536x2048@30`.
+- `vp8seg-enc.c` encodes raw I420 into VP8 with libvpx and gives it a segment map
+  (four bands with different quantizers), sent on the first frame and then every N
+  frames: the streams that show the hardware decoder's segment-map fault (at widths
+  over 1024 pixels). Its usage is at its top; it builds against libvpx with `-lvpx`.
+- `gst-panel-test.sh` runs GStreamer's V4L2 encoders and the MDP (`v4l2convert`) on raw
+  NV12 files on the tablet's Ubuntu, and `gst-panel-compare.sh` gives the PSNR of what
+  came out against what went in, on the host. The inputs are the panel clips decoded
+  and scaled with FFmpeg; the names they need are at the top of the script.
+
 ## camera/
 
 What brought the cameras up, before libcamera: `cam-stage.sh` loads the drivers one

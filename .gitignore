@@ -12,7 +12,7 @@ atf_log.txt
 iomem-ram.txt
 *.full
 # the kernel changes live in the kernel branch; these are scratch copies
-patches/
+/patches/
 # local settings for the tools (adb serial)
 tools/local.env
 # logs of hardware test runs on this particular tablet (kernel logs with serial numbers)

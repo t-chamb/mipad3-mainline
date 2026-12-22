@@ -35,8 +35,15 @@ tools/sync-from-work.sh writes the files.
   system-vold-fsck-timeout.diff
                               against 11d8982f824d. 300 s for the check of an untrusted
                               volume, 45 s in AOSP.
+  frameworks-base-screenrecord-size.diff
+                              against c467c3641187. SystemUI's screen recorder sizes the
+                              recording from the decoder alone; it now takes the size
+                              both the decoder and the encoder MediaRecorder tries first
+                              support (1088x1450 portrait, 1452x1088 landscape here; the
+                              panel size makes it fall back to the software encoder, at
+                              a few frames a second). README, "Hardware video".
 
-The five plain diffs of projects of the tree are against the revision the manifest
+The six plain diffs of projects of the tree are against the revision the manifest
 gave when the tree was last synced (drm_hwcomposer and libyaml: the tag
 android-17.0.0_r1) and apply with "git apply" in the project's directory.
 

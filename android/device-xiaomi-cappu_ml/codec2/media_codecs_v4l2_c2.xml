@@ -7,6 +7,15 @@
      as much as by the hardware; see "Hardware video" in the README of the bring-up
      notes.
 
+     The decoders go up to the panel, 1536x2048 and 2048x1536 (12288 macroblocks): all
+     three decode it bit-exact, and flat out through MediaCodec to a Surface at 53 to 57
+     frames per second (2026-12-21, kernel 7.4.0-rc7-00125-gb7de9ee683d6), with about
+     2.9 cores busy in the converter. The performance point at that size says 30, the
+     same margin as the 1080p one; Media3 refuses a size no performance point covers.
+     The kernel decodes up to 4096x2304, but 4K does not keep up (about 24 frames per
+     second). blocks-per-second stays at 1080p60, which is 40 frames per second at the
+     panel size.
+
      This is the list for a kernel whose H.264 encoder takes landscape frames only
      (#108 and older). media_codecs_v4l2_c2_portrait.xml adds portrait frames to it
      for a kernel that takes them; init.cappu.rc asks the kernel (cappu-venc-probe) and
@@ -15,32 +24,39 @@
      VP8 (both directions) comes after the software codecs (rank 1024, the software ones
      have 512), so libvpx stays the default and the hardware is there by name. Decoding:
      the CPU conversion of the MT21C output costs more than libvpx itself (1080p30: about
-     99% of a core in the v4l2 service against 44% for c2.android.vp8.decoder).
+     99% of a core in the v4l2 service against 44% for c2.android.vp8.decoder), and
+     frames wider than 1024 pixels that keep the previous frame's segment map come out
+     wrong (a stream that sends the map once: 1 of 90 frames as libvpx decodes them, at
+     1280x720 as at the panel size; 90 of 90 at 1024 pixels wide and less): the VPU
+     firmware keeps the map in the decoder's SRAM, with room for 64 macroblocks a row,
+     and the kernel cannot move it (notes README, "Video at the panel's size").
      Encoding: about 3 dB less chroma PSNR than libvpx at the same bitrate, and portrait
      sizes taller than 1088 lines fail at start, which CCodec does not catch at configure.
 -->
 <MediaCodecs>
     <Decoders>
         <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9">
-            <Limit name="size" min="64x64" max="1920x1920" />
+            <Limit name="size" min="64x64" max="2048x2048" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
-            <Limit name="block-count" range="16-8160" />
+            <Limit name="block-count" range="16-12288" />
             <Limit name="blocks-per-second" range="1-489600" />
             <Limit name="bitrate" range="1-40000000" />
             <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1536x2048" value="30" />
             <Limit name="performance-point-1920x1080" value="30" />
             <Limit name="performance-point-1280x720" value="60" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.vp8.decoder" type="video/x-vnd.on2.vp8" rank="1024">
-            <Limit name="size" min="64x64" max="1920x1920" />
+            <Limit name="size" min="64x64" max="2048x2048" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
-            <Limit name="block-count" range="16-8160" />
+            <Limit name="block-count" range="16-12288" />
             <Limit name="blocks-per-second" range="1-489600" />
             <Limit name="bitrate" range="1-40000000" />
             <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1536x2048" value="30" />
             <Limit name="performance-point-1920x1080" value="30" />
             <Limit name="performance-point-1280x720" value="60" />
             <Feature name="adaptive-playback" />
@@ -48,13 +64,14 @@
         <!-- Registered only with ro.vendor.v4l2_codec2.decoder.supported.h264=true,
              which needs kernel #108 or later (access units) and mt21c.h264=true. -->
         <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc">
-            <Limit name="size" min="64x64" max="1920x1920" />
+            <Limit name="size" min="64x64" max="2048x2048" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
-            <Limit name="block-count" range="16-8160" />
+            <Limit name="block-count" range="16-12288" />
             <Limit name="blocks-per-second" range="1-489600" />
             <Limit name="bitrate" range="1-40000000" />
             <Limit name="concurrent-instances" max="2" />
+            <Limit name="performance-point-1536x2048" value="30" />
             <Limit name="performance-point-1920x1080" value="30" />
             <Limit name="performance-point-1280x720" value="60" />
             <Feature name="adaptive-playback" />

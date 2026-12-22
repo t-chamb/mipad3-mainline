@@ -1,0 +1,47 @@
+Description: v4l2: size each plane's memory at the plane size
+ With one memory per plane (NV12M, YUV420M and the like), the video meta takes
+ the plane offsets from gst_video_info_align_full() in
+ gst_v4l2_object_save_format(), which assumes every memory is exactly as large
+ as its plane. Capture memories are cut down to plane_size after DQBUF, output
+ memories keep the driver's whole sizeimage. A driver may ask for more than
+ bytesperline * height per plane (mtk-vcodec-enc asks for 32 more luma lines
+ and 16 more chroma lines, which the hardware may read), and then
+ gst_buffer_find_memory() resolves the chroma offset inside the luma memory:
+ writing a frame (videotestsrc, or the pool's copy) runs past the end of the
+ luma mapping and crashes. Size each memory of such a group at plane_size and
+ keep the full length as maxsize, as the capture side already does.
+ .
+ Regression from 170dcd58db "v4l2: Fix support for left and top padding"
+ (1.22.6 and 1.24.0); still present on main.
+Forwarded: no
+Last-Update: 2026-12-21
+---
+--- a/sys/v4l2/gstv4l2allocator.c
++++ b/sys/v4l2/gstv4l2allocator.c
+@@ -603,11 +603,25 @@
+ gst_v4l2_allocator_reset_size (GstV4l2Allocator * allocator,
+     GstV4l2MemoryGroup * group)
+ {
++  GstV4l2Object *obj = allocator->obj;
+   gint i;
++
+   for (i = 0; i < group->n_mem; i++) {
++    gsize size = group->planes[i].length;
++
++    /* One memory per plane: the video meta offsets assume each memory is
++     * exactly as large as its plane (gst_v4l2_object_save_format() derives
++     * them with gst_video_info_align_full(), gst_v4l2_buffer_pool_dqbuf()
++     * truncates capture memories to the same plane_size). A driver may ask
++     * for a larger sizeimage, e.g. for lines the hardware reads past the
++     * frame; keep that as maxsize only. */
++    if (group->n_mem > 1 && obj->plane_size[i] > 0 &&
++        obj->plane_size[i] <= size)
++      size = obj->plane_size[i];
++
+     group->mem[i]->maxsize = group->planes[i].length;
+     group->mem[i]->offset = 0;
+-    group->mem[i]->size = group->planes[i].length;
++    group->mem[i]->size = size;
+   }
+ }
+ 

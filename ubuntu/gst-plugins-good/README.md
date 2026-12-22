@@ -1,0 +1,62 @@
+# gst-plugins-good for the tablet's Ubuntu 26.04
+
+Ubuntu's own source package of gst-plugins-good (1.28.2-2ubuntu0.7) with three patches,
+rebuilt for arm64 as `1.28.2-2ubuntu0.7+cappu2`. apt installs it over Ubuntu's build,
+and the next Ubuntu update of the package replaces it. Without it GStreamer has no
+usable hardware encoder on the MT8173 (README of this repository, "Video at the panel's
+size").
+
+| patch | what |
+|---|---|
+| `0001-v4l2-size-each-plane-s-memory-at-the-plane-size.patch` | `v4l2h264enc` and `v4l2vp8enc` crashed on the first frame: mtk-vcodec-enc asks for more memory per plane than the plane has, and GStreamer then placed the chroma plane inside the luma plane's memory. Regression from 170dcd58db (1.22.6, 1.24.0), still on main |
+| `0002-v4l2object-providing-aligned-size-when-propose-allocation.patch` | upstream 3c5abead9af2 (MediaTek), in the 1.28 branch from 1.28.9 |
+| `0003-v4l2videoenc-ask-for-the-stream-header-with-the-first-frame.patch` | `v4l2h264enc` dropped the IDR picture of the first frame, because the driver returns the SPS and PPS in a buffer of their own by default and GStreamer took that buffer for the first frame. GStreamer now asks for the header with the first frame, as Chromium does |
+
+0001 and 0003 are not upstream; their headers say why and what was measured.
+
+## Build
+
+`build-gst-good.sh` (as root) builds in an arm64 chroot made from Ubuntu's
+`ubuntu-base-26.04.1-base-arm64.tar.gz`, run on an x86-64 host through qemu-user:
+
+```sh
+build-gst-good.sh setup     # the chroot and the build dependencies
+build-gst-good.sh build     # source, patches, changelog entry, build, packages
+```
+
+The packages, the `.buildinfo` and `.changes`, and the patches end up in
+`/ssd/tmp/gst-build/out` (`B=` to change). The test suite is not run (`nocheck`); the
+encoders were tested on the tablet.
+
+Two steps leave the chroot, because Ubuntu 26.04's GNU tar opens every file with
+`openat2()`, which qemu-user 8.2 does not implement: the source package is unpacked by
+the host's `dpkg-source` after apt has downloaded and checked it in the chroot, and the
+`.deb` files are put together by the host's `dh_builddeb`, run for arm64
+(`DEB_HOST_ARCH`) with the arguments `dh` gave it in the chroot, where a stand-in only
+writes them down. The host needs debhelper for that, and the script checks that its
+dpkg and debhelper are the chroot's versions. With a qemu-user that implements
+`openat2()` both steps could run in the chroot.
+
+## Install
+
+```sh
+apt install ./gstreamer1.0-plugins-good_1.28.2-2ubuntu0.7+cappu2_arm64.deb
+```
+
+Only `gstreamer1.0-plugins-good` was installed on the tablet; the other packages of the
+source (gtk3, pulseaudio, qt5, qt6) are built too and are needed only where Ubuntu's
+are installed. Compared with Ubuntu's own build of 1.28.2-2ubuntu0.7, the package has the
+same files and dependencies plus the translations, which Ubuntu's build machines move
+into language packs.
+
+## Use
+
+```sh
+gst-launch-1.0 filesrc location=in.nv12 ! rawvideoparse format=nv12 width=1408 height=1056 framerate=30/1 \
+  ! v4l2h264enc ! 'video/x-h264,profile=high,level=(string)4.2' ! h264parse ! mp4mux ! filesink location=out.mp4
+```
+
+Give the profile and level in the caps: without them GStreamer picks the lowest level
+the driver offers and the stream says level 1.0. Sizes go in steps of 16 up to
+1920x1088; a larger picture, the panel's 2048x1536 or 1536x2048, goes through the MDP
+first (`v4l2convert ! video/x-raw,format=NV12,width=1408,height=1056`).

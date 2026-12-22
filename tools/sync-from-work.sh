@@ -46,6 +46,7 @@ if [ -d $R/external/minigbm ]; then
   git -C $R/external/drm_hwcomposer diff > $P/external-drm_hwcomposer.diff
   git -C $R/external/libyaml diff > $P/external-libyaml.diff
   git -C $R/hardware/lineage/interfaces diff > $P/hardware-lineage-interfaces.diff
+  git -C $R/frameworks/base diff > $P/frameworks-base-screenrecord-size.diff
   # minigbm: two commits and the working tree
   git -C $R/external/minigbm diff ce79bbee67b3e2ea7abb110e1415e9ceceaa6471 > $P/external-minigbm.diff
   # v4l2_codec2: a series

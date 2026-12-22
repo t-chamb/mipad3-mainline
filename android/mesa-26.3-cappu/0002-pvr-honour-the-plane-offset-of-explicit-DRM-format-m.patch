@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 08:59:17 -0600
-Subject: [PATCH 02/14] pvr: honour the plane offset of explicit DRM format
+Subject: [PATCH 02/16] pvr: honour the plane offset of explicit DRM format
  modifier layouts
 
 An image created with VkImageDrmFormatModifierExplicitCreateInfoEXT and a

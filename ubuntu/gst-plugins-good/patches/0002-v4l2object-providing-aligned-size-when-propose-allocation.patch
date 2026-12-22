@@ -1,0 +1,31 @@
+From 3c5abead9af20deb4236d6e144765053b7e4a0ac Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Qian=20Hu=20=28=E8=83=A1=E9=AA=9E=29?=
+ <qian.hu@mediatek.com>
+Date: Thu, 27 Nov 2025 15:32:24 +0800
+Subject: [PATCH] v4l2object: providing aligned size when propose allocation
+
+for multiplane, we also calculate aligned size. otherwise size = 0, and
+upstream gst_v4l2_object_match_buffer_layout_from_struct will fail.
+
+and, since we pass driver align size for upstream element, upstream element
+should not just return when this size not match with calculated one
+
+Part-of: <https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/12935>
+---
+ subprojects/gst-plugins-good/sys/v4l2/gstv4l2object.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/sys/v4l2/gstv4l2object.c b/sys/v4l2/gstv4l2object.c
+index 5e9f3b0f9f..07f3551769 100644
+--- a/sys/v4l2/gstv4l2object.c
++++ b/sys/v4l2/gstv4l2object.c
+@@ -6141,7 +6141,8 @@ gst_v4l2_object_propose_allocation (GstV4l2Object * obj, GstQuery * query)
+    * between aligned size and actual size as extra padding to the upstream
+    * element */
+   if (V4L2_TYPE_IS_MULTIPLANAR (obj->type)) {
+-    /* FIXME */
++    for (guint i = 0; i < obj->format.fmt.pix_mp.num_planes; i++)
++      aligned_size += obj->format.fmt.pix_mp.plane_fmt[i].sizeimage;
+   } else {
+     aligned_size = obj->format.fmt.pix.sizeimage;
+   }
