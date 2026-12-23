@@ -27,7 +27,10 @@ tools/sync-from-work.sh writes the files.
                               against 87daba89b05f. The backlight's scale from a property
                               (ro.vendor.hwc.drm.backlight_scale), which replaces what
                               sysfs reports whenever it is set (the tablet's driver
-                              reports none), and 1 as the lowest brightness.
+                              reports none), and 1 as the lowest brightness. The cursor
+                              plane as a fourth overlay plane
+                              (ro.vendor.hwc.drm.cursor_plane_as_overlay), with unit
+                              tests.
   hardware-lineage-interfaces.diff
                               against 4f6225db0d3c. The camera provider ignores SIGPIPE
                               (a dumpsys that stops reading killed it), and the light HAL
@@ -44,8 +47,19 @@ tools/sync-from-work.sh writes the files.
                               panel size makes it fall back to the software encoder, at
                               a few frames a second). docs/bring-up-log.md, "Video at
                               the panel's size".
+  frameworks-base-render.diff against 7401fed96 (the screen-recorder commit above), so
+                              it applies after that diff. Two commits: overscroll glows
+                              instead of stretching where the device sets
+                              config_edgeEffectStretch to false (the device tree's
+                              framework overlay does; a stretching view goes through an
+                              offscreen layer of its own size), and System UI fades Quick
+                              Settings and the shade header without an offscreen layer.
+                              docs/bring-up-log.md, "Fewer offscreen layers".
+  packages-apps-Launcher3-render.diff
+                              against 0f245c5423ac. The hotseat and the page indicator
+                              fade without an offscreen layer.
 
-The six plain diffs of projects of the tree are against the revision the manifest
+The plain diffs of projects of the tree are against the revision the manifest
 gave when the tree was last synced (drm_hwcomposer and libyaml: the tag
 android-17.0.0_r1) and apply with "git apply" in the project's directory.
 

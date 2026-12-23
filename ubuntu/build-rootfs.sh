@@ -268,6 +268,8 @@ grep -Ev '^[[:space:]]*(#|$)' $W/files/tuning.list | while read -r kind a b; do
     *) echo "files/tuning.list: unknown entry $kind" >&2; exit 1 ;;
   esac
 done
+# GSettings defaults from the list take effect once the schemas are compiled again
+cr glib-compile-schemas /usr/share/glib-2.0/schemas
 
 # 2048x1536 on 7.9 inches
 install -d $MNT/etc/phosh
@@ -297,18 +299,18 @@ cr systemd-hwdb update
 
 cr systemctl enable ssh NetworkManager systemd-timesyncd
 # GDM starts the session. It logs the user in without asking, into the session saved for
-# them (Phosh, which has its own lock screen), so the tablet still boots into Phosh as it
-# did with phosh.service. The other two sessions are chosen at GDM's login screen after
-# logging out, or from a shell:
+# them: the Ubuntu desktop (GNOME Shell, with its touch on-screen keyboard and automatic
+# rotation) since 2026-12-23, Phosh before. The other two sessions are chosen at GDM's
+# login screen after logging out, or from a shell:
 #   busctl call org.freedesktop.Accounts /org/freedesktop/Accounts/User1000 \
-#     org.freedesktop.Accounts.User SetSession s ubuntu      (or lomiri, phosh)
+#     org.freedesktop.Accounts.User SetSession s phosh      (or lomiri, ubuntu)
 #   systemctl restart gdm3
 # All three ran on the tablet on 2026-12-21 (mesa-cappu 26.3.1+cappu14-2).
 cr systemctl disable phosh 2>/dev/null || true
 cr systemctl enable gdm3
 sed -i "/^\[daemon\]/a AutomaticLoginEnable=true\nAutomaticLogin=$USERNAME" $MNT/etc/gdm3/custom.conf
 install -d $MNT/var/lib/AccountsService/users
-printf '[User]\nSession=phosh\nSystemAccount=false\n' > $MNT/var/lib/AccountsService/users/$USERNAME
+printf '[User]\nSession=ubuntu\nSystemAccount=false\n' > $MNT/var/lib/AccountsService/users/$USERNAME
 cr systemctl set-default graphical.target
 cr apt-get clean
 rm -rf $MNT/var/lib/apt/lists/*

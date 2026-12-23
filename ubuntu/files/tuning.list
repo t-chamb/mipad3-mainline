@@ -50,3 +50,10 @@ file apt-cappu-gst-good.pref    /etc/apt/preferences.d/cappu-gst-good.pref
 file uclamp/user@1000.service.d-cappu-uclamp.conf /etc/systemd/system/user@1000.service.d/cappu-uclamp.conf
 file uclamp/cappu-uclamp.service /etc/systemd/user/cappu-uclamp.service
 enable-user cappu-uclamp.service
+
+# the touch keys below the panel in GNOME, as under Android: App switch opens the overview,
+# Home the application grid, Back is Escape (an XKB option of the tablet's own, turned on
+# by the GSettings default)
+file 90_cappu-touch-keys.gschema.override /usr/share/glib-2.0/schemas/90_cappu-touch-keys.gschema.override
+file xkb-rules-evdev            /etc/xkb/rules/evdev
+file xkb-symbols-cappu          /etc/xkb/symbols/cappu

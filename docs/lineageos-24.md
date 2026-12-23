@@ -63,7 +63,7 @@ that has the details:
 | Area | Under LineageOS 24 | Log section |
 |---|---|---|
 | Display and GPU | 1536x2048, brightness from Android; zink on the PowerVR driver, OpenGL ES 3.1 | "The GPU under Android", "Mesa 26.3.1" |
-| Touch and keys | FT5426 multi-touch; the three keys below the panel (Recents, Home, Back) and their light | "Keys, their light, and Wi-Fi under Android" |
+| Touch and keys | FT5426 multi-touch; the three keys below the panel (Recents, Home, Back) as hardware keys with LineageOS's key settings, and their light; power and volume keys (all checked by a person) | "Keys, their light, and Wi-Fi under Android", "The keys, and the Ubuntu desktop by default" |
 | Wi-Fi | BCM4356 through wificond and wpa_supplicant, no Wi-Fi HAL; both bands | the same |
 | Bluetooth | the generic AIDL HAL on hci0's user channel; on, own address, scans | "The rest of the hardware" |
 | Audio | the generic AIDL HAL; the speakers play (opt-in), the built-in microphone records at the card level | the same |
@@ -105,20 +105,21 @@ device tree's lines carry the reasons and the measurements as comments
 Frames per second while the animation runs, medians of three rounds of
 [tools/los24-uibench.sh](../tools/los24-uibench.sh):
 
-| Animation | Before | Kernel, composer and device tree | And Mesa 0017 to 0021 |
-|---|---|---|---|
-| Settings list scroll | 62.1 | 62.1 | 61.2 |
-| app drawer, open and close | 17.8 | 37.0 | 37.5 |
-| notification shade, pull and close | 13.9 | 35.7 | 38.7 |
-| recents, open and close | 17.3 | 28.2 | 28.0 |
+| Animation | Before | Kernel, composer and device tree | And Mesa 0017 to 0021 | Fewer layers, Mesa 0022 and 0023 |
+|---|---|---|---|---|
+| Settings list scroll | 62.1 | 62.1 | 61.2 | 62.5 |
+| app drawer, open and close | 17.8 | 37.0 | 37.5 | 51.7 |
+| notification shade, pull and close | 13.9 | 35.7 | 38.7 | 40.8 |
+| recents, open and close | 17.3 | 28.2 | 28.0 | 36.6 |
+
+The last column is the images on the volumes since 2026-12-23 (bring-up-log.md, "Fewer
+offscreen layers, and less work per pixel").
 
 Recents run on its own, five rounds, gave 37.7 with the middle column's state, and 27.9
 with the last column's after a one-hour soak had left 16 tasks in it; whether the
 difference is the content of recents or Mesa 0017 to 0021 was not settled (run in the
 full bench, the same way both times, the two give 28.2 and 28.0). Cold starts did not
-change. What limits the three animations now is the GPU's
-fragment rate: each drawer frame is one fragment job of about 19 ms for the whole window,
-and with the big cores held at 2.1 GHz the rates stay the same (Known issues).
+change. What limits the three animations is still the GPU (Known issues).
 
 ## Building
 
@@ -145,6 +146,8 @@ short:
 | `external-libyaml.diff` | `external/libyaml` | 318d5470782b | `git apply` | visible to `hardware/libcamera` |
 | `system-vold-fsck-timeout.diff` | `system/vold` | 11d8982f824d | `git apply` | 300 s for the check of an untrusted volume, 45 s in AOSP |
 | `frameworks-base-screenrecord-size.diff` | `frameworks/base` | c467c3641187 | `git apply` | SystemUI's screen recorder takes a size both the decoder and the encoder support |
+| `frameworks-base-render.diff` | `frameworks/base` | 7401fed96 (after the diff above) | `git apply` | overscroll glows instead of stretching where `config_edgeEffectStretch` is false (set so in the device tree's overlay); Quick Settings and the shade header fade without an offscreen layer |
+| `packages-apps-Launcher3-render.diff` | `packages/apps/Launcher3` | 0f245c5423ac | `git apply` | the hotseat and the page indicator fade without an offscreen layer |
 
 The plain diffs apply in the project's directory. The screen-recorder change is one commit
 on a local branch of `frameworks/base`, published as this diff; it changes the system image,
@@ -479,11 +482,12 @@ Untested:
 
 Known limits:
 
-- Animations that redraw the whole window run at 28 to 39 frames per second (the app
+- Animations that redraw the whole window run at 37 to 52 frames per second (the app
   drawer, the notification shade, recents); scrolling a list runs at 60. The limit is the
-  GPU's fragment rate: a 1536x2048 pass that only clears takes 4.6 ms, one with a textured
-  full-screen layer 9.1 ms, each blended full-screen layer adds about 3.5 ms, and a drawer
-  frame is about 19 ms ([NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt), "Open").
+  GPU: the bare pass runs at the hardware's rate, and what is left is the shader work of
+  each blended full-screen layer, 3.8 ms solid and 7.0 ms textured through zink, and the
+  wait for a free buffer in recents ([NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt),
+  "Open").
 - Cameras are slow: the software ISP debayers on the CPU. Preview about 15 frames per
   second in a dim room, recording 13 to 15 with the hardware H.264 encoder. The ISP hardware
   is not used, the rear camera has no autofocus (no driver for its focus motor), and CTS's

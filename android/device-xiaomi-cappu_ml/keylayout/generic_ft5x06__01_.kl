@@ -1,0 +1,12 @@
+# The three touch keys below the panel, reported by the touchscreen (FT5426,
+# edt-ft5x06 with the board's touch-overlay; input device "generic ft5x06 (01)",
+# whose name gives this file's). Their actions are those of LineageOS 19.1's
+# ft5x46.kl; VIRTUAL marks them as keys drawn on a touch surface, which gives the
+# key-press vibration.
+#
+# This file replaces Generic.kl for the touchscreen, so it lists every key the
+# device reports.
+
+key 580   APP_SWITCH    VIRTUAL
+key 172   HOME          VIRTUAL
+key 158   BACK          VIRTUAL

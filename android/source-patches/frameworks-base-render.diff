@@ -1,0 +1,85 @@
+diff --git a/core/java/android/widget/EdgeEffect.java b/core/java/android/widget/EdgeEffect.java
+index c110ab956..40aa36805 100644
+--- a/core/java/android/widget/EdgeEffect.java
++++ b/core/java/android/widget/EdgeEffect.java
+@@ -246,6 +246,8 @@ public class EdgeEffect {
+         final int themeColor = a.getColor(
+                 com.android.internal.R.styleable.EdgeEffect_colorEdgeEffect, 0xff666666);
+         mEdgeEffectType = Compatibility.isChangeEnabled(USE_STRETCH_EDGE_EFFECT_BY_DEFAULT)
++                && context.getResources().getBoolean(
++                        com.android.internal.R.bool.config_edgeEffectStretch)
+                 ? TYPE_STRETCH : TYPE_GLOW;
+         a.recycle();
+ 
+diff --git a/core/res/res/values/config.xml b/core/res/res/values/config.xml
+index a19202ff1..d9e4f4c0e 100644
+--- a/core/res/res/values/config.xml
++++ b/core/res/res/values/config.xml
+@@ -8074,4 +8074,10 @@
+ 
+     <!-- Whether to explicitly disable the Video capability over IWLAN when Wi-Fi Calling is turned off. -->
+     <bool name="config_disable_video_capability_when_wfc_off">false</bool>
++
++    <!-- Whether overscroll may stretch the content, the effect apps targeting Android 12 or
++         later get by default. A stretching view is drawn into an offscreen layer and back,
++         distorted, in every frame of the stretch; a device whose GPU fills the screen slowly
++         can set this to false, and overscroll then shows the glow instead. -->
++    <bool name="config_edgeEffectStretch">true</bool>
+ </resources>
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index f20a2b6a0..a3950fd6b 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -6626,4 +6626,7 @@
+   <java-symbol type="drawable" name="ic_cross_device_sync_airplane" />
+   <!-- Disable the Video Capability over IWLAN when Wi-Fi Calling is turned off  -->
+   <java-symbol type="bool" name="config_disable_video_capability_when_wfc_off" />
++
++  <!-- Whether overscroll may stretch the content -->
++  <java-symbol type="bool" name="config_edgeEffectStretch" />
+   </resources>
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt b/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
+index 7e5adc5b3..3a9b35dbf 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
+@@ -67,6 +67,7 @@ import androidx.compose.runtime.snapshotFlow
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.CompositingStrategy
+ import androidx.compose.ui.graphics.graphicsLayer
+ import androidx.compose.ui.layout.approachLayout
+ import androidx.compose.ui.layout.layout
+@@ -291,7 +292,15 @@ constructor(
+                                     }
+                                 }
+                             }
+-                            .graphicsLayer { alpha = viewModel.viewAlpha }
++                            .graphicsLayer {
++                                alpha = viewModel.viewAlpha
++                                // The panel fades in and out with the shade. With the default
++                                // strategy every frame of the fade draws it into an offscreen
++                                // layer the size of the panel and blends that back: two more
++                                // passes over most of the screen. Applying the alpha to each
++                                // draw instead costs nothing extra.
++                                compositingStrategy = CompositingStrategy.ModulateAlpha
++                            }
+                             .thenIf(!Flags.notificationShadeBlur()) {
+                                 Modifier.offset {
+                                     IntOffset(
+diff --git a/packages/SystemUI/src/com/android/systemui/util/NoRemeasureMotionLayout.kt b/packages/SystemUI/src/com/android/systemui/util/NoRemeasureMotionLayout.kt
+index f49d61618..8a40253b7 100644
+--- a/packages/SystemUI/src/com/android/systemui/util/NoRemeasureMotionLayout.kt
++++ b/packages/SystemUI/src/com/android/systemui/util/NoRemeasureMotionLayout.kt
+@@ -55,4 +55,11 @@ class NoRemeasureMotionLayout @JvmOverloads constructor(
+             lastFrame = Choreographer.getMainThreadInstance()?.frameTime
+         }
+     }
++
++    /**
++     * The shade header fades with the shade's expansion. Its children (clock, date, status
++     * icons, battery) do not overlap, so they can take the alpha one by one; reported as
++     * overlapping, every frame of the fade drew the header into an offscreen layer first.
++     */
++    override fun hasOverlappingRendering() = false
+ }

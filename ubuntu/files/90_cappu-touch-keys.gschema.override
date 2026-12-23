@@ -1,0 +1,17 @@
+# The three touch keys below the panel, in GNOME (the Ubuntu session), to do what they do
+# under Android. The touchscreen reports them as KEY_APPSELECT, KEY_HOMEPAGE and KEY_BACK
+# (the board's touch-overlay), which XKB names XF86AppSelect, XF86HomePage and XF86Back.
+# GNOME binds none of the three by default:
+#   - App switch (left): the overview, GNOME's view of the open windows (Android: recents)
+#   - Home (middle): the application grid (Android: the home screen with the apps)
+#   - Back (right): Escape, through the XKB option cappu:back_as_escape (files
+#     xkb-rules-evdev and xkb-symbols-cappu); Escape backs out of the overview, the grid,
+#     menus and dialogs. A shortcut cannot send another key, hence the layout option.
+# Defaults only: a user's own setting of any of these still wins.
+
+[org.gnome.shell.keybindings]
+toggle-overview=['XF86AppSelect']
+toggle-application-view=['<Super>a', 'XF86HomePage']
+
+[org.gnome.desktop.input-sources]
+xkb-options=['cappu:back_as_escape']

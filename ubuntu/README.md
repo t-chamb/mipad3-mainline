@@ -17,7 +17,8 @@ The scripts carry the paths of the machine they were written on; the table at th
 | `apply-tuning.sh` | brings a running system to the tuning of `files/tuning.list` (host makes a bundle, the tablet applies it as root) |
 | `files/tuning.list` and the files it names | the tuning: crash policy, zram, packages kept out, the Phosh session's services, LVM, the GStreamer pin, the CPU floor |
 | `files/uclamp/` | the CPU floor (`cpu.uclamp.min` 65) for the session's shells and the applications, and its README: why, what it covers, how it was measured |
-| `ubuntu-write-vendor.sh` | writes a LineageOS 24 vendor image into the volume `los24_vendor` from Ubuntu and reads it back |
+| `ubuntu-write-volume.sh` | writes a LineageOS 24 system or vendor image into its volume (`los24_system`, `los24_vendor`) from Ubuntu and reads it back |
+| `ubuntu-write-vendor.sh` | the same for `los24_vendor` alone (calls `ubuntu-write-volume.sh`) |
 | `ubuntu-write-recovery.sh` | writes a boot image into the recovery slot from Ubuntu and reads it back |
 | `files/61-sensor-local.hwdb` | the accelerometer's mount matrix for iio-sensor-proxy (auto-rotation) |
 | `gst-plugins-good/README.md` | Ubuntu's gst-plugins-good rebuilt with three patches for the V4L2 encoders: why, how and how to install it |

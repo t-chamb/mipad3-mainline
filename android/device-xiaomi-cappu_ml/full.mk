@@ -204,6 +204,10 @@ PRODUCT_PACKAGES += \
 # CappuFrameworksOverlay (config_intrusiveNotificationLed).
 PRODUCT_PACKAGES += \
     CappuLineageSdkOverlay
+# The touch keys below the panel: their actions, and VIRTUAL for the key vibration
+# (keylayout/; lineage-sdk learns of the keys from overlay-lineage-sdk/)
+PRODUCT_COPY_FILES += \
+    device/xiaomi/cappu_ml/keylayout/generic_ft5x06__01_.kl:$(TARGET_COPY_OUT_VENDOR)/usr/keylayout/generic_ft5x06__01_.kl
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.sensor.accelerometer.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.accelerometer.xml \
     frameworks/native/data/etc/android.hardware.sensor.gyroscope.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.gyroscope.xml \

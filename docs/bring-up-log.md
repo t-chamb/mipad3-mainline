@@ -2178,6 +2178,129 @@ once a round, TalkBack added a settings page to its back stack each time, and af
 90 rounds the state it saves no longer fit in a binder transaction. The earlier soaks of the
 day show the same pair. That was the test, not the system.
 
+## Fewer offscreen layers, and less work per pixel (2026-12-22)
+
+LineageOS 24 was bound by the GPU's fragment rate (the section above), so the work went
+into drawing less: fewer offscreen passes in the interface, and less work per pixel in the
+driver.
+
+**Offscreen layers.** HWUI draws a view into an offscreen layer of its own when the view
+has an alpha below 1 and overlapping content, a render effect, a stretch, or a hardware
+layer type; a trace shows these as `drawLayer` and "alpha caused saveLayer" slices. Each
+is a pass of its own size, drawn and then blended back.
+
+- The app drawer: every open and close stretched the list at its end, and a stretching
+  view goes through a layer of its own size. The stretch is chosen only by the
+  compatibility change 171228096 (`USE_STRETCH_EDGE_EFFECT_BY_DEFAULT`); no theme
+  attribute or property turns it off. With the change off for the launcher (`am compat`,
+  a test only) the drawer went from 37.4 to 44.9 frames per second, the median frame
+  interval from 33 to 16 ms. frameworks/base now has a resource,
+  `config_edgeEffectStretch` (default true), that a device sets to false to get the glow
+  instead; the device tree's framework overlay does. Settings scrolls at the same rate
+  with it, its median frame time from 13 to 8 ms.
+- The notification shade: Quick Settings faded with a Compose `graphicsLayer` alpha,
+  which goes offscreen with the default compositing strategy (a 1216x1936 layer). With
+  `CompositingStrategy.ModulateAlpha` the alpha goes to each draw instead. The shade
+  header (a MotionLayout, 1536x112) now says it has no overlapping rendering. 37.9 to 41.0
+  frames per second; the header alone is within the noise.
+- Recents: the hotseat and the page indicator fade without a layer
+  (`hasOverlappingRendering()` false). Offscreen passes fell from about 230 to 59 per
+  three openings, but the rate only from 29.0 to 30.5: recents waits for a free buffer
+  (20 ms median), not for layers.
+
+The changes are `android/source-patches/frameworks-base-render.diff` and
+`packages-apps-Launcher3-render.diff` (two and one commits on local branches), plus the
+overlay value in the device tree.
+
+**Per-pixel work in the driver.** Two small programs measured a 1536x2048 pass. In Vulkan
+a pass that clears and stores takes 1.75 ms, about 4 pixels per clock, the hardware's
+rate; the store is 0.16 ms of it. Through zink, as LineageOS 24 draws, every blended
+full-screen layer cost 5.28 ms solid and 8.51 ms textured. The shader dumps showed why:
+every fragment shader carried per-pixel code for alpha-to-one, a state that is never on
+under zink on this driver, and for a dynamic colour write enable that zink did not need.
+Mesa 0022 and 0023 take both out; a blended solid layer costs 3.81 ms, a blended textured
+one 7.02 ms. The details and the regression tests are in
+`android/mesa-26.3-cappu/NOTES.txt`. Ubuntu has the same libraries (mesa-cappu
+26.3.1+cappu23).
+
+| LineageOS 24, frames/s while animating, 3 rounds | start of the day (7321c1a) | interface changes | + Mesa 0022/0023 | as installed (2026-12-23) |
+|---|---|---|---|---|
+| Settings list scroll | 61.2 | 62.5 | 62.5 | 62.5 |
+| app drawer open/close | 37.5 | 45.4 | 51.0 | 51.7 |
+| notification shade | 38.7 | 40.6 | 44.0 | 40.8 |
+| recents | 28.0 | 35.1 | 38.0 | 36.6 |
+
+The middle columns were measured with the new System UI and launcher bind-mounted, the
+launcher update installed to /data and the libraries bind-mounted, all gone at the next
+boot; the last column is the system and vendor images written to the volumes. The drawer's
+janky frames fell from 50 % to 16 %. Three rounds are noisy: the shade's 44.0 and 40.8 are
+the same software.
+
+## The keys, and the Ubuntu desktop by default (2026-12-23)
+
+First report from use: none of the keys work, on either system, and Ubuntu came up in
+Phosh, not the desktop.
+
+**What the keys send.** With `evtest` under Ubuntu and `getevent` under LineageOS 24, every
+key reached the kernel: power (`mtk-pmic-keys`), the volume keys (`mt6779-keypad`; the
+loader leaves its four pins in their keypad functions and the driver sets row 0 and columns
+0 to 2), and the three touch keys as `KEY_APPSELECT`, `KEY_HOMEPAGE` and `KEY_BACK` from
+the touchscreen (the touch overlay of 2026-11-26). Under Ubuntu nothing acted on them:
+GNOME binds none of the three touch keys, and the volume keys have no sound device to
+change (sound is still off under Ubuntu). Under LineageOS 24, Android took all three and
+acted on them: from Settings, Back and Home returned to the launcher and the left key
+opened recents. In the test the power key had turned the screen off before the touch keys
+were tried, and Android ignores them with the screen off.
+
+**What LineageOS 19.1 had that 24 did not.** 19.1's tree declares the keys to lineage-sdk,
+`config_deviceHardwareKeys` 83 (Home, Back, App switch, the volume rocker) and
+`config_deviceHardwareWakeKeys` 64 (only the volume rocker wakes), and its touchscreen has
+a key layout of its own (`ft5x46.kl`) that marks the three keys `VIRTUAL`. LineageOS 24 had
+neither, so lineage-sdk took the tablet for one without keys. Both are in the 24 tree now:
+the values in `overlay-lineage-sdk/` and `keylayout/generic_ft5x06__01_.kl` (Android finds a
+key layout by the input device's name, "generic ft5x06 (01)", with every character other
+than letters, digits, `-` and `_` turned into `_`). The keys now come with the virtual hard
+key flag, and LineageOS's key actions apply to them. The vibration that `VIRTUAL` asks for
+does not happen: the tablet has no vibrator (the vibrator service logs each click as
+`ignored_unsupported`), under 19.1 as well. Checked by a person on 2026-12-23: power, both
+volume keys and the three touch keys.
+
+**Ubuntu.** GDM logs the user in to the session AccountsService has saved for them; that
+was `phosh` since the first boot. It is `ubuntu` (GNOME Shell) now, set with AccountsService
+on the tablet and in `ubuntu/build-rootfs.sh` for a new image. GNOME has the touchscreen,
+its on-screen keyboard comes up for text fields, and rotation follows the sensor. It picks a
+scale of 2.67 on its own (576x768 logical pixels).
+
+The touch keys work as they do under Android. The left key opens the overview, the way
+Android's recents key shows the open apps. Home opens the application grid, the same
+binding Nura (Neur-alx's postmarketOS port) uses. Back is Escape, which closes the overview
+or the grid, dialogs and menus. Two of these are GSettings defaults
+(`files/90_cappu-touch-keys.gschema.override`). Back takes a small XKB option of the
+tablet's own, `cappu:back_as_escape`, which maps `<I166>` (`XF86Back`) to Escape. It is in
+`/etc/xkb/symbols/cappu` and `/etc/xkb/rules/evdev`; the rules file includes the system rules
+first, so without the option nothing changes. The GSettings default turns the option on. A
+first version had Home show the desktop and left Back to the applications. It did not feel
+like Android, and few GNOME applications take `XF86Back`.
+
+All of it went onto the tablet with `apply-tuning.sh`: three files, with the schemas
+compiled again. The GNOME session was then restarted, and key events were written into the
+touchscreen's input device while GNOME Shell's `OverviewActive` was read:
+
+| keys | OverviewActive |
+|---|---|
+| left | false → true |
+| Back | true → false |
+| Home | false → true (application grid) |
+| Back, Back | grid → overview → closed (GNOME's Escape steps out one level at a time) |
+
+The XKB option was also checked on the build host against libxkbcommon. With it, Back gives
+Escape, and Home, the left key, Esc and letters are unchanged. Without it, the `/etc` rules
+change nothing.
+
+Open: the light of the touch keys is on whenever the tablet is, as before; 19.1 turned it
+off with the screen. LineageOS's button light settings need a "buttons" light in the lights
+service.
+
 ## Two lessons from 2026-11-22
 
 ### A shell that cannot be killed (lesson of 2026-11-22)

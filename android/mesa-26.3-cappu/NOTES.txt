@@ -1,17 +1,17 @@
 Mesa 26.3.1 for the Mi Pad 3: the patch series
 ==============================================
 
-Twenty-one commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
+Twenty-three commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
 bring-up patch; the build recipe is ../mesa-26.3-BUILD-NOTES.txt. Each patch carries its
 own description. This file is about what they were for and what was measured on the
 tablet. The same commits are a branch of a Mesa fork: github.com/t-chamb/mesa, branch
 cappu-26.3.
 
-All twenty-one are in the Android build since 2026-12-22: the prebuilt libraries of the
-device tree were rebuilt from 7321c1a, and LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.1
-(git-7321c1a71a)". 0008 to 0021 were written and measured under Ubuntu 26.04 on the same
-tablet; the Ubuntu package mesa-cappu (26.3.1+cappu21.g7321c1a-1) is built from 7321c1a
-as well.
+All twenty-three are in both systems since 2026-12-23. The prebuilt libraries of the
+LineageOS 24 device tree were rebuilt from them, and the Ubuntu package is mesa-cappu
+26.3.1+cappu23.g475e851-1. Its version names 475e851, the first spelling of 0023; the
+commits were reworded afterwards (colour to color) without a change to any file, so 851f2a0
+on the branch has the same tree. 0008 to 0023 were written and measured on the tablet.
 
 Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
 -------------------------------------------------------------------
@@ -343,6 +343,66 @@ produces reaches the case 0020 guards against. One older gap was noted and left 
 pco_shrink_vecs() counts a multi-channel comp by its offset only, which no translated
 shader reaches either (such comps only read vecs that are also used whole).
 
+Per-pixel work that every fragment shader carried (2026-12-22): 0022, 0023
+--------------------------------------------------------------------------
+
+After 0017 to 0021, LineageOS 24 was bound by the fragment rate of the GPU (the Open item
+below, as it stood). Measured with two small programs on the tablet at the panel's size,
+1536x2048, and with the PCO dumps of the shaders involved:
+
+  - Vulkan, one render pass that clears and stores: 1.75 ms, about 4 pixels per clock at
+    600 MHz, the rate of the hardware; storing the tile costs 0.16 ms of that (clear and
+    discard: 1.59 ms), loading instead of clearing doubles it (3.27 ms), and a pass that
+    draws nothing and keeps nothing takes 0.31 ms. RGB565 costs the same as RGBA8; a
+    linear target 2.15 ms. Memory is not the limit, and the clear runs at full rate.
+  - GLES through zink (as LineageOS 24 draws), per full-screen layer of a 1536x2048
+    pass: opaque layers past the first cost about nothing (hidden surface removal works),
+    the first opaque solid one 2.4 ms, an opaque textured one 5.1 ms, a blended solid one
+    5.28 ms and a blended textured one 8.51 ms. The interface's layers are blended.
+
+Every fragment shader, also one that writes a constant colour, carried two pieces of
+per-pixel code it did not need:
+
+  0022  alpha-to-one. pco lowered it in every fragment shader with an alpha output: a
+        read of the shader's metadata and a select per pixel, also where the pipeline has
+        it fixed off. zink never makes the state dynamic on this driver (it lacks the
+        extended dynamic state 3 features zink requires), so in practice it was never on.
+        The pipeline now tells pco whether the state is dynamic or enabled, as it already
+        does for alpha-to-coverage and the sample mask.
+  0023  colour write enable. The driver implements VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT
+        in the fragment shader: each colour output read back from the tile and a select
+        per pixel, in every shader of a pipeline that has the state dynamic, even with
+        all writes on. zink makes it dynamic when the extension is there, though it needs
+        it only for rasterizer discard with a primitives-generated query and has a path
+        without it. zink no longer uses the extension on this driver; the masks are in
+        the pipeline, where they cost nothing.
+
+A blended solid shader went from 26 instruction groups to 17. Per layer, GLES through zink:
+
+                                    7321c1a    0023
+    first opaque solid layer         2.4 ms    1.1 ms
+    opaque textured layer            5.1 ms    3.7 ms
+    blended solid layer             5.28 ms   3.81 ms
+    blended textured layer          8.51 ms   7.02 ms
+
+LineageOS 24, frames per second while the animation runs, three rounds each, with the
+interface changes of ../source-patches (frameworks-base-render.diff,
+packages-apps-Launcher3-render.diff and the device tree's edge effect) in both columns:
+
+                                    7321c1a    0023
+    Settings list scroll              62.5      62.5
+    app drawer open/close             45.4      51.0
+    notification shade                40.6      44.0
+    recents                           35.1      38.0
+
+(The same images as installed on the volumes on 2026-12-23: 62.5, 51.7, 40.8, 36.6.)
+
+Checks: rendertest (53 images, GL through zink) identical; dEQP GLES2/GLES3/GLES3.1 colour
+clears, masks, blending, fragment outputs, indexed draw buffers and multisample (5323
+cases) and Vulkan alpha-to-one, alpha-to-coverage, colour write enable, every eighth blend
+test and dual-source blending (2494 cases), identical per test with 7321c1a, the libraries
+of 0023 confirmed loaded in the runs.
+
 Results, off screen on the tablet (ms per frame, 1536x2048; "phoc's frame" replays what
 phoc draws around one maximized client: a solid rectangle, the blended wallpaper, the
 client, the top panel and the home bar):
@@ -417,12 +477,10 @@ with git-7321c1a71a under LineageOS 24, 2026-12-22):
   shade 35.5), so the CPU is not the limit; the fragment rate of the GPU is.
 
 Open:
-  - The fragment rate. A 1536x2048 pass that only clears and stores its target takes
-    4.6 ms (fillbench, ../../userspace/tests/gpu-bench), about 1.1 pixels per GPU clock
-    at 600 MHz; one textured full-screen layer makes it 9.1 ms (the table above), and
-    each blended full-screen layer on top adds about 3.5 ms (phoc's frame with the
-    wallpaper blended against opaque). A drawer frame of LineageOS 24 is several such
-    layers deep. Where the time of the bare pass goes (the clear, the store to memory,
-    the work per tile) has not been measured.
-  - 0017 to 0021 have not been sent upstream. 0019 is upstream already; 0020 and 0021
-    would go to main as they are.
+  - The fragment rate (measured since: see 0022 and 0023 above; the bare pass runs at the
+    hardware's rate). What is left in a blended shader is instruction throughput: four
+    copies of shared registers that copy propagation could drop, blending in 32 bits
+    where 16 would do, and the unpack and pack around it. GLES through zink also pays
+    about 1.2 ms more per pass than the same pass in Vulkan (3.3 ms against 2.1 ms).
+  - 0017 to 0023 have not been sent upstream. 0019 is upstream already; 0020 and 0021
+    would go to main as they are; 0022 and 0023 have to be checked against main.

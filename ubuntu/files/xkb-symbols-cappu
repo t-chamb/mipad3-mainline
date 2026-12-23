@@ -1,0 +1,8 @@
+// The touch key Back below the panel (KEY_BACK from the touchscreen's touch overlay,
+// keycode <I166>) as Escape: in GNOME, Escape is what backs out of the overview, the
+// application grid, menus and dialogs, as Back does under Android. XF86Back, the key's
+// usual meaning, is understood only by a few applications.
+partial alphanumeric_keys
+xkb_symbols "back_as_escape" {
+    key <I166> { [ Escape ] };
+};

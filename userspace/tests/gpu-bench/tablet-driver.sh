@@ -3,7 +3,11 @@
 # it. The driver goes to /tmp/pvrtest/LABEL (a RAM disk, gone at the next boot) with a loader
 # manifest of its own; only the programs started here with VK_DRIVER_FILES use it.
 #
-#   tablet-driver.sh push LABEL DRIVER.so   copy the driver over, write its manifest
+#   tablet-driver.sh push LABEL DRIVER.so [LIBDIR]   copy the driver over, write its manifest;
+#                                           with LIBDIR (the lib/aarch64-linux-gnu of an unpacked
+#                                           mesa-cappu package) also its EGL, gallium (zink) and gbm
+#                                           libraries to /tmp/pvrtest/LABEL/lib, which the GL
+#                                           programs started here load first (LD_LIBRARY_PATH)
 #   tablet-driver.sh awake SECONDS          hold off suspend on the tablet for that long
 #   tablet-driver.sh fillbench LABEL        bench/fillbench with that driver -> bench/rt/fillbench-LABEL.txt
 #   tablet-driver.sh rendertest LABEL       bench/rendertest with that driver -> bench/rt/LABEL/
@@ -37,7 +41,7 @@ GLES_ARGS="--deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 --
 # the user's session, zink on the PowerVR Vulkan driver named by the manifest
 # (the label "installed" stands for whatever driver the system has: no manifest is named)
 env_for() {
-  local icd="VK_DRIVER_FILES=$R/$1.json"
+  local icd="VK_DRIVER_FILES=$R/$1.json LD_LIBRARY_PATH=$R/$1/lib"
   [ "$1" = installed ] && icd=
   echo "sudo -u \\#1000 env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 ZINK_DEBUG=rp $icd"
 }
@@ -47,7 +51,12 @@ push)
   label=$1 so=$2
   "${SSH[@]}" $T "mkdir -p $R/$label && printf '{\n \"ICD\": {\n  \"api_version\": \"1.2.0\",\n  \"library_path\": \"$R/$label/libvulkan_powervr_mesa.so\"\n },\n \"file_format_version\": \"1.0.1\"\n}\n' > $R/$label.json" < /dev/null
   "${SCP[@]}" "$so" $T:$R/$label/libvulkan_powervr_mesa.so < /dev/null
-  "${SSH[@]}" $T "chmod -R a+rX $R; sha256sum $R/$label/libvulkan_powervr_mesa.so" < /dev/null
+  if [ -n "${3:-}" ]; then
+    gl=(libEGL_mesa.so.0 libgallium-26.3.1.so libgbm.so.1)
+    "${SSH[@]}" $T "mkdir -p $R/$label/lib && rm -f $R/$label/lib/*" < /dev/null
+    "${SCP[@]}" "${gl[@]/#/$3/}" $T:$R/$label/lib/ < /dev/null
+  fi
+  "${SSH[@]}" $T "chmod -R a+rX $R; sha256sum $R/$label/libvulkan_powervr_mesa.so $R/$label/lib/* 2>/dev/null" < /dev/null
   sha256sum "$so"
   ;;
 awake)
@@ -106,7 +115,7 @@ gles-push)
 gles-start)
   label=$1 m=$2
   # as deqp-start: only the test run goes to the background
-  "${SSH[@]}" $T "cd $G/$m && rm -f $label.tsv $label.log || exit 1; $(env_for $label) LD_LIBRARY_PATH=$G/lib DEQP_BIN=./deqp-$m DEQP_ARGS='$GLES_ARGS' setsid nohup python3 $G/deqp-batch.py $G/$m $G/$m/cases.txt $G/$m/$label.tsv 180 > $G/$m/$label.log 2>&1 < /dev/null & sleep 2; pgrep -f deqp-batch.py | head -1" < /dev/null
+  "${SSH[@]}" $T "cd $G/$m && rm -f $label.tsv $label.log || exit 1; $(env_for $label) LD_LIBRARY_PATH=$R/$label/lib:$G/lib DEQP_BIN=./deqp-$m DEQP_ARGS='$GLES_ARGS' setsid nohup python3 $G/deqp-batch.py $G/$m $G/$m/cases.txt $G/$m/$label.tsv 180 > $G/$m/$label.log 2>&1 < /dev/null & sleep 2; pgrep -f deqp-batch.py | head -1" < /dev/null
   ;;
 gles-status)
   label=$1 m=$2

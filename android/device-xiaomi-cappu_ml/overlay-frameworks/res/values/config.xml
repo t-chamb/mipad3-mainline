@@ -40,6 +40,14 @@
     <item name="config_highResTaskSnapshotScale" format="float" type="dimen">0.6</item>
     <item name="config_lowResTaskSnapshotScale" format="float" type="dimen">0.3</item>
 
+    <!--
+      Overscroll glows instead of stretching. A stretching view goes through an offscreen
+      layer of its own size in every frame of the stretch: opening all apps stretched the
+      whole panel, two more full-screen passes a frame, and turning it off took the drawer
+      from 37.5 to 44.6 frames per second.
+    -->
+    <bool name="config_edgeEffectStretch">false</bool>
+
     <integer-array name="config_autoBrightnessLevels">
         <item>10</item>
         <item>200</item>

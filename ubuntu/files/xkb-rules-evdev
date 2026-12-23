@@ -1,0 +1,8 @@
+// The system's rules (/usr/share/X11/xkb/rules/evdev) and one option of the Mi Pad 3's
+// own: the touch key Back below the panel as Escape. libxkbcommon reads /etc/xkb before
+// the system directory, so this file stands in for the system's rules and includes them.
+// GNOME turns the option on by default (90_cappu-touch-keys.gschema.override).
+! include %S/evdev
+
+! option = symbols
+  cappu:back_as_escape = +cappu(back_as_escape)

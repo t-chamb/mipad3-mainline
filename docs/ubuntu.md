@@ -1,8 +1,8 @@
 # Ubuntu 26.04 on the Mi Pad 3
 
 Ubuntu 26.04.1 for arm64 runs on the tablet from a logical volume, beside LineageOS 24
-and LineageOS 19.1. It boots into Phosh through GDM, with GNOME and Lomiri as two more
-sessions, and draws on the GPU through a Mesa package of its own, mesa-cappu. The
+and LineageOS 19.1. It boots into the Ubuntu desktop (GNOME Shell) through GDM, with Phosh and Lomiri as
+two more sessions, and draws on the GPU through a Mesa package of its own, mesa-cappu. The
 scripts are in `ubuntu/` ([../ubuntu/README.md](../ubuntu/README.md)); the volume group,
 the boot menu and the ways between the systems are in [multiboot.md](multiboot.md).
 
@@ -20,7 +20,7 @@ record of the method; to run them elsewhere, change the paths in this table firs
 | `ubuntu/build-deqp.sh` | the x86 host | `W` is the script's own directory, with a Mesa tree in `$W/mesa-dev`; `OUT` defaults to `/ssd/tmp/deqp-vk` |
 | `ubuntu/build-deqp-gles.sh` | the x86 host | the test suite's source and build directories under `/ssd/tmp/deqp-vk`; the sysroot under `/mnt/aosp/tmp/work/linux` |
 | `ubuntu/apply-tuning.sh` | the host (`bundle`), then the tablet as root | `GST_OUT` defaults to `/ssd/tmp/gst-build/out` |
-| `ubuntu/ubuntu-write-vendor.sh`, `ubuntu/ubuntu-write-recovery.sh` | the x86 host, with Ubuntu running on the tablet | the ssh `known_hosts` file in `bench/` beside them |
+| `ubuntu/ubuntu-write-volume.sh`, `ubuntu/ubuntu-write-vendor.sh`, `ubuntu/ubuntu-write-recovery.sh` | the x86 host, with Ubuntu running on the tablet | the ssh `known_hosts` file in `bench/` beside them |
 | `ubuntu/gst-plugins-good/build-gst-good.sh` | the x86 host, as root | `B` defaults to `/ssd/tmp/gst-build`; the ubuntu-base tarball under `/mnt/aosp/tmp/work/linux/dl` |
 
 ## What runs
@@ -31,9 +31,10 @@ record of the method; to run them elsewhere, change the paths in this table firs
 | where | the logical volume `linux_root` (10 GiB) in the volume group `cappu` on GPT entry 27; ext4 with the label `linux_root` |
 | started by | the "Linux" entry of the boot menu in the recovery slot |
 | kernel | the boot image's, everything built in, no modules; now `cappu-rc7-next` as `7.4.0-rc7-00130-g86cba18691a4`, whose top five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed") |
-| login | GDM, which logs the user in to Phosh without asking |
-| sessions | Phosh (the default), Ubuntu (GNOME Shell, from `ubuntu-desktop-minimal`), Lomiri |
-| GPU | mesa-cappu `26.3.1+cappu21.g7321c1a-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
+| login | GDM, which logs the user in to the Ubuntu desktop without asking (Phosh until 2026-12-23) |
+| sessions | Ubuntu (GNOME Shell, from `ubuntu-desktop-minimal`; the default, with GNOME's touch keyboard and automatic rotation), Phosh, Lomiri |
+| keys | power; the touch keys as under Android in GNOME: left = overview, Home = application grid, Back = Escape (GSettings default + XKB option `cappu:back_as_escape`); volume keys reach GNOME but have no sound device |
+| GPU | mesa-cappu `26.3.1+cappu23.g475e851-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
 | compositor | Phosh's phoc `0.54.0-1+cappu1`: Ubuntu's build with one patch, opaque surfaces drawn without blending |
 | video | the encoders and the MDP through GStreamer (gst-plugins-good `+cappu2`); the decoder at the V4L2 level only |
 | sound | off on purpose |
@@ -239,9 +240,9 @@ made with the image, so a `known_hosts` file can be made beforehand from the ima
 ## Sessions
 
 GDM starts the sessions. It logs the user in without asking, into the session that
-AccountsService has saved for them, `phosh` at first, so the tablet boots into Phosh,
-which has its own lock screen. The other two sessions, `ubuntu` (GNOME Shell in Ubuntu's
-mode) and `lomiri`, are picked at GDM's login screen after logging out, or from a root
+AccountsService has saved for them: `ubuntu` (GNOME Shell in Ubuntu's mode, with its touch
+keyboard and automatic rotation) since 2026-12-23, `phosh` before. The other two sessions,
+`phosh` and `lomiri`, are picked at GDM's login screen after logging out, or from a root
 shell:
 
     busctl call org.freedesktop.Accounts /org/freedesktop/Accounts/User1000 \

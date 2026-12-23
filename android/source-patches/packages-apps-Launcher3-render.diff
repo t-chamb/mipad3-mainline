@@ -1,0 +1,35 @@
+diff --git a/src/com/android/launcher3/Hotseat.java b/src/com/android/launcher3/Hotseat.java
+index 1fe1e93..3b1284f 100644
+--- a/src/com/android/launcher3/Hotseat.java
++++ b/src/com/android/launcher3/Hotseat.java
+@@ -465,4 +465,14 @@ public class Hotseat extends CellLayout implements Insettable {
+                 || d.dragInfo instanceof SystemDragItemInfo);
+     }
+ 
++
++    /**
++     * The hotseat fades in and out with recents and all apps. Its icons and the search bar do
++     * not overlap, so they can take the alpha one by one; reported as overlapping, every frame
++     * of the fade drew the whole row into an offscreen layer first.
++     */
++    @Override
++    public boolean hasOverlappingRendering() {
++        return false;
++    }
+ }
+diff --git a/src/com/android/launcher3/pageindicators/PageIndicatorDotsWithArrows.kt b/src/com/android/launcher3/pageindicators/PageIndicatorDotsWithArrows.kt
+index 1a6576c..2efe0de 100644
+--- a/src/com/android/launcher3/pageindicators/PageIndicatorDotsWithArrows.kt
++++ b/src/com/android/launcher3/pageindicators/PageIndicatorDotsWithArrows.kt
+@@ -113,4 +113,11 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
+     override fun skipAnimationsToEnd() = pageIndicator.skipAnimationsToEnd()
+ 
+     override fun setPaintColor(color: Int) = pageIndicator.setPaintColor(color)
++
++    /**
++     * The indicator fades with the workspace. The dots and the arrows do not overlap, so they
++     * can take the alpha one by one instead of going through an offscreen layer the width of
++     * the screen.
++     */
++    override fun hasOverlappingRendering() = false
+ }

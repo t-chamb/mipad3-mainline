@@ -72,7 +72,7 @@ bundle() {
 
 # --- the files and masks of files/tuning.list ----------------------------------------
 BACKUP=/var/backups/cappu-tuning/$(date +%Y%m%d-%H%M%S)
-CHANGED_SYSTEM_UNITS=0; CHANGED_SESSION=0; CHANGED_SYSCTL=0; CHANGED=()
+CHANGED_SYSTEM_UNITS=0; CHANGED_SESSION=0; CHANGED_SYSCTL=0; CHANGED_SCHEMAS=0; CHANGED=()
 
 put() {   # SOURCE DESTINATION
   local src=$H/files/$1 dst=$ROOT$2
@@ -90,6 +90,7 @@ put() {   # SOURCE DESTINATION
     /etc/systemd/system/*) CHANGED_SYSTEM_UNITS=1 ;;
     /etc/systemd/user/*|/etc/xdg/*) CHANGED_SESSION=1 ;;
     /etc/sysctl.d/*) CHANGED_SYSCTL=1 ;;
+    /usr/share/glib-2.0/schemas/*) CHANGED_SCHEMAS=1 ;;
   esac
 }
 
@@ -249,12 +250,14 @@ apply() {
   files_and_masks
 
   if [ -n "$ROOT" ]; then
-    say "skipped (test run): systemctl daemon-reload, systemd-sysctl, apt-get purge of: $(sed -n 's/^Package: *//p' "$H/files/apt-cappu-not-wanted.pref")"
+    say "skipped (test run): systemctl daemon-reload, systemd-sysctl, glib-compile-schemas, apt-get purge of: $(sed -n 's/^Package: *//p' "$H/files/apt-cappu-not-wanted.pref")"
     say "skipped (test run): apt-get install linux-firmware-mediatek v4l-utils and the packages in debs/ ($(for e in "${PATCHED[@]}"; do printf '%s ' "${e%% *}"; done | sed 's/ $//'))"
   else
     if [ $CHANGED_SYSTEM_UNITS = 1 ]; then systemctl daemon-reload; say "changed    systemd reloaded its unit files"; fi
     # the kernel settings now, not only from the next boot
     if [ $CHANGED_SYSCTL = 1 ]; then /usr/lib/systemd/systemd-sysctl /etc/sysctl.d/60-cappu.conf; fi
+    # GSettings defaults: new sessions read the compiled schemas
+    if [ $CHANGED_SCHEMAS = 1 ]; then glib-compile-schemas /usr/share/glib-2.0/schemas; say "changed    GSettings schemas compiled again"; fi
     packages
   fi
 

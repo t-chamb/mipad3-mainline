@@ -13,4 +13,14 @@
       Not RGB: the HAL drives the one LED with the luminance of the colour.
     -->
     <integer name="config_deviceLightCapabilities">232</integer>
+
+    <!--
+      The keys, as lineage-sdk sees them (the values of LineageOS 19.1's cappu tree):
+      the three touch keys below the panel and the volume rocker. Sum of 1 Home, 2 Back,
+      16 App switch, 64 Volume rocker. With these LineageOS offers its Buttons settings
+      (key actions, the on-screen navigation bar on or off) for them.
+    -->
+    <integer name="config_deviceHardwareKeys">83</integer>
+    <!-- Of those, only the volume rocker wakes the tablet (19.1's value). -->
+    <integer name="config_deviceHardwareWakeKeys">64</integer>
 </resources>

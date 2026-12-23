@@ -55,10 +55,11 @@ L=$W/linux; UB=$T/../ubuntu; GB=$T/../userspace/tests/gpu-bench
 mkdir -p $UB/files $UB/gst-plugins-good/patches $GB
 cp -p $L/build-rootfs.sh $L/build-sysroot.sh $L/build-mesa.sh $L/build-deqp.sh \
       $L/build-deqp-gles.sh $L/apply-tuning.sh $L/ubuntu-write-vendor.sh \
-      $L/ubuntu-write-recovery.sh $L/mesa-aarch64-ubuntu.cross $UB/
+      $L/ubuntu-write-volume.sh $L/ubuntu-write-recovery.sh $L/mesa-aarch64-ubuntu.cross $UB/
 # the tuning (files/tuning.list names every file) and the rotation hwdb
 mkdir -p $UB/files/xdg-phosh-autostart $UB/files/uclamp
-cp -p $L/files/61-sensor-local.hwdb $L/files/tuning.list $L/files/*.conf $L/files/*.pref $UB/files/
+cp -p $L/files/61-sensor-local.hwdb $L/files/tuning.list $L/files/*.conf $L/files/*.pref \
+      $L/files/*.gschema.override $L/files/xkb-* $UB/files/
 cp -p $L/files/xdg-phosh-autostart/*.desktop $UB/files/xdg-phosh-autostart/
 cp -p $L/files/uclamp/README $L/files/uclamp/cappu-uclamp.service \
       $L/files/uclamp/user@1000.service.d-cappu-uclamp.conf $UB/files/uclamp/
@@ -91,6 +92,10 @@ if [ -d $R/external/minigbm ]; then
   git -C $R/hardware/lineage/interfaces diff > $P/hardware-lineage-interfaces.diff
   # frameworks/base: one commit on a local branch
   git -C $R/frameworks/base diff c467c3641187 cappu-screenrecord > $P/frameworks-base-screenrecord-size.diff
+  # frameworks/base and Launcher3: fewer offscreen layers, two and one commits on local
+  # branches (2026-12-22)
+  git -C $R/frameworks/base diff cappu-screenrecord cappu-render > $P/frameworks-base-render.diff
+  git -C $R/packages/apps/Launcher3 diff 0f245c5423ac cappu-render > $P/packages-apps-Launcher3-render.diff
   # minigbm: two commits and the working tree
   git -C $R/external/minigbm diff ce79bbee67b3e2ea7abb110e1415e9ceceaa6471 > $P/external-minigbm.diff
   # v4l2_codec2: a series
