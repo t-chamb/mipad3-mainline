@@ -86,9 +86,11 @@ the build directories are separate, so the 26.1.6 libraries can be rebuilt as th
    stores lose data there). NOTES.txt in that directory has what each was for and what
    was measured. Nine more followed on 2026-12-21 (0008 to 0014, opaque draws in the
    PowerVR driver; 0015 and 0016, uniform buffer loads from shared registers; written
-   and measured under Ubuntu). The Android libraries are built from all sixteen since
-   2026-12-21 (32b5d1f, github.com/t-chamb/mesa, branch cappu-26.3); LineageOS 24
-   reports "OpenGL ES 3.1 Mesa 26.3.1 (git-32b5d1f0c8)".
+   and measured under Ubuntu), and five on 2026-12-22 (0017 to 0021: submissions
+   chained by default, load op shaders kept, Mesa main's fix for 2D texture samples,
+   smaller sample vectors in the compiler). The Android libraries are built from all
+   twenty-one since 2026-12-22 (7321c1a, github.com/t-chamb/mesa, branch cappu-26.3);
+   LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.1 (git-7321c1a71a)".
    Build as in 2 (ninja rebuilds what changed), then copy the four libraries to
    out-android/ and to device/xiaomi/cappu_ml/mesa-prebuilt/lib64/ under their installed
    names. For the PowerVR driver alone the target is

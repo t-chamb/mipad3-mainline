@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+Date: Thu, 17 Dec 2026 01:26:53 +0800
+Subject: [PATCH 19/21] pvr, pco: gate 2D view of 3D tex op behind
+ sampler2DViewOf3D
+
+The VK_EXT_image_2d_view_of_3d extension introduced two features, one
+controlling storage images (image2DViewOf3D) and the other controlling
+sampled images (sampler2DViewOf3D).
+
+However, currently the PVR driver only checks the image2DViewOf3D
+feature, and enables 2D view of 3D code for both NIR texture ops and NIR
+image ops when this feature is enabled, which breaks the situation that
+only sampler2DViewOf3D is enabled and adds overhead when only
+image2DViewOf3D is desired.
+
+Check sampler2DViewOf3D instead of image2DViewOf3D for NIR tex ops.
+
+Fixes: 7b28b6c43d5f ("pvr, pco: implement VK_EXT_image_2d_view_of_3d")
+Suggested-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+Signed-off-by: Icenowy Zheng <zhengxingda@iscas.ac.cn>
+Reviewed-by: Simon Perretta <simon.perretta@imgtec.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47472>
+(cherry picked from commit 116fd763a9c37eb13ad8988f5b90e6fd9a0f28bf)
+---
+ src/imagination/pco/pco_data.h             | 1 +
+ src/imagination/pco/pco_nir_tex.c          | 2 +-
+ src/imagination/vulkan/pvr_arch_pipeline.c | 3 +++
+ 3 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 9a3ca35c0c0..4559b4edb99 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -277,6 +277,7 @@ typedef struct _pco_common_data {
+    bool robust_buffer_access;
+    bool null_descriptor;
+    bool image_2d_view_of_3d;
++   bool sampler_2d_view_of_3d;
+    bool image_sliced_view_of_3d;
+    bool multiview;
+ } pco_common_data;
+diff --git a/src/imagination/pco/pco_nir_tex.c b/src/imagination/pco/pco_nir_tex.c
+index 19addc4a745..268d44d89c1 100644
+--- a/src/imagination/pco/pco_nir_tex.c
++++ b/src/imagination/pco/pco_nir_tex.c
+@@ -538,7 +538,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+          nir_vec2(b,
+                   nir_umod_imm(b, tex_srcs[nir_tex_src_coord], 8192),
+                   nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], 8192));
+-   } else if (data->common.image_2d_view_of_3d && tex->op != nir_texop_lod &&
++   } else if (data->common.sampler_2d_view_of_3d && tex->op != nir_texop_lod &&
+               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
+       tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+       params.sampler_dim = tex->sampler_dim;
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 4607ecb76a1..f6319147cc5 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2896,6 +2896,9 @@ static void pvr_early_init_shader_data(pco_data *data,
+    data->common.image_2d_view_of_3d =
+       device->vk.enabled_features.image2DViewOf3D;
+ 
++   data->common.sampler_2d_view_of_3d =
++      device->vk.enabled_features.sampler2DViewOf3D;
++
+    data->common.image_sliced_view_of_3d =
+       device->vk.enabled_features.imageSlicedViewOf3D;
+ 

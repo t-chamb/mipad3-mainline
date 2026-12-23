@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 08:59:17 -0600
-Subject: [PATCH 02/16] pvr: honour the plane offset of explicit DRM format
+Subject: [PATCH 02/21] pvr: honour the plane offset of explicit DRM format
  modifier layouts
 
 An image created with VkImageDrmFormatModifierExplicitCreateInfoEXT and a
@@ -38,7 +38,7 @@ bytes and video came out green and magenta.
  4 files changed, 95 insertions(+), 26 deletions(-)
 
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 773b0aa..1351457 100644
+index 773b0aae328..1351457de39 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -1186,7 +1186,7 @@ static void pvr_setup_pbe_state(
@@ -51,7 +51,7 @@ index 773b0aa..1351457 100644
           plane->mip_levels[iview->vk.base_mip_level].offset);
  
 diff --git a/src/imagination/vulkan/pvr_device.c b/src/imagination/vulkan/pvr_device.c
-index 7ba4fb8..80f44f2 100644
+index 7ba4fb89f4b..80f44f25c7f 100644
 --- a/src/imagination/vulkan/pvr_device.c
 +++ b/src/imagination/vulkan/pvr_device.c
 @@ -524,17 +524,10 @@ VkResult pvr_bind_memory(struct pvr_device *device,
@@ -115,7 +115,7 @@ index 7ba4fb8..80f44f2 100644
  
     vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {
 diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
-index 654ba77..6e4e212 100644
+index 654ba7761a0..6e4e2126ab5 100644
 --- a/src/imagination/vulkan/pvr_image.c
 +++ b/src/imagination/vulkan/pvr_image.c
 @@ -198,7 +198,8 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
@@ -273,7 +273,7 @@ index 654ba77..6e4e212 100644
 +               ROGUE_PBESTATE_STATE_WORD0_ADDRESS_LOW_ALIGNMENT);
 +}
 diff --git a/src/imagination/vulkan/pvr_image.h b/src/imagination/vulkan/pvr_image.h
-index 45daa7b..693c226 100644
+index 45daa7b40e1..693c226af88 100644
 --- a/src/imagination/vulkan/pvr_image.h
 +++ b/src/imagination/vulkan/pvr_image.h
 @@ -64,6 +64,16 @@ struct pvr_image {

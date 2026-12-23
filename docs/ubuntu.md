@@ -18,6 +18,9 @@ record of the method; to run them elsewhere, change the paths in this table firs
 | `ubuntu/mesa-aarch64-ubuntu.cross` | meson, for `build-mesa.sh` | `sysroot = '/mnt/aosp/tmp/work/linux/sysroot'` |
 | `ubuntu/build-mesa.sh` | the x86 host | `W` is the script's own directory; `MESA_SRC` and `SPIRV_PC` default to trees under `/mnt/aosp/mainline` |
 | `ubuntu/build-deqp.sh` | the x86 host | `W` is the script's own directory, with a Mesa tree in `$W/mesa-dev`; `OUT` defaults to `/ssd/tmp/deqp-vk` |
+| `ubuntu/build-deqp-gles.sh` | the x86 host | the test suite's source and build directories under `/ssd/tmp/deqp-vk`; the sysroot under `/mnt/aosp/tmp/work/linux` |
+| `ubuntu/apply-tuning.sh` | the host (`bundle`), then the tablet as root | `GST_OUT` defaults to `/ssd/tmp/gst-build/out` |
+| `ubuntu/ubuntu-write-vendor.sh`, `ubuntu/ubuntu-write-recovery.sh` | the x86 host, with Ubuntu running on the tablet | the ssh `known_hosts` file in `bench/` beside them |
 | `ubuntu/gst-plugins-good/build-gst-good.sh` | the x86 host, as root | `B` defaults to `/ssd/tmp/gst-build`; the ubuntu-base tarball under `/mnt/aosp/tmp/work/linux/dl` |
 
 ## What runs
@@ -27,10 +30,11 @@ record of the method; to run them elsewhere, change the paths in this table firs
 | system | Ubuntu 26.04.1 LTS, arm64, from Ubuntu's `ubuntu-base-26.04.1-base-arm64.tar.gz`; systemd 259 |
 | where | the logical volume `linux_root` (10 GiB) in the volume group `cappu` on GPT entry 27; ext4 with the label `linux_root` |
 | started by | the "Linux" entry of the boot menu in the recovery slot |
-| kernel | the boot image's, everything built in, no modules; now `7.4.0-rc7-00125-gb7de9ee683d6` (`cappu-rc7-next`) |
+| kernel | the boot image's, everything built in, no modules; now `cappu-rc7-next` as `7.4.0-rc7-00130-g86cba18691a4`, whose top five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed") |
 | login | GDM, which logs the user in to Phosh without asking |
 | sessions | Phosh (the default), Ubuntu (GNOME Shell, from `ubuntu-desktop-minimal`), Lomiri |
-| GPU | mesa-cappu `26.3.1+cappu16.g32b5d1f-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
+| GPU | mesa-cappu `26.3.1+cappu21.g7321c1a-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
+| compositor | Phosh's phoc `0.54.0-1+cappu1`: Ubuntu's build with one patch, opaque surfaces drawn without blending |
 | video | the encoders and the MDP through GStreamer (gst-plugins-good `+cappu2`); the decoder at the V4L2 level only |
 | sound | off on purpose |
 | network | the USB network link (`usb0`, 10.77.0.2); Wi-Fi has worked, but the image has no profile for it |
@@ -250,13 +254,26 @@ For a clean environment, stop gdm3, then `user@1000.service`, and start gdm3 aga
 `/etc/environment`.
 
 All three ran on 2026-12-21 with mesa-cappu `26.3.1+cappu14.g05fa547-2`, with no GPU
-reset:
+reset. es2gears full screen, frames per second, then and on 2026-12-22 with cappu21 and
+the tuning:
 
-| session | es2gears | notes |
-|---|---|---|
-| Phosh | 15 fps full screen; 28.3 with mesa-cappu cappu16 | `-fullscreen` is only maximised in Phosh (768x940 logical) |
-| Ubuntu (GNOME) | 42 to 51 fps full screen, 41 to 50 windowed | mutter picks scale 2.67 by itself; GNOME's Screenshot D-Bus call is refused |
-| Lomiri | 29.5 fps full screen, 19 windowed | needs GLES 1 in Mesa, the keyboard's language packages and grid unit 16 |
+| session | cappu14-2 | cappu21 | notes |
+|---|---|---|---|
+| Phosh | 15; 28.3 with cappu16 | 60 | `-fullscreen` is only maximised in Phosh (768x940 logical) |
+| Ubuntu (GNOME) | 42 to 51, 41 to 50 windowed | 59.6 to 60.0 | mutter picks scale 2.67 by itself; GNOME's Screenshot D-Bus call is refused |
+| Lomiri | 29.5, 19 windowed | 30.0, 28 to 30 windowed | needs GLES 1 in Mesa, the keyboard's language packages and grid unit 16 |
+
+With cappu21, Phosh and GNOME draw a frame at every refresh of the panel, 181 in a 3 s
+trace of 181 refreshes: phoc in 7.8 ms of GPU time (10.8 ms with Ubuntu's phoc, 18.3 ms
+with cappu16), GNOME Shell in 8.2 ms with the CPU floor of "Tuning" (169 to 172 frames
+without it). Lomiri draws at every second refresh: its frame and the client's take about
+16 ms of GPU time each, which has not been looked into.
+
+Phosh's compositor is phoc 0.54.0 as Ubuntu builds it, plus one patch
+(`ubuntu/phoc/`, [its README](../ubuntu/phoc/README.md)): a surface whose opaque region
+covers what is drawn of it is drawn without blending, as wlroots' scene graph does.
+Phosh's wallpaper is such a surface, and blended, it made the GPU shade the output's
+clear under it at every frame: 3.0 ms of phoc's 10.8.
 
 What Lomiri needed:
 
@@ -278,11 +295,74 @@ In Phosh, the on-screen keyboard running at the first boot was phosh-osk-stevia;
 squeekboard is installed as well. Phosh locks on suspend, and a locked session gives its
 clients no frames; without touch, `loginctl unlock-sessions` unlocks it.
 
+## Tuning
+
+`ubuntu/files/tuning.list` names the files and masks that make up the tuning.
+`build-rootfs.sh` installs them into a new image, and `ubuntu/apply-tuning.sh` brings a
+running system to the same state, so the tablet and a rebuilt image agree. Each file's
+header says why it is there. The script runs on the tablet as root, from a bundle the
+host makes (the script, `files/` and the patched GStreamer and phoc packages):
+
+    ./apply-tuning.sh bundle | ssh -o UserKnownHostsFile=bench/known_hosts.mipad3 \
+      -o HostKeyAlias=mipad3-ubuntu root@10.77.0.2 \
+      'd=$(mktemp -d /var/tmp/cappu-tuning.XXXXXX) && chmod 755 "$d" && tar -xf - -C "$d" && "$d"/apply-tuning.sh'
+
+It keeps every file it replaces under `/var/backups/cappu-tuning/DATE/`, restarts
+nothing, does not reboot, and says which changes wait for the next login or boot. A
+second run changes nothing. `ROOT=DIR apply-tuning.sh` runs the file and mask steps
+against a directory tree instead, as a test on the host.
+
+| what | where | why |
+|---|---|---|
+| crash policy | `/etc/sysctl.d/60-cappu.conf` | the forced command line panics on an oops, a soft lockup or a task blocked for 30 s, which guards the boot. LineageOS turns the hung-task check off once it is up; Ubuntu kept the boot policy all the time, so a long but recoverable stall (a sync behind a slow USB stick) would have restarted the tablet. Once systemd runs: no panic for these, hung-task reports after 120 s |
+| swap | the same file; `/etc/systemd/zram-generator.conf` | zram of half the RAM with lz4 (the kernel's only algorithm), swappiness 100 and page-cluster 0 |
+| boot console | `/etc/systemd/system.conf.d/cappu.conf` | `ShowStatus=error`: the command line has no `quiet`, so every unit's status line was drawn on the panel's console |
+| packages kept out | `/etc/apt/preferences.d/cappu-not-wanted.pref` | ModemManager, cellbroadcastd, fwupd, switcheroo-control, whoopsie and apport, pinned to -1: no modem, no firmware updates through LVFS, one GPU, no crash uploads. Removing them on the tablet took 25 packages |
+| apt's daily jobs | drop-ins for `apt-daily`, `apt-daily-upgrade`, `apt-news` and `esm-cache` | the lowest CPU and I/O priority, as Ubuntu runs man-db |
+| the Phosh session | a drop-in for IBus's GNOME unit; four GNOME settings helpers masked for every user; two autostart files hidden in `/etc/xdg/xdg-phosh/autostart/` | no IBus (Phosh's keyboards do not use it), no smartcard, WWAN, printing or USB-protection helper, no calendar reminders, no Lomiri network indicator |
+| phosh.service | `/etc/systemd/system/phosh.service.d/cappu.conf` | the GPU variables, and `DESKTOP_SESSION=phosh` as GDM sets it |
+| LVM | `/etc/lvm/lvmlocal.conf` | only `linux_root` is activated at boot; LineageOS 24's volumes stay inactive |
+| video | `/etc/apt/preferences.d/cappu-gst-good.pref` | keeps the patched GStreamer plugins over Ubuntu's updates |
+| a CPU floor | `/etc/systemd/system/user@1000.service.d/cappu-uclamp.conf`, `/etc/systemd/user/cappu-uclamp.service` (enabled for every user) | `cpu.uclamp.min` 65 on the user's `session.slice` and `app.slice` (and on the cgroups above them, which pass a floor on only up to their own), as LineageOS 24 gives its foreground app: the shells and the applications run on the A72s, and the clocks stay up between frames. GNOME Shell composited every refresh with it (181 of 181 in 3 s) and 169 to 172 without |
+
+`apply-tuning.sh` and `build-rootfs.sh` also install the two patched packages: the
+GStreamer plugins (see "Video") and phoc (see "Sessions"). The floor does not reach phoc:
+GDM starts the Phosh session program in the login session's scope, outside the user's
+systemd, and phoc composited every refresh without it.
+`ubuntu/files/uclamp/README` has the reasoning, how the floor was measured and how to
+take it away.
+
+The calendar reminders needed another way than a mask. gnome-session 50 starts the XDG
+autostart programs itself, in `app-gnome-*.scope` units; the units that
+`systemd-xdg-autostart-generator` makes from the same files are never started, so
+masking them changes nothing. The autostart specification's own rule works: of the
+files with one name, only the one in the most important directory counts, and
+`Hidden=true` there hides the others. `/etc/profile.d/xdg_dirs_desktop_session.sh` puts
+`/etc/xdg/xdg-$DESKTOP_SESSION` at the front of `XDG_CONFIG_DIRS`, so
+`/etc/xdg/xdg-phosh` counts in the Phosh session only. The two files there have no
+`Exec` line: GLib does not load a desktop file whose program is missing, and the
+same-named file in `/etc/xdg/autostart` would then count again. The reminder program had
+brought up evolution-data-server's source registry, calendar and address book
+services, about 130 MB together.
+
+Measured on 2026-12-22 after a boot, with Phosh logged in and idle (kernel
+`7.4.0-rc7-00130-g86cba18691a4`):
+
+| | before | tuned | with the hidden autostart files |
+|---|---|---|---|
+| processes | 268 | 238 | 228 |
+| memory used (`free`) | 1674 MB | 1467 MB | 1292 MB |
+| enabled system services | 35 | 32 | |
+| error lines in the journal | 13 | 12 | |
+| boot (`systemd-analyze`) | 13.98 s | 14.69 s | |
+
+The boot time did not change beyond its spread between boots.
+
 ## The GPU: mesa-cappu
 
 The PowerVR GX6250 has no Gallium driver: OpenGL ES is zink on Mesa's PowerVR Vulkan
 driver. Ubuntu's own Mesa 26.2.4 gives OpenGL ES 2.0 that way. mesa-cappu is Mesa 26.3.1
-with the 16 commits of `github.com/t-chamb/mesa`, branch `cappu-26.3` (head `32b5d1f`),
+with the 21 commits of `github.com/t-chamb/mesa`, branch `cappu-26.3` (head `7321c1a`),
 the same source as the Android build's libraries. With it a GBM probe on `card1` reports
 "zink Vulkan 1.2 (PowerVR Rogue GX6250)" and OpenGL ES 3.1. What each commit is for and
 what it changed: [../android/mesa-26.3-cappu/NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt).
@@ -345,15 +425,21 @@ The host had clang-21 21.1.8, meson 1.10.1 and ninja 1.13.2.
 |---|---|
 | `/etc/ld.so.conf.d/00-cappu-mesa.conf` | one line, `/opt/mesa-cappu/lib/aarch64-linux-gnu`, which makes the dynamic linker find these libraries before Ubuntu's (a conffile) |
 | `/opt/mesa-cappu/lib/aarch64-linux-gnu/` | `libEGL_mesa.so.0.0.0`, `libgbm.so.1.0.0`, `libgallium-26.3.1.so`, `libvulkan_powervr_mesa.so`, `gbm/dri_gbm.so` |
-| `/opt/mesa-cappu/share/` | `drirc.d/`, `glvnd/egl_vendor.d/50_mesa.json`, and `doc/mesa-cappu/` with a README, the licence and the 16 patches |
+| `/opt/mesa-cappu/share/` | `drirc.d/`, `glvnd/egl_vendor.d/50_mesa.json`, and `doc/mesa-cappu/` with a README, the licence and the 21 patches |
+| `/usr/share/vulkan/icd.d/powervr_mesa_cappu_icd.aarch64.json` | the Vulkan driver's manifest, naming the library above by its full path |
 
-Ubuntu's Mesa stays installed and unchanged. The package has no Vulkan driver manifest of
-its own: Ubuntu's (from `mesa-vulkan-drivers`) names `libvulkan_powervr_mesa.so` without
-a directory, so the loader reaches this build through the same linker path, and a second
-manifest would load the driver twice. Ubuntu's EGL vendor file leads here the same way.
-Besides the libraries it links against, the package depends on `libvulkan1`, `libegl1`,
-`libgles2`, `libegl-mesa0` and `mesa-vulkan-drivers`. It has no X11 or GLX. `apt purge
-mesa-cappu` takes it all away again; restart the session afterwards.
+Ubuntu's OpenGL and EGL packages stay installed and unchanged; Ubuntu's EGL vendor file
+names `libEGL_mesa.so.0` without a directory, so it leads here through the linker path.
+Ubuntu's Vulkan drivers do not stay: the package `Provides: vulkan-icd` and `Conflicts:
+mesa-vulkan-drivers`, and apt removes that package when it installs this one. Of its
+eleven drivers only the PowerVR one can run on this tablet, yet the Vulkan loader opened
+all of them in every Vulkan program and so in every GL one (zink): lavapipe and the
+Radeon driver loaded the 145 MB libLLVM, and lavapipe set up a software device that zink
+then threw away. Up to cappu16 the package had no manifest and reached the loader
+through the name in Ubuntu's. Besides the libraries it links against, the package
+depends on `libvulkan1`, `libegl1`, `libgles2` and `libegl-mesa0`. It has no X11 or GLX.
+`apt purge mesa-cappu` takes it all away again; then `apt install mesa-vulkan-drivers`
+for Ubuntu's Vulkan drivers, and restart the session.
 
 `build-rootfs.sh` installs the newest `mesa-cappu_*_arm64.deb` in `W` (by modification
 time) with apt, after `sha256sum -c` of its `.sha256`. On the tablet each version went
@@ -366,14 +452,17 @@ in with apt from `/var/tmp`.
 | `26.3.1+cappu7.gc850421` | 2026-12-20, then purged | 0001 to 0007 | Phosh at about 12 fps, no faster than with Ubuntu's Mesa 26.2.4 |
 | `26.3.1+cappu14.g05fa547` | 2026-12-21 | 0008 to 0014: opaque draws are opaque to the hardware again | one, two and four full-screen opaque layers 20.6, 20.7 and 20.6 ms; Phosh with a full-screen es2gears from 11.3 to 14.2 fps |
 | `26.3.1+cappu14.g05fa547-2` | 2026-12-21 | the same, built with GLES 1 | Mir, and with it Lomiri, starts |
-| `26.3.1+cappu16.g32b5d1f-1` | 2026-12-21, installed now | 0015 and 0016: uniform buffer ranges preloaded into shared registers | Phosh from 15.0 to 28.3 fps; phoc's fragment job from 46.9 to 18.4 ms |
+| `26.3.1+cappu16.g32b5d1f-1` | 2026-12-21 | 0015 and 0016: uniform buffer ranges preloaded into shared registers | Phosh from 15.0 to 28.3 fps; phoc's fragment job from 46.9 to 18.4 ms |
+| `26.3.1+cappu21.g7321c1a-1` | 2026-12-22, installed now | 0017 to 0021: submissions chained, load op shaders kept, 2D texture samples no longer done as 3D ones, smaller sample vectors; its own Vulkan manifest, in place of `mesa-vulkan-drivers` | Phosh from 30 to 60 fps with a full-screen client, phoc's GPU job from 18.3 to 10.8 ms; GNOME from 42-51 to 59-60 fps |
 
 For cappu16 the 53 off-screen GLES outputs of the render test stayed identical, and each
 of 29632 dEQP-VK cases gave the same result as before (14258 pass, 37 fail, 15337 not
 supported). `ubuntu/build-deqp.sh` cross-builds that test suite: vulkan-cts at the
 version and with the upstream fixes that Mesa's CI uses for this driver, read from a Mesa
 tree's `.gitlab-ci/container/build-deqp.sh` (1.4.6.2 with four fixes). It is needed only
-to repeat those numbers.
+to repeat those numbers. cappu21 went through the same render test, about 13000 GLES
+cases through zink, those 29632 Vulkan cases, 11150 more of the render pass changes and
+12797 of the synchronization groups; NOTES.txt has the counts.
 
 ### Environment
 
@@ -498,10 +587,6 @@ fastboot. That is read from the code and has not been tried.
   system the file takes `systemd-hwdb update` and `udevadm trigger`, then a restart of
   iio-sensor-proxy and of the Phosh session.
 - X11 clients under Xwayland get Ubuntu's Mesa, since mesa-cappu has no GLX. Untested.
-- Phosh draws at two refreshes per frame (28.3 fps with a full-screen client). One
-  textured full-screen layer takes 20.8 ms against 6.4 ms for a solid one, and one
-  refresh per frame needs the frame under 16.6 ms. Mutter's frame for the same client
-  takes 10.7 ms, which has not been explained either.
 - `build-rootfs.sh` in its present form has never run from start to end. A run of an
   earlier version into a test place passed on 2026-12-21, with mesa-cappu cappu14. GDM,
   Lomiri, the GNOME desktop, `asound.conf`, the deviceinfo file, the removal of the
@@ -512,7 +597,6 @@ fastboot. That is read from the code and has not been tried.
 - The script is not safe to run twice on the same image: it appends to
   `/etc/environment` and to `/etc/gdm3/custom.conf`, so a second run doubles those
   lines.
-- linux-firmware-mediatek, v4l-utils and the GStreamer package are not in the script.
 - The script does not check the ubuntu-base tarball.
 - The `.sha256` files of the Mesa packages hold the package's absolute path, so the
   check in `build-rootfs.sh` only passes with the package where it was built.

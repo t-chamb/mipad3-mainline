@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 00:10:55 -0600
-Subject: [PATCH 10/16] pco, pvr: make a shader that leaves a color output
+Subject: [PATCH 10/21] pco, pvr: make a shader that leaves a color output
  alone translucent
 
 nir_lower_blend removes the store to a color output whose write mask is
@@ -22,7 +22,7 @@ draw with glColorMask(0, 0, 0, 0) (zink keeps the write mask static).
  3 files changed, 15 insertions(+), 1 deletion(-)
 
 diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
-index 2c75655..dc3748b 100644
+index 2c75655c40e..dc3748b3775 100644
 --- a/src/imagination/pco/pco_data.h
 +++ b/src/imagination/pco/pco_data.h
 @@ -117,6 +117,7 @@ typedef struct _pco_fs_data {
@@ -34,7 +34,7 @@ index 2c75655..dc3748b 100644
        bool discard;
        bool sample_shading;
 diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
-index aa7a9bb..22b5893 100644
+index aa7a9bbab3c..22b5893c039 100644
 --- a/src/imagination/pco/pco_nir_pvfio.c
 +++ b/src/imagination/pco/pco_nir_pvfio.c
 @@ -842,6 +842,19 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
@@ -58,7 +58,7 @@ index aa7a9bb..22b5893 100644
      * rest of the codebase.
      */
 diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
-index ad6cda6..052f2ac 100644
+index ad6cda69513..052f2ac6e37 100644
 --- a/src/imagination/vulkan/pvr_arch_pipeline.c
 +++ b/src/imagination/vulkan/pvr_arch_pipeline.c
 @@ -1376,7 +1376,7 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,

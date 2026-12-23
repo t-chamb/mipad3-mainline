@@ -91,3 +91,7 @@
 
 # health HAL: the AOSP default service with the gauge rule (health/main.cpp)
 /vendor/bin/hw/android\.hardware\.health-service\.cappu    u:object_r:hal_health_default_exec:s0
+
+# the USB host setting for the boot helper's charge guard and its answer (init.cappu.rc,
+# file.te); init's write applies this label when it creates the file
+/dev/cappu-usbhost(\.ufp)?                                       u:object_r:cappu_usbhost_device:s0

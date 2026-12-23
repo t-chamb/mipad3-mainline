@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Tue, 22 Dec 2026 19:04:23 -0600
+Subject: [PATCH 20/21] pco: skip collated vecs in pco_opt_comp_only_vecs
+
+pco_opt_comp_only_vecs() replaces each comp of a vec that only comps
+use with a move from the source at the comp's offset. That is only
+right when every source is one channel wide, since the offset counts
+channels. The pass means to skip collated vecs, but it tests for them
+by comparing the number of sources with the number of comps, and dead
+comps are removed before it runs: a collated vec that has as many live
+comps as sources passes the test, and the offset then picks the wrong
+source or reads past the end of the source array.
+
+Also require as many sources as channels. No shader is known to reach
+this today.
+---
+ src/imagination/pco/pco_opt.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_opt.c b/src/imagination/pco/pco_opt.c
+index b9aedeae197..ad0dff18d58 100644
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -790,9 +790,13 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
+             continue;
+          }
+ 
+-         /* Has collated vec, skip. */
++         /* Has collated vec, skip. Comp offsets are channels, not source
++          * indices, and the comp count alone does not show this: once unused
++          * comps are gone, a collated vec can have as many comps as sources.
++          */
+          /* TODO: support this. */
+-         if (vec->num_srcs != util_dynarray_num_elements(&comps, pco_instr *)) {
++         if (vec->num_srcs != pco_ref_get_chans(dest) ||
++             vec->num_srcs != util_dynarray_num_elements(&comps, pco_instr *)) {
+             util_dynarray_fini(&comps);
+             continue;
+          }

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 14:11:12 -0600
-Subject: [PATCH 05/16] pvr: reject the modifier layouts the driver would
+Subject: [PATCH 05/21] pvr: reject the modifier layouts the driver would
  misread
 
 Three cases of an image created with VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
@@ -23,7 +23,7 @@ explicit layouts and VK_ERROR_FORMAT_NOT_SUPPORTED for the list.
  1 file changed, 20 insertions(+), 3 deletions(-)
 
 diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
-index 0586f1e..4634096 100644
+index 0586f1e6e18..46340967aa0 100644
 --- a/src/imagination/vulkan/pvr_image.c
 +++ b/src/imagination/vulkan/pvr_image.c
 @@ -272,7 +272,9 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,

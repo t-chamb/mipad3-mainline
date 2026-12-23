@@ -1,0 +1,161 @@
+Description: render: draw surfaces without blending where they are opaque
+ phoc draws every surface texture with the default, premultiplied blending.
+ Only wlroots' GLES2 renderer turns blending off by itself, and only for
+ textures without an alpha channel. A surface with an ARGB buffer and an
+ opaque region over all of it is blended over what was drawn under it.
+ Phosh's background is such a surface (a GtkWindow with an opaque CSS
+ background colour, for which GTK sets the opaque region), drawn over the
+ output's clear rectangle on every full redraw.
+ .
+ On GPUs with hidden surface removal (here a PowerVR GX6250) an opaque draw
+ lets the hardware drop the pending fragments under it, while a blended one
+ makes it shade everything under it first. With a maximised client on a
+ 1536x2048 output, the blended wallpaper costs the shading of the clear
+ rectangle plus its own blending: about 3.5 ms of fragment time per frame,
+ estimated from off-screen timings of a full-output clear and of a blended
+ layer under an opaque one.
+ .
+ Map the surface's opaque region (wlroots puts buffers without alpha in it
+ as a whole) into output buffer coordinates, with the same scaling,
+ rounding and transform as the surface's box, and draw the texture with
+ WLR_RENDER_BLEND_MODE_NONE when that covers all of the damage being drawn
+ and the surface is at full opacity, as wlr_scene does. A surface that is
+ only partly opaque there stays blended as a whole, as in wlr_scene.
+ Splitting its draw into an opaque and a blended part would only help such
+ surfaces: Phosh's top panel and home bar declare no opaque region at all
+ (their CSS background is none), and maximised GTK clients are opaque as a
+ whole.
+Author: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-22
+---
+diff --git a/src/render.c b/src/render.c
+index 13ef75f..f3156c7 100644
+--- a/src/render.c
++++ b/src/render.c
+@@ -131,6 +131,21 @@ phoc_renderer_get_property (GObject    *object,
+ }
+ 
+ 
++static gboolean
++region_covers (const pixman_region32_t *cover, const pixman_region32_t *region)
++{
++  pixman_region32_t rest;
++  gboolean covered;
++
++  pixman_region32_init (&rest);
++  pixman_region32_subtract (&rest, region, cover);
++  covered = pixman_region32_empty (&rest);
++  pixman_region32_fini (&rest);
++
++  return covered;
++}
++
++
+ static void
+ render_texture (PhocOutput               *output,
+                 struct wlr_texture       *texture,
+@@ -139,11 +154,13 @@ render_texture (PhocOutput               *output,
+                 const struct wlr_box     *clip_box,
+                 enum wl_output_transform  surface_transform,
+                 float                     alpha,
++                const pixman_region32_t  *opaque,
+                 PhocRenderContext        *ctx)
+ {
+   pixman_region32_t damage;
+   struct wlr_box proj_box = *dst_box;
+   enum wl_output_transform transform;
++  enum wlr_render_blend_mode blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED;
+ 
+   if (alpha == 0.0)
+     return;
+@@ -151,6 +168,11 @@ render_texture (PhocOutput               *output,
+   if (!phoc_utils_is_damaged (&proj_box, ctx->damage, clip_box, &damage))
+     goto buffer_damage_finish;
+ 
++  /* Nothing drawn before shows through where the texture is opaque, so
++   * don't blend when that covers everything we draw (as wlr_scene does). */
++  if (pixman_region32_not_empty (opaque) && region_covers (opaque, &damage))
++    blend_mode = WLR_RENDER_BLEND_MODE_NONE;
++
+   transform = wlr_output_transform_compose (wlr_output_transform_invert (surface_transform),
+                                             output->wlr_output->transform);
+ 
+@@ -162,6 +184,7 @@ render_texture (PhocOutput               *output,
+       .alpha = &alpha,
+       .clip = &damage,
+       .filter_mode = phoc_output_get_texture_filter_mode (ctx->output),
++      .blend_mode = blend_mode,
+     });
+ 
+  buffer_damage_finish:
+@@ -169,6 +192,37 @@ render_texture (PhocOutput               *output,
+ }
+ 
+ 
++/*
++ * The surface's opaque region in output buffer coordinates. Each rectangle
++ * goes through the same scaling, rounding and transform as the surface's box,
++ * so an opaque surface maps onto exactly the box that is drawn.
++ */
++static void
++get_opaque_region (PhocOutput           *output,
++                   struct wlr_surface   *surface,
++                   const struct wlr_box *box,
++                   float                 scale,
++                   pixman_region32_t    *opaque)
++{
++  int n_rects;
++  const pixman_box32_t *rects = pixman_region32_rectangles (&surface->opaque_region, &n_rects);
++
++  for (int i = 0; i < n_rects; i++) {
++    struct wlr_box rect = {
++      .x = box->x + rects[i].x1,
++      .y = box->y + rects[i].y1,
++      .width = rects[i].x2 - rects[i].x1,
++      .height = rects[i].y2 - rects[i].y1,
++    };
++
++    phoc_utils_scale_box (&rect, scale);
++    phoc_utils_scale_box (&rect, output->wlr_output->scale);
++    phoc_output_transform_box (output, &rect);
++    pixman_region32_union_rect (opaque, opaque, rect.x, rect.y, rect.width, rect.height);
++  }
++}
++
++
+ static void
+ render_surface_iterator (PhocOutput         *output,
+                          struct wlr_surface *surface,
+@@ -180,6 +234,7 @@ render_surface_iterator (PhocOutput         *output,
+   struct wlr_output *wlr_output = output->wlr_output;
+   float alpha = ctx->alpha;
+   const struct wlr_alpha_modifier_surface_v1_state *alpha_modifier_state;
++  pixman_region32_t opaque;
+ 
+   struct wlr_texture *texture = wlr_surface_get_texture (surface);
+   if (!texture)
+@@ -203,6 +258,11 @@ render_surface_iterator (PhocOutput         *output,
+   if (alpha_modifier_state)
+     alpha *= (float)alpha_modifier_state->multiplier;
+ 
++  /* The opaque region (which includes buffers without alpha) only holds at full opacity */
++  pixman_region32_init (&opaque);
++  if (alpha == 1.0f)
++    get_opaque_region (output, surface, box, scale, &opaque);
++
+   render_texture (output,
+                   texture,
+                   &src_box,
+@@ -210,8 +270,11 @@ render_surface_iterator (PhocOutput         *output,
+                   &clip_box,
+                   surface->current.transform,
+                   alpha,
++                  &opaque,
+                   ctx);
+ 
++  pixman_region32_fini (&opaque);
++
+   wlr_presentation_surface_scanned_out_on_output (surface, wlr_output);
+ }
+ 

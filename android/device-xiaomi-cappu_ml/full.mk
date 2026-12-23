@@ -6,7 +6,10 @@
 
 $(call inherit-product, $(SRC_TARGET_DIR)/product/updatable_apex.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
-$(call inherit-product, frameworks/native/build/tablet-7in-xhdpi-2048-dalvik-heap.mk)
+# ART heap sizes for 4 GB (MemTotal 3.97 GB): the 2 GB presets keep only 512 KB free after
+# a collection (heapminfree), so a small heap fills up again at once and an app collects
+# about twice as often, on the same two A72 cores its UI and render threads run on.
+$(call inherit-product, frameworks/native/build/phone-xhdpi-4096-dalvik-heap.mk)
 
 PRODUCT_RUNTIMES := runtime_libart_default
 # Compressed APEXes are unpacked to /data on the first boot: 27 packages, two minutes
@@ -37,6 +40,10 @@ PRODUCT_COPY_FILES += \
     device/xiaomi/cappu_ml/wifi/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant.conf
 PRODUCT_VENDOR_PROPERTIES += \
     wifi.interface=wlan0
+# Wi-Fi verbose logging only when asked for in Developer options (overlay-wifi/): by
+# default the Wi-Fi module turns it on in every userdebug build.
+PRODUCT_PACKAGES += \
+    CappuWifiOverlay
 
 # Bluetooth (the BCM4354A2 core of the BCM4356). The kernel's hci_bcm owns the UART,
 # loads the patch RAM and drives the wake lines; the generic AIDL HAL binds hci0's HCI

@@ -1,3 +1,406 @@
+diff --git a/Android.bp b/Android.bp
+index 4183e34..b636039 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -312,6 +312,7 @@ cc_test_host {
+         "compositor/FlatteningEventAtomReporter.cpp",
+         "compositor/GenericLayerMapperCompositionPlanner.cpp",
+         "compositor/GenericLayerMapperCompositionPlannerTest.cpp",
++        "compositor/LayerToPlaneJoiningPlan.cpp",
+         "compositor/mapper/CursorLayerMapper.cpp",
+         "compositor/mapper/CursorLayerMapperTest.cpp",
+         "compositor/mapper/ForceClientCompositionLayerMapper.cpp",
+@@ -332,6 +333,7 @@ cc_test_host {
+         "drm/DrmFbImporter.cpp",
+         "drm/DrmMode.cpp",
+         "drm/DrmPlane.cpp",
++        "drm/DrmPlaneTest.cpp",
+         "drm/DrmProperty.cpp",
+         "hwc/HwcBufferCache.cpp",
+         "hwc/HwcBufferCacheTest.cpp",
+diff --git a/compositor/LayerToPlaneJoiningPlan.cpp b/compositor/LayerToPlaneJoiningPlan.cpp
+index 9e33d87..1cc2981 100644
+--- a/compositor/LayerToPlaneJoiningPlan.cpp
++++ b/compositor/LayerToPlaneJoiningPlan.cpp
+@@ -59,7 +59,8 @@ auto LayerToPlaneJoiningPlan::CreateLayerToPlaneJoiningPlan(
+       plan->plan.emplace_back(
+           LayerToPlaneJoining{.layer = std::move(cursor_layer.value()),
+                               .plane = cursor_plane,
+-                              .z_pos = z_pos++});
++                              .z_pos = z_pos++,
++                              .is_cursor = true});
+     } else {
+       // Cursor plane can't be used. The cursor layer may need to fallback to
+       // device or client composition.
+diff --git a/compositor/LayerToPlaneJoiningPlan.h b/compositor/LayerToPlaneJoiningPlan.h
+index 1bd58f1..dd53b3a 100644
+--- a/compositor/LayerToPlaneJoiningPlan.h
++++ b/compositor/LayerToPlaneJoiningPlan.h
+@@ -33,6 +33,10 @@ struct LayerToPlaneJoiningPlan {
+     LayerData layer;
+     std::shared_ptr<BindingOwner<DrmPlane>> plane;
+     int z_pos;
++    // The cursor layer on the cursor plane. Only this joining has its
++    // geometry fitted to the restrictions of a cursor plane; a cursor plane
++    // used as an overlay plane takes its layers as they are.
++    bool is_cursor = false;
+   };
+ 
+   std::vector<LayerToPlaneJoining> plan;
+diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
+index 99d646f..c69fe66 100644
+--- a/drm/DrmAtomicStateManager.cpp
++++ b/drm/DrmAtomicStateManager.cpp
+@@ -463,8 +463,8 @@ bool DrmAtomicStateManager::SetCompositionIfNeeded(const AtomicCommitArgs &args,
+     }
+ 
+     if (plane->AtomicSetState(*request.property_set, layer, joining.z_pos,
+-                              crtc->GetId(), display_rect_info,
+-                              damage_blob) != 0) {
++                              crtc->GetId(), display_rect_info, damage_blob,
++                              joining.is_cursor) != 0) {
+       return false;
+     }
+     request.used_kms_objects.blobs.emplace_back(std::move(damage_blob));
+diff --git a/drm/DrmDisplayPipeline.cpp b/drm/DrmDisplayPipeline.cpp
+index 1c5b7e1..4af5f96 100644
+--- a/drm/DrmDisplayPipeline.cpp
++++ b/drm/DrmDisplayPipeline.cpp
+@@ -23,6 +23,7 @@
+ #include "drm/DrmDevice.h"
+ #include "drm/DrmEncoder.h"
+ #include "drm/DrmPlane.h"
++#include "drm/ResourceManager.h"
+ #include "utils/log.h"
+ #include "utils/properties.h"
+ 
+@@ -36,6 +37,11 @@ static auto TryCreatePipeline(DrmDevice &dev, DrmConnector &connector,
+   auto pipe = std::make_unique<DrmDisplayPipeline>();
+   pipe->device = &dev;
+   pipe->importer = &dev.GetDefaultFbImporter();
++  // Not with the color pipeline: DrmPlane::Init gives a cursor plane no color
++  // operations, so a layer on it would go out without the color transform.
++  // The property comes first: the tests' FakeDrmDevice has no ResourceManager.
++  pipe->cursor_plane_as_overlay = Properties::CursorPlaneAsOverlay() &&
++                                  !dev.GetResMan().UseColorPipeline();
+ 
+   pipe->connector = connector.BindPipeline(pipe.get());
+   pipe->encoder = enc.BindPipeline(pipe.get());
+@@ -166,6 +172,14 @@ auto DrmDisplayPipeline::GetUsablePlanes() const -> UsablePlanes {
+     }
+   }
+ 
++  // A device that draws no cursor can have the cursor plane as one more
++  // overlay plane. It goes last, as the cursor plane does in a composition
++  // plan: it is above the overlay planes.
++  if (cursor && cursor_plane_as_overlay && Properties::UseOverlayPlanes()) {
++    planes.emplace_back(std::move(cursor));
++    cursor = nullptr;
++  }
++
+   return pair;
+ }
+ 
+diff --git a/drm/DrmDisplayPipeline.h b/drm/DrmDisplayPipeline.h
+index 00da5d6..088d2e3 100644
+--- a/drm/DrmDisplayPipeline.h
++++ b/drm/DrmDisplayPipeline.h
+@@ -106,6 +106,10 @@ struct DrmDisplayPipeline {
+   std::shared_ptr<BindingOwner<DrmEncoder>> encoder;
+   std::shared_ptr<BindingOwner<DrmCrtc>> crtc;
+   std::shared_ptr<BindingOwner<DrmPlane>> primary_plane;
++  // GetUsablePlanes() returns the cursor plane as the last overlay plane when
++  // overlay planes are in use (ro.vendor.hwc.drm.cursor_plane_as_overlay); set
++  // when the pipeline is made.
++  bool cursor_plane_as_overlay{};
+ 
+   std::unique_ptr<DrmAtomicCommitSink> atomic_commit_sink;
+   std::unique_ptr<CompositionPlanner> planner;
+diff --git a/drm/DrmDisplayPipelineTest.cpp b/drm/DrmDisplayPipelineTest.cpp
+index 0480029..39dd739 100644
+--- a/drm/DrmDisplayPipelineTest.cpp
++++ b/drm/DrmDisplayPipelineTest.cpp
+@@ -20,6 +20,7 @@
+ #include <gtest/gtest.h>
+ #include <xf86drmMode.h>
+ 
++#include "compositor/LayerToPlaneJoiningPlan.h"
+ #include "drm/DrmConnector.h"
+ #include "drm/DrmCrtc.h"
+ #include "drm/DrmDevice.h"
+@@ -249,4 +250,75 @@ TEST_F(DrmDisplayPipelineTest, GetUsablePlanes_SharedPlaneBindingsReleased) {
+   }
+ }
+ 
++TEST_F(DrmDisplayPipelineTest, GetUsablePlanes_CursorPlaneAsOverlay) {
++  const auto pipeline = CreatePipeline();
++  ASSERT_NE(pipeline, nullptr);
++
++  AddPlane(DRM_PLANE_TYPE_OVERLAY);
++  AddPlane(DRM_PLANE_TYPE_CURSOR);
++  pipeline->cursor_plane_as_overlay = true;
++
++  const auto [usable_planes, cursor_plane] = pipeline->GetUsablePlanes();
++  ASSERT_EQ(usable_planes.size(), 3);
++  EXPECT_EQ(usable_planes[0]->Get()->GetType(), DRM_PLANE_TYPE_PRIMARY);
++  EXPECT_EQ(usable_planes[1]->Get()->GetType(), DRM_PLANE_TYPE_OVERLAY);
++  EXPECT_EQ(usable_planes[2]->Get()->GetType(), DRM_PLANE_TYPE_CURSOR);
++  EXPECT_EQ(cursor_plane, nullptr);
++}
++
++TEST_F(DrmDisplayPipelineTest, JoiningPlan_CursorLayerIsMarked) {
++  const auto pipeline = CreatePipeline();
++  ASSERT_NE(pipeline, nullptr);
++
++  AddPlane(DRM_PLANE_TYPE_OVERLAY);
++  AddPlane(DRM_PLANE_TYPE_CURSOR);
++
++  auto plan = LayerToPlaneJoiningPlan::
++      CreateLayerToPlaneJoiningPlan(*pipeline, std::vector<LayerData>(2),
++                                    LayerData{});
++  ASSERT_NE(plan, nullptr);
++  ASSERT_EQ(plan->plan.size(), 3);
++  EXPECT_FALSE(plan->plan[0].is_cursor);
++  EXPECT_FALSE(plan->plan[1].is_cursor);
++  EXPECT_TRUE(plan->plan[2].is_cursor);
++  EXPECT_EQ(plan->plan[2].plane->Get()->GetType(), DRM_PLANE_TYPE_CURSOR);
++}
++
++// A layer on a cursor plane used as an overlay plane is an ordinary layer: its
++// joining is not marked as the cursor's, so DrmPlane::FitToPlane leaves its
++// geometry as it is (DrmPlaneTest).
++TEST_F(DrmDisplayPipelineTest, JoiningPlan_CursorPlaneAsOverlayTakesLayers) {
++  const auto pipeline = CreatePipeline();
++  ASSERT_NE(pipeline, nullptr);
++
++  AddPlane(DRM_PLANE_TYPE_OVERLAY);
++  AddPlane(DRM_PLANE_TYPE_CURSOR);
++  pipeline->cursor_plane_as_overlay = true;
++
++  auto plan = LayerToPlaneJoiningPlan::
++      CreateLayerToPlaneJoiningPlan(*pipeline, std::vector<LayerData>(3));
++  ASSERT_NE(plan, nullptr);
++  ASSERT_EQ(plan->plan.size(), 3);
++  EXPECT_EQ(plan->plan[2].plane->Get()->GetType(), DRM_PLANE_TYPE_CURSOR);
++  for (const auto &joining : plan->plan) {
++    EXPECT_FALSE(joining.is_cursor);
++  }
++}
++
++// With the cursor plane taken as an overlay plane there is no cursor plane: a
++// plan with a cursor layer cannot be made, so no joining can be the cursor's.
++TEST_F(DrmDisplayPipelineTest, JoiningPlan_NoCursorPlaneForCursorLayer) {
++  const auto pipeline = CreatePipeline();
++  ASSERT_NE(pipeline, nullptr);
++
++  AddPlane(DRM_PLANE_TYPE_OVERLAY);
++  AddPlane(DRM_PLANE_TYPE_CURSOR);
++  pipeline->cursor_plane_as_overlay = true;
++
++  auto plan = LayerToPlaneJoiningPlan::
++      CreateLayerToPlaneJoiningPlan(*pipeline, std::vector<LayerData>(1),
++                                    LayerData{});
++  EXPECT_TRUE(plan == nullptr);
++}
++
+ }  // namespace android::drm_hwcomposer
+diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
+index dc8ec8d..a3ed517 100644
+--- a/drm/DrmPlane.cpp
++++ b/drm/DrmPlane.cpp
+@@ -362,12 +362,44 @@ static int To1616FixPt(float in) {
+   return int(in * (1 << kBitShift));
+ }
+ 
++void DrmPlane::FitToPlane(IRect &disp, FRect &src, const BufferInfo &bi,
++                          bool is_cursor) {
++  // Only for the cursor layer: a cursor plane used as an overlay plane
++  // (ro.vendor.hwc.drm.cursor_plane_as_overlay) shows its layer as an overlay
++  // plane would, cropped and positioned as asked.
++  if (is_cursor) {
++    // Calculate scaling factors in each direction so that they can be
++    // preserved.
++    const float hscale = src.Width() / static_cast<float>(disp.Width());
++    const float vscale = src.Height() / static_cast<float>(disp.Height());
++    // Panning (i.e. non-zero src position) is not permitted with cursor plane.
++    // Shift the display frame in the opposite direction to position the cursor
++    // correctly. Then clear the src position.
++    disp.left -= static_cast<int>(src.left);
++    disp.top -= static_cast<int>(src.top);
++    src.left = 0.0F;
++    src.top = 0.0F;
++    // Force the display frame to occupy the full buffer, so that its size is
++    // known to be compatible with cursor plane restrictions.
++    disp.right = disp.left + static_cast<int>(bi.width);
++    disp.bottom = disp.top + static_cast<int>(bi.height);
++    // Resize the src rect to preserve the original scaling factor relative to
++    // the new disp size.
++    src.right = hscale * static_cast<float>(disp.Width());
++    src.bottom = vscale * static_cast<float>(disp.Height());
++  }
++
++  // Clip the source crop rect to ensure it does not exceed the bounds of the
++  // framebuffer.
++  ClipSourceCrop(src, bi);
++}
++
+ // NOLINTNEXTLINE (readability-function-cognitive-complexity)
+ auto DrmPlane::AtomicSetState(drmModeAtomicReq &pset, LayerData &layer,
+                               uint32_t zpos, uint32_t crtc_id,
+                               DstRectInfo &whole_display_rect,
+-                              DrmModeUserPropertyBlobUnique &damage_out) const
+-    -> int {
++                              DrmModeUserPropertyBlobUnique &damage_out,
++                              bool is_cursor) const -> int {
+   if (!layer.fb || !layer.bi) {
+     ALOGE("%s: Invalid arguments", __func__);
+     return -EINVAL;
+@@ -407,31 +439,7 @@ auto DrmPlane::AtomicSetState(drmModeAtomicReq &pset, LayerData &layer,
+   auto disp = opt_disp.value();
+   auto src = opt_src.value();
+ 
+-  if (type_ == DRM_PLANE_TYPE_CURSOR) {
+-    // Calculate scaling factors in each direction so that they can be
+-    // preserved.
+-    const float hscale = src.Width() / static_cast<float>(disp.Width());
+-    const float vscale = src.Height() / static_cast<float>(disp.Height());
+-    // Panning (i.e. non-zero src position) is not permitted with cursor plane.
+-    // Shift the display frame in the opposite direction to position the cursor
+-    // correctly. Then clear the src position.
+-    disp.left -= static_cast<int>(src.left);
+-    disp.top -= static_cast<int>(src.top);
+-    src.left = 0.0F;
+-    src.top = 0.0F;
+-    // Force the display frame to occupy the full buffer, so that its size is
+-    // known to be compatible with cursor plane restrictions.
+-    disp.right = disp.left + static_cast<int>(layer.bi->width);
+-    disp.bottom = disp.top + static_cast<int>(layer.bi->height);
+-    // Resize the src rect to preserve the original scaling factor relative to
+-    // the new disp size.
+-    src.right = hscale * static_cast<float>(disp.Width());
+-    src.bottom = vscale * static_cast<float>(disp.Height());
+-  }
+-
+-  // Clip the source crop rect to ensure it does not exceed the bounds of the
+-  // framebuffer.
+-  ClipSourceCrop(src, *layer.bi);
++  FitToPlane(disp, src, *layer.bi, is_cursor);
+ 
+   if (!crtc_property_.AtomicSet(pset, crtc_id) ||
+       !fb_property_.AtomicSet(pset, layer.fb->GetFbId()) ||
+diff --git a/drm/DrmPlane.h b/drm/DrmPlane.h
+index 083d113..6ebf56f 100644
+--- a/drm/DrmPlane.h
++++ b/drm/DrmPlane.h
+@@ -76,7 +76,15 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+ 
+   auto AtomicSetState(drmModeAtomicReq &pset, LayerData &layer, uint32_t zpos,
+                       uint32_t crtc_id, DstRectInfo &whole_display_rect,
+-                      DrmModeUserPropertyBlobUnique &damage_out) const -> int;
++                      DrmModeUserPropertyBlobUnique &damage_out,
++                      bool is_cursor) const -> int;
++  // The display frame and source crop AtomicSetState gives a plane: for the
++  // cursor layer on the cursor plane (|is_cursor|) fitted to a cursor plane's
++  // restrictions, the source starting at the buffer's origin and the frame
++  // taking the whole buffer; for every other layer as they are. The source is
++  // clipped to the buffer in both cases.
++  static void FitToPlane(IRect &disp, FRect &src, const BufferInfo &bi,
++                         bool is_cursor);
+   auto AtomicSetColorPipeline(
+       drmModeAtomicReq &pset, DrmModeUserPropertyBlobUnique &ctm_blob,
+       DrmModeUserPropertyBlobUnique &degamma_lut_blob,
+diff --git a/drm/DrmPlaneTest.cpp b/drm/DrmPlaneTest.cpp
+new file mode 100644
+index 0000000..d5d43be
+--- /dev/null
++++ b/drm/DrmPlaneTest.cpp
+@@ -0,0 +1,86 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <gtest/gtest.h>
++
++#include "drm/DrmPlane.h"
++
++namespace android::drm_hwcomposer {
++
++namespace {
++
++BufferInfo Buffer(uint32_t width, uint32_t height) {
++  BufferInfo bi{};
++  bi.width = width;
++  bi.height = height;
++  return bi;
++}
++
++void ExpectRect(const IRect &r, int32_t left, int32_t top, int32_t right,
++                int32_t bottom) {
++  EXPECT_EQ(r.left, left);
++  EXPECT_EQ(r.top, top);
++  EXPECT_EQ(r.right, right);
++  EXPECT_EQ(r.bottom, bottom);
++}
++
++void ExpectRect(const FRect &r, float left, float top, float right,
++                float bottom) {
++  EXPECT_FLOAT_EQ(r.left, left);
++  EXPECT_FLOAT_EQ(r.top, top);
++  EXPECT_FLOAT_EQ(r.right, right);
++  EXPECT_FLOAT_EQ(r.bottom, bottom);
++}
++
++}  // namespace
++
++// A layer that is not the cursor layer keeps its crop and its frame, on a
++// cursor plane used as an overlay plane as on any other plane.
++TEST(DrmPlaneTest, FitToPlane_LayerKeepsCropAndFrame) {
++  IRect disp{0, 1000, 1536, 1800};
++  FRect src{0.F, 200.F, 1536.F, 1000.F};
++
++  DrmPlane::FitToPlane(disp, src, Buffer(1536, 1200), /*is_cursor=*/false);
++
++  ExpectRect(disp, 0, 1000, 1536, 1800);
++  ExpectRect(src, 0.F, 200.F, 1536.F, 1000.F);
++}
++
++// The cursor layer on the cursor plane: the source starts at the buffer's
++// origin and the frame takes the whole buffer, moved so that the part that was
++// cropped stays where it was.
++TEST(DrmPlaneTest, FitToPlane_CursorTakesTheWholeBuffer) {
++  IRect disp{100, 100, 132, 132};
++  FRect src{8.F, 8.F, 40.F, 40.F};
++
++  DrmPlane::FitToPlane(disp, src, Buffer(64, 64), /*is_cursor=*/true);
++
++  ExpectRect(disp, 92, 92, 156, 156);
++  ExpectRect(src, 0.F, 0.F, 64.F, 64.F);
++}
++
++// The source is clipped to the buffer.
++TEST(DrmPlaneTest, FitToPlane_ClipsTheSourceToTheBuffer) {
++  IRect disp{0, 0, 120, 120};
++  FRect src{-10.F, -10.F, 110.F, 110.F};
++
++  DrmPlane::FitToPlane(disp, src, Buffer(100, 100), /*is_cursor=*/false);
++
++  ExpectRect(disp, 0, 0, 120, 120);
++  ExpectRect(src, 0.F, 0.F, 100.F, 100.F);
++}
++
++}  // namespace android::drm_hwcomposer
 diff --git a/utils/SysfsBacklightController.cpp b/utils/SysfsBacklightController.cpp
 index 4135785..c93f1be 100644
 --- a/utils/SysfsBacklightController.cpp
@@ -67,10 +470,38 @@ index 661d057..d82ec0b 100644
  
  // If the hardware handles encoding (scale: linear), the Linear brightness
 diff --git a/utils/properties.cpp b/utils/properties.cpp
-index f8063a9..90b5bba 100644
+index f8063a9..0097bd8 100644
 --- a/utils/properties.cpp
 +++ b/utils/properties.cpp
-@@ -168,4 +168,16 @@ auto Properties::DropDrmMasterAfterInit() -> bool {
+@@ -120,6 +120,27 @@ auto Properties::UseOverlayPlanes() -> bool {
+   return (property_get_bool("ro.vendor.hwc.use_overlay_planes", 1) != 0);
+ }
+ 
++/**
++ * Uses the cursor plane of a CRTC as one more overlay plane, for devices that
++ * draw no cursor (a tablet without a mouse): when the other planes are in use,
++ * the plane then takes the topmost entry of the composition plan (a layer or
++ * the client target) instead of standing idle.
++ *
++ * Only for a cursor plane that is an overlay plane in all but its type: the
++ * same formats, any size and position, and above the overlay planes (as the
++ * layers of MediaTek's OVL are). A plan that a smaller cursor plane cannot take
++ * fails its test commit, and the whole frame is then composed on the GPU. No
++ * effect when ro.vendor.hwc.use_overlay_planes is 0, or with the color
++ * pipeline (vendor.hwc.drm.enable_color_pipeline), which has no color
++ * operations for a cursor plane.
++ *
++ * @return whether the cursor plane is used as an overlay plane
++ */
++auto Properties::CursorPlaneAsOverlay() -> bool {
++  return (property_get_bool("ro.vendor.hwc.drm.cursor_plane_as_overlay", 0) !=
++          0);
++}
++
+ auto Properties::ScaleWithGpu() -> bool {
+   return (property_get_bool("vendor.hwc.drm.scale_with_gpu", 0) != 0);
+ }
+@@ -168,4 +189,16 @@ auto Properties::DropDrmMasterAfterInit() -> bool {
    return (property_get_bool("ro.vendor.hwc.drop_drm_master", 0) != 0);
  }
  
@@ -88,10 +519,18 @@ index f8063a9..90b5bba 100644
 +
  }  // namespace android::drm_hwcomposer
 diff --git a/utils/properties.h b/utils/properties.h
-index 1c9b182..5d944a9 100644
+index 1c9b182..b18d7cb 100644
 --- a/utils/properties.h
 +++ b/utils/properties.h
-@@ -38,6 +38,7 @@ class Properties {
+@@ -31,6 +31,7 @@ class Properties {
+   static auto IsPresentFenceNotReliable() -> bool;
+   static auto InternalDisplayNames() -> std::string;
+   static auto UseOverlayPlanes() -> bool;
++  static auto CursorPlaneAsOverlay() -> bool;
+   static auto ScaleWithGpu() -> bool;
+   static auto EnableVirtualDisplay() -> bool;
+   static auto GetCtmHandling() -> CtmHandling;
+@@ -38,6 +39,7 @@ class Properties {
    static auto GetDevicePath() -> std::string;
    static auto UseColorPipeline() -> bool;
    static auto DropDrmMasterAfterInit() -> bool;

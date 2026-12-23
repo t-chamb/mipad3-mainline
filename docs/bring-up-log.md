@@ -1,6 +1,6 @@
 # Bring-up log
 
-Findings in the order they were made, from 2026-11-21 to 2026-12-21; where a later section
+Findings in the order they were made, from 2026-11-21 to 2026-12-22; where a later section
 says otherwise, the later one is right. The current how-tos are in [building.md](building.md),
 [multiboot.md](multiboot.md), [lineageos-24.md](lineageos-24.md) and [ubuntu.md](ubuntu.md).
 Until 2026-12-21 this log was part of the README, and kernel commits and other files cite its
@@ -2040,6 +2040,143 @@ test kernel wrote there beforehand were gone after each frame, and the buffer st
 empty. The kernel cannot move the map, then; a firmware that keeps it in memory would
 be needed. The hardware VP8 decoder ranks after libvpx, so only an app that asks for
 `c2.v4l2.vp8.decoder` by name uses it.
+
+## A smoother interface on both systems (2026-12-22)
+
+The aim was the interface at full rate on both systems, measured the same way before and
+after each change: `tools/los24-uibench.sh` under LineageOS 24 (Settings list scroll, app
+drawer, notification shade, recents, three rounds each), and under Ubuntu a full-screen
+es2gears in each session with the kernel's GPU job fences
+(`userspace/tests/gpu-bench/`).
+
+**LineageOS 24: whole ranges of layers on the GPU.** drm_hwcomposer logged "could not
+create drm fb" with -22 for the status bar (1536x56) and for the caption handle over
+full-screen apps (200x56). mediatek-drm starts from a 64x64 minimum framebuffer size, and
+only the MT8188 and MT8195 data lower it, so ADDFB2 refused both buffers. drm_hwcomposer
+composes one contiguous range of layers on the GPU, so with the status bar there and the
+scaled wallpaper below it, every layer in between went to the GPU as well: every frame of
+the drawer and of recents was a full-screen GPU composition by SurfaceFlinger on top of the
+app's own rendering. The OVL takes windows smaller than 64 pixels already (it gets them
+whenever a plane is clipped at the screen's edge), and the stock 3.18 kernel only asks for
+a size above zero, so the MT8173 data now give a 1x1 minimum. The overlay has a fourth
+layer, which mediatek-drm offers as a cursor plane and drm_hwcomposer kept for a cursor;
+`ro.vendor.hwc.drm.cursor_plane_as_overlay` (set to 1 in the device tree) lets it take an
+ordinary layer. A review of that change found the cursor's geometry rewrite applied to the
+ordinary layers on that plane too; an `is_cursor` flag and `DrmPlane::FitToPlane` keep it
+to cursors, with unit tests for both.
+
+With more layers on overlay planes two display driver faults showed. The MT8173 OVL
+blended premultiplied layers as coverage, applying alpha twice: glyph edges, shadows and
+scrims came out too dark. Each layer can choose its blend factors in the upper half of its
+PITCH register; the stock kernel with its own hardware composer leaves 0x80a01800 in all
+four (source factor one, destination one minus source alpha, pitch 6144), and premultiplied
+layers now get the same factors. And the 16-bit plane alpha went into the 8-bit constant
+alpha as its low byte, so a layer fading at 50 % (0x8000) got 0 and vanished; it takes the
+top byte now.
+
+Two more kernel changes came from the logs. Every move of an app between the cgroup v1
+groups failed with "AddTidToCgroup failed ... Permission denied": v1 lets only root or the
+task's own uid move a task, and system_server runs as uid 1000 with CAP_SYS_NICE. So the
+launcher and System UI stayed in /foreground while ActivityManager had them in TOP_APP,
+out of reach of top-app's `cpu.uclamp.min` of 65. A writer with CAP_SYS_NICE over the
+task's user namespace may move it now, the rule `setpriority()` already follows. And the
+configuration gained writeback throttling, so that a burst of writes cannot take every
+request of the eMMC's single queue from the reads an app waits for, and the blkio priority
+class that init.rc writes.
+
+The device tree changed along with them. The OVL has no scaler and mediatek-drm refuses a
+scaled layer (-ERANGE), after which drm_hwcomposer composed the whole frame on the GPU; the
+wallpaper (a 1920x1920 crop shown at 1536x2048) is such a layer.
+`vendor.hwc.drm.scale_with_gpu=1` sends only the scaled layers to SurfaceFlinger's client
+target, and with the wallpaper's zoom off (`config_wallpaperMaxScale` 1) that target stays
+the same through the shade, drawer and recents animations and is reused instead of
+composed again, about 20 ms of GPU a time. Task snapshots are taken at 0.6 of the screen
+(SurfaceFlinger takes them on the GPU during the home and recents transitions).
+SurfaceFlinger's timing went from the legacy phase offsets (wake 1.1 ms after vblank, latch
+held 15.2 ms, which gave a Settings fling a 2-1-1 cadence) to work durations of 10.5 ms
+for itself and 21.8 ms for apps. Background apps got the A53s, and the ART heap sizes
+those for 4 GB (with the 2 GB presets an app collected about twice as often). Wi-Fi's
+verbose logging, on in every userdebug build, wrote a third of the main log; it is off
+unless chosen in Developer options.
+
+| frames per second while animating | before | kernel, composer and device tree | and Mesa 0017 to 0021 |
+|---|---|---|---|
+| Settings list scroll | 62.1 | 62.1 | 61.2 |
+| app drawer | 17.8 | 37.0 | 37.5 |
+| notification shade | 13.9 | 35.7 | 38.7 |
+| recents | 17.3 | 28.2 | 28.0 |
+
+(Recents on its own, five rounds: 37.7 in the middle column's state, 27.9 in the last
+column's after the soak below had left 16 tasks in it; content or driver, that was not
+settled.)
+A composer snapshot of an idle screen shows every layer composed by the client; that is
+drm_hwcomposer's flattening after a second without change, not a fault.
+
+**Ubuntu: Phosh at 30 frames per second.** phoc's composite alone took 18.3 ms of GPU time
+per frame, so Phosh drew at every second refresh with any full-screen client. Replayed off
+screen with `compbench`, a full-screen draw of a solid colour took 6 ms and any textured
+one about 20 ms. Mesa 26.3.1 rewrites texture samples for 2D views of 3D images when the
+feature image2DViewOf3D is on; zink turns that feature on and sampler2DViewOf3D off, so
+under zink every 2D sample was a 3D sample with a level of detail worked out per pixel.
+Icenowy Zheng's fix on Mesa's main branch (116fd763a9c) gates the rewrite on
+sampler2DViewOf3D and went in as 0019. The textured draw then still kept a 16-register
+data vector with 14 padding moves, because `pco_shrink_vecs()` left every vec with a
+collated source at full size; 0021 shrinks those, and 0020 hardens a check that 0021 makes
+reachable. 0017 makes the submission chaining of 0001 the default (it was opt-in, so under
+Ubuntu every client waited on the CPU for the GPU at each submission), and 0018 keeps the
+load op shaders of render passes instead of compiling them at each one. The details and
+the tests are in `android/mesa-26.3-cappu/NOTES.txt`.
+
+| Phosh, es2gears full screen | frames/s | phoc's job | client's job | frames in 181 refreshes |
+|---|---|---|---|---|
+| cappu16, Ubuntu's phoc | 30 | 18.3 ms | 12.7 ms | 90 |
+| cappu21, Ubuntu's phoc | 60 | 10.8 ms | 5.8 ms | 178 |
+| cappu21, phoc 0.54.0-1+cappu1 | 60 | 7.8 ms | 2.8 ms | 181 |
+
+phoc drew every surface that has an alpha channel with blending, opaque or not. phoc
++cappu1 (`ubuntu/phoc/`) draws a surface without blending when its opaque region covers
+what is drawn of it, as wlroots' scene graph does; Phosh's wallpaper is such a surface, and
+blended it made the GPU shade the clear under it at every frame. That is 3.0 ms of phoc's
+10.8. It is built the way Ubuntu builds phoc, and its test suite passes (19 of 19; Ubuntu's
+own build runs none, its test override in `debian/rules` is mis-indented). GNOME Shell
+composited 169 to 172 frames in 181 refreshes. A CPU floor of 65 % (`cpu.uclamp.min`, 666
+of 1024, above the A53s' capacity of 598) on the user's slices down to the session and app
+slices puts the shells on an A72 when one is free and keeps the clock up while they run,
+as top-app's floor does under LineageOS 24; then GNOME gives 181 of 181
+(`ubuntu/files/uclamp/`). phoc runs in the login session's scope, outside the floor, and
+composited every refresh without it. The Lomiri session
+draws at every second refresh, about 16 ms per frame for its compositor and as much for
+the client; that was not looked into.
+
+On the way: `mesa-cappu` carries a Vulkan manifest of its own and conflicts with
+`mesa-vulkan-drivers`, because the loader opened all eleven drivers of that package, and
+lavapipe and radeon each loaded the 145 MB libLLVM. The scripts that write a vendor or
+recovery image from Ubuntu sent it compressed with zstd, which the image does not have;
+they had never worked from Ubuntu, and use gzip now. And without input Phosh turns the
+panel off about 62 s after the session starts, also with an idle delay of 300 s, so the
+measurement scripts hold an idle inhibitor (`gnome-session-inhibit --inhibit idle`).
+
+**What limits LineageOS 24 now.** Mesa 0017 to 0021 barely changed its numbers. A trace of
+the drawer: every launcher frame has one fragment job of about 19 ms, its whole window.
+The render thread spends about 13 ms per frame drawing and handing the frame over, 5.6 ms
+of that asleep in eglSwapBuffers until zink's flush thread has submitted (107 of 108
+frames), and about 12 ms waiting for a free buffer while the frame before is still on the
+GPU. The flush thread's wait is mostly in the kernel, for the GPU firmware, after the
+submission itself. The A72 cluster changes frequency about 190 times a second between
+1.4 and 2.1 GHz, and the governor's thread runs 2100 times a second; but with both A72s
+held at 2.1 GHz the rates stay the same (drawer 36.2, shade 35.5), so the CPU is not the
+limit. The GPU's fragment rate is: a 1536x2048 pass that only clears and stores takes
+4.6 ms (`fillbench`), about 1.1 pixels per clock at 600 MHz; a textured full-screen layer
+makes it 9.1 ms, and each blended full-screen layer adds about 3.5 ms.
+
+**A soak of the result.** One hour of `android-ui-stress.sh` on LineageOS 24 with all of
+the above (kernel `7.4.0-rc7-00130-g86cba18691a4`, Mesa 0001 to 0021; `tools/los24-soak-start.sh`
+and `soak-monitor.sh`): 244 rounds, no GPU recovery, no overlay interrupt fault, no hang or
+stall capture, no system restart, no native crash or ANR. Two Java crashes, both TalkBack's
+settings screen with a TransactionTooLargeException of 523 KB: the script opened that screen
+once a round, TalkBack added a settings page to its back stack each time, and after about
+90 rounds the state it saves no longer fit in a binder transaction. The earlier soaks of the
+day show the same pair. That was the test, not the system.
 
 ## Two lessons from 2026-11-22
 

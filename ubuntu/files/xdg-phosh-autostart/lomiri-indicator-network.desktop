@@ -1,0 +1,21 @@
+# Mi Pad 3 (cappu), Ubuntu: no Lomiri network indicator in the Phosh session. Installed as
+# /etc/xdg/xdg-phosh/autostart/lomiri-indicator-network.desktop, and works the same way as
+# org.gnome.Evolution-alarm-notify.desktop beside it (Hidden=true in a directory that comes
+# first in the Phosh session only).
+#
+# /etc/xdg/autostart/lomiri-indicator-network.desktop (lomiri-indicator-network) starts the
+# indicator's service in every session whose XDG_CURRENT_DESKTOP names Unity or GNOME,
+# except GNOME's own (OnlyShowIn=Unity;GNOME;, AutostartCondition=GNOME3 unless-session
+# gnome), so in Phosh's (Phosh:GNOME) as well. The service feeds the network menu of a
+# Unity- or Lomiri-style panel; Phosh shows its own network status and no such indicators.
+# The Lomiri session is not affected: it starts the service with its own user unit
+# (lomiri-indicator-network.service, wanted by lomiri-indicators.target).
+#
+# No Exec line, on purpose: GLib does not load a desktop file whose Exec program is missing,
+# and gnome-session then takes the same-named file in /etc/xdg/autostart instead, so a
+# package that moved its program would bring it back. A hidden entry needs no program.
+[Desktop Entry]
+Type=Application
+Name=Indicator Network
+NoDisplay=true
+Hidden=true

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Host side of a soak: every 2 minutes ask the tablet whether anything happened, stop
-# at the first event or after HOURS. usage: soak-monitor.sh DIR_ON_TABLET HOURS
-N=10.77.0.2:5555; D=/data/local/tmp/$1; end=$((SECONDS + $2 * 3600)); lastup=0; miss=0
+# at the first event or after HOURS. usage: soak-monitor.sh LABEL HOURS, where the soak
+# writes to /data/local/tmp/LABEL (a full path to that directory works as well)
+N=10.77.0.2:5555; case $1 in /*) D=$1 ;; *) D=/data/local/tmp/$1 ;; esac; end=$((SECONDS + $2 * 3600)); lastup=0; miss=0
 while [ $SECONDS -lt $end ]; do
   o=$(timeout 25 adb -s $N shell "cut -d. -f1 /proc/uptime; ls -d /data/local/tmp/hang-2* /data/local/tmp/stall-2* 2>/dev/null | wc -l; grep -c '^==' $D/hwr-watch.log; grep -c . $D/ovl-watch.log; ps -A -o ARGS | grep -c "[a]ndroid-ui-stress"; cat /sys/class/power_supply/bq27520-0/capacity; tail -1 $D/ui-stress.log" 2>/dev/null | tr -d '\r')
   set -- $(echo "$o" | head -6)

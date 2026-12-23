@@ -24,7 +24,8 @@ paths of the machine they were written on (`/mnt/aosp/...`); this directory was
 | `ubotest.c` | Reads uniforms back through a fragment shader, one colour channel per uniform. zink hands the uniform array to the Vulkan driver as the first 16 words of a uniform buffer, and channel N of the pixel shows whether word 5 * N arrived. Prints the pixel; exit status 0 for `ff ff ff ff`. |
 | `deqp-caselist.py` | Picks from the Vulkan conformance must-pass list the tests that exercise the pass-type change (0008 to 0014): whole groups where they are small, every Nth test, a fixed and repeatable choice, where they are large. |
 | `deqp-caselist-ubo.py` | The same for uniform buffer loads (0015 and 0016): buffer layouts, loads outside the descriptor's range, null descriptors, and the ways a descriptor reaches a draw. |
-| `deqp-batch.py` | Runs `deqp-vk` over a case list and writes one `test<TAB>status` line per test. A crash or a hang costs one test (recorded as Crash or Timeout; a hang is TIMEOUT_S seconds without a finished test, default 120), and an interrupted run continues where it stopped. The driver is whatever the environment selects (`VK_DRIVER_FILES`). |
+| `deqp-batch.py` | Runs `deqp-vk` over a case list and writes one `test<TAB>status` line per test. A crash or a hang costs one test (recorded as Crash or Timeout; a hang is TIMEOUT_S seconds without a finished test, default 120), and an interrupted run continues where it stopped. The driver is whatever the environment selects (`VK_DRIVER_FILES`). `DEQP_BIN` names another test binary (`./deqp-gles3` and so on) and `DEQP_ARGS` adds arguments to every run of it. |
+| `gles-caselist.sh` | The OpenGL ES case lists: from the AOSP must-pass lists of GLES 2, 3 and 3.1, the groups that sample textures or render into them (texture, fbo, pbo and the texture built-ins of the shader tests). Writes `gles-cases-MODULE-tex.txt` beside itself. |
 | `deqp-cmp.py` | The tests whose result differs between two `deqp-batch.py` runs, with a count per change of status. Exit status 1 if any differ. |
 | `jobstat.py` | Reads the `trace.txt` of the trace scripts and prints the time recorded and the number of vblanks, then for each GPU scheduler queue the client, the number of jobs, how many took over 2 ms, the median of those, and the longest. |
 
@@ -38,14 +39,16 @@ rtcmp.py DIR_A DIR_B
 ubotest
 deqp-caselist.py MUSTPASS_DIR > cases.txt
 deqp-caselist-ubo.py MUSTPASS_DIR > cases.txt
-deqp-batch.py DEQP_DIR CASELIST RESULTS.tsv [TIMEOUT_S]
+deqp-batch.py DEQP_DIR CASELIST RESULTS.tsv [TIMEOUT_S]    # env: DEQP_BIN, DEQP_ARGS
+gles-caselist.sh [MUSTPASS_DIR]                # default: the build-deqp-gles.sh build's mustpass/
 deqp-cmp.py BASE.tsv NEW.tsv
 jobstat.py REPORT                              # REPORT: the trace.txt of a trace-*.sh run
 ```
 
 `MUSTPASS_DIR` is the directory with `vk-default.txt` in the conformance test sources,
-`external/vulkancts/mustpass/main`. The case lists the runs used (`deqp-cases*.txt`)
-are not in the repository; the two `deqp-caselist*.py` scripts make them.
+`external/vulkancts/mustpass/main`. The case lists the runs used (`deqp-cases*.txt`,
+`gles-cases-*.txt`) are not in the repository; the `deqp-caselist*.py` scripts and
+`gles-caselist.sh` make them.
 
 ## Scripts that run on the tablet
 
@@ -105,8 +108,24 @@ tablet-driver.sh deqp-push DEQP_DIR CASES   # deqp-vk, its data and the case lis
 tablet-driver.sh deqp-start LABEL       # run the case list with that driver, detached (hours)
 tablet-driver.sh deqp-status LABEL      # how far it is
 tablet-driver.sh deqp-fetch LABEL       # results -> rt/deqp-LABEL.tsv
-tablet-driver.sh clean                  # remove everything this script put on the tablet
+tablet-driver.sh gles-push MODULE BUILD CASES   # deqp-MODULE (gles2, gles3, gles31), its data, the list
+tablet-driver.sh gles-start LABEL MODULE   # that list through zink on that driver, detached
+tablet-driver.sh gles-status LABEL MODULE  # how far it is
+tablet-driver.sh gles-fetch LABEL MODULE   # results -> rt/gles-MODULE-LABEL.tsv
+tablet-driver.sh clean                  # end the awake hold (see below for what stays)
 ```
+
+`clean` deletes nothing: the drivers in `/tmp/pvrtest` go at the next boot, and
+`/var/tmp/pvrtest-deqp` (deqp-vk, its data, the case list and the results, about 70 MB)
+and `/var/tmp/pvrtest-gles` stay for the next run; systemd-tmpfiles removes them after
+30 days unused.
+
+The OpenGL ES tests are the ones `ubuntu/build-deqp-gles.sh` builds for the surfaceless
+platform. They render into 256x256 pbuffers (`--deqp-surface-type=pbuffer`, config
+`rgba8888d24s8ms0`) through zink on the label's Vulkan driver; zink itself is the
+installed mesa-cappu's. They `dlopen()` `libEGL.so` and `libGLESv2.so`, names only the
+-dev packages install, so `gles-push` puts two links to libglvnd's libraries in
+`/var/tmp/pvrtest-gles/lib` for the test runs alone.
 
 (The script's own header writes `bench/rt/` for `rt/`, the name of this directory on
 the machine it was written on.)
@@ -130,8 +149,16 @@ How it reaches the tablet:
   with a TIMEOUT_S of 180.
 
 Results land in `rt/` next to the script: `rt/fillbench-LABEL.txt`, `rt/LABEL/*.rgba`
-with `rt/LABEL.txt` (for `rtcmp.py`), and `rt/deqp-LABEL.tsv` with its log (for
-`deqp-cmp.py`). `rt/` is not in the repository.
+with `rt/LABEL.txt` (for `rtcmp.py`), and `rt/deqp-LABEL.tsv` and
+`rt/gles-MODULE-LABEL.tsv` with their logs (for `deqp-cmp.py`). `rt/` is not in the
+repository.
+
+## Scripts that run on the host against Ubuntu
+
+| File | What it does |
+|---|---|
+| `ubuntu-bench.sh LABEL [VAR=VALUE ...]` | Boot timing, package versions, memory and swap, failed units, enabled services, processes, the journal's error lines (the serial number masked on the tablet), then es2gears full screen in the session for 20 s and once more under `trace-gears.sh`, with `jobstat.py` over the trace. Results in `$OUT/ubuntu-LABEL/` (`OUT` defaults to `/mnt/aosp/logs/bench`). |
+| `ubuntu-shot.sh NAME` | A screenshot of the Phosh session through `org.gnome.Shell.Screenshot`, after waking the output and unlocking the session: `$OUT/shots/NAME.png`. |
 
 ## Result files
 

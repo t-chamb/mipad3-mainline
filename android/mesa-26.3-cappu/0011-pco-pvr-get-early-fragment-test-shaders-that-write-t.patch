@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 00:10:55 -0600
-Subject: [PATCH 11/16] pco, pvr: get early fragment test shaders that write to
+Subject: [PATCH 11/21] pco, pvr: get early fragment test shaders that write to
  memory shaded
 
 Hidden surface removal does not shade the fragments of opaque and
@@ -40,7 +40,7 @@ covered fragments are lost as soon as the later draw is opaque.
  5 files changed, 41 insertions(+), 2 deletions(-)
 
 diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
-index dc3748b..7b1cf93 100644
+index dc3748b3775..7b1cf93f577 100644
 --- a/src/imagination/pco/pco_data.h
 +++ b/src/imagination/pco/pco_data.h
 @@ -118,6 +118,12 @@ typedef struct _pco_fs_data {
@@ -57,7 +57,7 @@ index dc3748b..7b1cf93 100644
        bool discard;
        bool sample_shading;
 diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
-index 22b5893..d7ff5c9 100644
+index 22b5893c039..d7ff5c9289a 100644
 --- a/src/imagination/pco/pco_nir_pvfio.c
 +++ b/src/imagination/pco/pco_nir_pvfio.c
 @@ -560,10 +560,14 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
@@ -77,7 +77,7 @@ index 22b5893..d7ff5c9 100644
        /* Clamp depth to [0..1] */
        state->depth_feedback_src = nir_fsat(b, state->depth_feedback_src);
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 02971d8..05369f8 100644
+index 02971d81250..05369f84aae 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -8751,6 +8751,9 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
@@ -125,7 +125,7 @@ index 02971d8..05369f8 100644
           primary_sub_cmd->gfx.empty_cmd = false;
  
 diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
-index 052f2ac..2a6a0e2 100644
+index 052f2ac6e37..2a6a0e264f7 100644
 --- a/src/imagination/vulkan/pvr_arch_pipeline.c
 +++ b/src/imagination/vulkan/pvr_arch_pipeline.c
 @@ -1376,7 +1376,8 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
@@ -139,7 +139,7 @@ index 052f2ac..2a6a0e2 100644
     else
        fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
 diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
-index 36e9c5c..5d079dc 100644
+index 36e9c5c033d..5d079dcd039 100644
 --- a/src/imagination/vulkan/pvr_cmd_buffer.h
 +++ b/src/imagination/vulkan/pvr_cmd_buffer.h
 @@ -164,6 +164,11 @@ struct pvr_sub_cmd_gfx {

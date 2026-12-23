@@ -1,0 +1,28 @@
+# Mi Pad 3 (cappu), Ubuntu: no calendar reminders in the Phosh session. Installed as
+# /etc/xdg/xdg-phosh/autostart/org.gnome.Evolution-alarm-notify.desktop.
+#
+# evolution-data-server autostarts its reminder program in every session
+# (/etc/xdg/autostart/org.gnome.Evolution-alarm-notify.desktop), and the program brings up
+# evolution-data-server's source registry, calendar and address book services. No calendar
+# application is installed; the four held about 130 MB (PSS) in a Phosh session on the
+# tablet. Without the program none of them starts at login; whatever needs one of the
+# services later starts it through D-Bus.
+#
+# gnome-session 50 starts the autostart programs itself, in app-gnome-*.scope units. The
+# units systemd-xdg-autostart-generator makes from the same files are never started, so
+# masking one of them changes nothing. This file uses the rule of the XDG autostart
+# specification instead: of files with the same name, only the one in the most important
+# directory counts, and Hidden=true there hides the others. /etc/xdg/xdg-phosh comes
+# before /etc/xdg in the Phosh session only: gnome-session starts the session through a
+# login shell, which runs /etc/profile.d/xdg_dirs_desktop_session.sh (gnome-session-common),
+# and that puts /etc/xdg/xdg-$DESKTOP_SESSION in front of XDG_CONFIG_DIRS. The GNOME and
+# Lomiri sessions keep the reminders.
+#
+# No Exec line, on purpose: GLib does not load a desktop file whose Exec program is missing,
+# and gnome-session then takes the same-named file in /etc/xdg/autostart instead, so a
+# package that moved its program would bring it back. A hidden entry needs no program.
+[Desktop Entry]
+Type=Application
+Name=Events and Tasks Reminders
+NoDisplay=true
+Hidden=true

@@ -10,12 +10,14 @@
 # second run cheap); otherwise the piece is pushed compressed, its checksum compared on
 # the tablet before anything is unpacked, written, and read back. At the end the whole
 # stretch is read back once more with the page cache dropped.
-# usage: [PIECE=64] multiboot-fill.sh MAPFILE VOLUME IMAGE      IMAGE: a raw image
+# usage: [PIECE=64] [ADB_PORT=5037] multiboot-fill.sh MAPFILE VOLUME IMAGE      IMAGE: a raw image
+# ADB_PORT: the adb server to use. A server that has run for days can stop noticing new
+# USB devices; a private one (adb -P 5038 start-server) sees the tablet.
 set -u
-MAP=${1:?map file}; VOL=${2:?volume}; IMG=${3:?image}; PIECE=${PIECE:-64}
-S=$(adb -P 5037 devices -l | awk '$2=="device" && /device:cappu / {print $1}')
+MAP=${1:?map file}; VOL=${2:?volume}; IMG=${3:?image}; PIECE=${PIECE:-64}; P=${ADB_PORT:-5037}
+S=$(adb -P $P devices -l | awk '$2=="device" && /device:cappu / {print $1}')
 [ -n "$S" ] || { echo "STOP: tablet not on adb"; exit 1; }
-A="adb -P 5037 -s $S"; PART=/dev/block/mmcblk0p27; TMP=/data/local/tmp/fill.zst
+A="adb -P $P -s $S"; PART=/dev/block/mmcblk0p27; TMP=/data/local/tmp/fill.zst
 Z=${TMPDIR:-/mnt/aosp/tmp/work/scratch}/fill-$VOL-$$.zst
 say() { echo "$(date +%T) $*"; }
 # The link also hangs: the transfer stops, and the tablet either drops out of adb's list

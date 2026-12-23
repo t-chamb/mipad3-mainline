@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 12:19:10 -0600
-Subject: [PATCH 15/16] pco: add a pass that has uniform buffer ranges
+Subject: [PATCH 15/21] pco: add a pass that has uniform buffer ranges
  preloaded
 
 A load from a uniform buffer is compiled to a memory load that every
@@ -46,7 +46,7 @@ No driver marks a binding yet, so nothing changes.
  5 files changed, 347 insertions(+)
 
 diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
-index 9a4bf75..9a3ca35 100644
+index 9a4bf757a15..9a3ca35c0c0 100644
 --- a/src/imagination/pco/pco_data.h
 +++ b/src/imagination/pco/pco_data.h
 @@ -184,6 +184,13 @@ typedef struct _pco_binding_data {
@@ -102,7 +102,7 @@ index 9a4bf75..9a3ca35 100644
     pco_range ia_sampler;
  
 diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
-index 6cd6559..0060159 100644
+index 6cd65590c41..0060159e5c9 100644
 --- a/src/imagination/pco/pco_internal.h
 +++ b/src/imagination/pco/pco_internal.h
 @@ -1837,6 +1837,7 @@ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
@@ -114,7 +114,7 @@ index 6cd6559..0060159 100644
  bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
  bool pco_opt(pco_shader *shader);
 diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
-index 14c8224..535d4c8 100644
+index 14c82249c0c..535d4c83994 100644
 --- a/src/imagination/pco/pco_nir.c
 +++ b/src/imagination/pco/pco_nir.c
 @@ -985,6 +985,21 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
@@ -140,7 +140,7 @@ index 14c8224..535d4c8 100644
        NIR_PASS(_,
                 nir,
 diff --git a/src/imagination/pco/pco_nir_vk.c b/src/imagination/pco/pco_nir_vk.c
-index bb071fb..b212aff 100644
+index bb071fb6ed8..b212afff1f3 100644
 --- a/src/imagination/pco/pco_nir_vk.c
 +++ b/src/imagination/pco/pco_nir_vk.c
 @@ -341,3 +341,287 @@ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data)
@@ -432,7 +432,7 @@ index bb071fb..b212aff 100644
 +                                     &state);
 +}
 diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
-index 4b659a2..b0d3e9d 100644
+index 4b659a28326..b0d3e9dfe93 100644
 --- a/src/imagination/pco/pco_trans_nir.c
 +++ b/src/imagination/pco/pco_trans_nir.c
 @@ -2651,6 +2651,22 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)

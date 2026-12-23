@@ -30,13 +30,13 @@ It is a bring-up build, and these settings are deliberate:
   line (`cappu-spike.config`);
 - no verified boot, no A/B, no super partition (`BoardConfig.mk`);
 - no kernel in the tree (`TARGET_NO_KERNEL`): the kernel is `github.com/t-chamb/linux`
-  (the tablet runs `cappu-rc7-next`, `7.4.0-rc7-00125-gb7de9ee683d6`), and the boot image is
-  packed outside the tree.
+  (the tablet runs `cappu-rc7-next` as `7.4.0-rc7-00130-g86cba18691a4`; its top five commits
+  are from 2026-12-22, "Interface speed" below), and the boot image is packed outside the tree.
 
 Rendering is on the GPU by default: OpenGL ES through zink on Mesa's PowerVR Vulkan driver.
-Mesa is `github.com/t-chamb/mesa`, branch `cappu-26.3` (Mesa 26.3.1 plus 16 commits, head
-32b5d1f). The vendor volume on the tablet has carried libraries built from that head since
-2026-12-21, and the system reports "OpenGL ES 3.1 Mesa 26.3.1 (git-32b5d1f0c8)".
+Mesa is `github.com/t-chamb/mesa`, branch `cappu-26.3` (Mesa 26.3.1 plus 21 commits, head
+7321c1a). The vendor volume on the tablet has carried libraries built from that head since
+2026-12-22, and the system reports "OpenGL ES 3.1 Mesa 26.3.1 (git-7321c1a71a)".
 `persist.vendor.cappu.gfx=sw` and a restart switch to ANGLE on SwiftShader, at about half
 the speed ("Properties and switches" below).
 
@@ -53,7 +53,7 @@ The parts of the device tree that are the tablet's own:
 | `mt21c/` | `libmt21c`, the CPU converter from MediaTek's MT21C frame format (its own `README.md`) |
 | `audio/` | the audio policy and `cappu-audio-setup.sh`, the mixer setup of the sound card |
 | `camera/` | `camera_hal.yaml` for libcamera's Android HAL, the media profiles |
-| `overlay-*/` | Ethernet kept off the gadget's `usb0`, the automatic brightness curve, automatic rotation on by default, the notification light, LineageOS's light capabilities |
+| `overlay-*/` | Ethernet kept off the gadget's `usb0`, the automatic brightness curve, automatic rotation on by default, the notification light, LineageOS's light capabilities, no wallpaper zoom, smaller task snapshots, Wi-Fi verbose logging only when chosen in Developer options |
 | `mesa-prebuilt/`, `firmware/` | module definitions for the Mesa libraries and the VPU firmware, which this repository does not carry |
 | `sepolicy/` | the policy for the tablet's own services and devices |
 
@@ -75,6 +75,51 @@ that has the details:
 | USB host | opt-in with `persist.vendor.cappu.usbhost=1` | "The rest of the hardware" |
 | Sleep | Android suspends by itself when `persist.vendor.cappu.sleep` is 1; deep sleep through the SPM on `cappu-rc7-next` | "Deep sleep" |
 
+### Interface speed
+
+Until 2026-12-22 every frame of the app drawer, the notification shade and recents was
+composed on the GPU, and those animations ran at 14 to 18 frames per second. The changes of
+that day:
+
+| Where | Change | What it was for |
+|---|---|---|
+| kernel | drm/mediatek: lower the minimum framebuffer size to 1x1 on the MT8173 | the driver refused every buffer under 64 pixels wide or high, among them the status bar (1536x56) and the caption handle (200x56). drm_hwcomposer composes one contiguous range of layers on the GPU, so with the status bar there and the scaled wallpaper below it, every layer in between went to the GPU as well |
+| kernel | drm/mediatek: ovl: premultiplied blending on the MT8173 | the overlay blended Android's premultiplied layers as coverage, applying alpha twice: glyph edges, shadows and scrims on overlay planes came out too dark |
+| kernel | drm/mediatek: ovl: use the top byte of the plane alpha | a layer fading at 50 % got a constant alpha of 0 and vanished |
+| kernel | cgroup/v1: let CAP_SYS_NICE move tasks between cgroups | system_server could not move apps between the cpu, cpuset and blkio groups ("AddTidToCgroup failed"), so the launcher and System UI stayed out of top-app and its CPU floor |
+| kernel | arm64: configs: cappu: writeback throttling, blkio priority class | a burst of writes cannot take every request of the eMMC's single queue from the reads an app waits for; init.rc's `blkio.prio.class` writes work |
+| drm_hwcomposer | the cursor plane as a fourth overlay plane (`ro.vendor.hwc.drm.cursor_plane_as_overlay`) | mediatek-drm offers the overlay's fourth layer as a cursor plane, which drm_hwcomposer kept for a cursor |
+| device tree | `vendor.hwc.drm.scale_with_gpu=1` | the OVL has no scaler, so mediatek-drm refuses a scaled layer (-ERANGE), and drm_hwcomposer then composed the whole frame on the GPU. The wallpaper is scaled (a 1920x1920 crop at 1536x2048); now it alone goes to SurfaceFlinger's client target |
+| device tree | `config_wallpaperMaxScale` 1 | the wallpaper zoomed while the shade, the drawer or recents opened, so that client target changed at every frame of those animations, about 20 ms of GPU each; without the zoom it is reused |
+| device tree | `config_highResTaskSnapshotScale` 0.6, `config_lowResTaskSnapshotScale` 0.3 | SurfaceFlinger takes the recents thumbnails on the GPU during the home and recents transitions, and a full-size one costs about a frame's composition |
+| device tree | `debug.sf.use_phase_offsets_as_durations`, `debug.sf.late.sf.duration` 10.5 ms, `debug.sf.late.app.duration` 21.8 ms | with the legacy phase offsets SurfaceFlinger woke 1.1 ms after each vblank and held its latch for 15.2 ms; an app frame finishing just after that waited a refresh, which gave fast flings in Settings a 2-1-1 cadence (about 45 fps; the slower swipes of the table below were not affected) |
+| device tree | background apps on the A53s (`/dev/cpuset/background` and `restricted` 0-1,4-5) | init.rc gives every cpuset all six cores and leaves the split to the device; the app in front runs on the two A72s |
+| device tree | ART heap sizes for 4 GB (`phone-xhdpi-4096-dalvik-heap.mk`) | the 2 GB presets keep only 512 KB free after a collection, so an app collected about twice as often, on the cores its UI and render threads use |
+| Mesa | 0017 to 0021 | submissions chained by default, load op shaders kept, the texture sample fix from Mesa's main branch, shorter sample vectors ([NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt)) |
+
+The kernel commits are the top five of `cappu-rc7-next` (d6d4b362499f). The tablet reports
+g86cba18691a4: the same tree, built before the message of the last commit was reworded. The
+device tree's lines carry the reasons and the measurements as comments
+(`graphics-common.mk`, `full.mk`, `init.cappu.rc`, `overlay-frameworks/`).
+
+Frames per second while the animation runs, medians of three rounds of
+[tools/los24-uibench.sh](../tools/los24-uibench.sh):
+
+| Animation | Before | Kernel, composer and device tree | And Mesa 0017 to 0021 |
+|---|---|---|---|
+| Settings list scroll | 62.1 | 62.1 | 61.2 |
+| app drawer, open and close | 17.8 | 37.0 | 37.5 |
+| notification shade, pull and close | 13.9 | 35.7 | 38.7 |
+| recents, open and close | 17.3 | 28.2 | 28.0 |
+
+Recents run on its own, five rounds, gave 37.7 with the middle column's state, and 27.9
+with the last column's after a one-hour soak had left 16 tasks in it; whether the
+difference is the content of recents or Mesa 0017 to 0021 was not settled (run in the
+full bench, the same way both times, the two give 28.2 and 28.0). Cold starts did not
+change. What limits the three animations now is the GPU's
+fragment rate: each drawer frame is one fragment job of about 19 ms for the whole window,
+and with the big cores held at 2.1 GHz the rates stay the same (Known issues).
+
 ## Building
 
 ### The tree and the device tree
@@ -95,7 +140,7 @@ short:
 | `external-v4l2_codec2/` | `external/v4l2_codec2` | 6685af1c6546 | `git am` | 23 patches: the MT8173 decoder and encoders as Codec2 components |
 | `hardware-libcamera.diff` | `hardware/libcamera` | 7ae183f58d7c (v0.8.0-63) | `git apply` | libcamera is not a project of the tree: upstream libcamera is cloned to `hardware/libcamera`, then this diff of 44 commits (`hardware-libcamera.commits` lists them) |
 | `external-minigbm.diff` | `external/minigbm` | ce79bbee67b3 | `git apply` | DRM master given up after the open, buffers for the encoders and the camera, a colour info query that fails for an unregistered handle |
-| `external-drm_hwcomposer.diff` | `external/drm_hwcomposer` | 87daba89b05f | `git apply` | the backlight's scale from `ro.vendor.hwc.drm.backlight_scale`, 1 as the lowest brightness |
+| `external-drm_hwcomposer.diff` | `external/drm_hwcomposer` | 87daba89b05f | `git apply` | the backlight's scale from `ro.vendor.hwc.drm.backlight_scale`, 1 as the lowest brightness; the cursor plane as a fourth overlay plane (`ro.vendor.hwc.drm.cursor_plane_as_overlay`), with unit tests |
 | `hardware-lineage-interfaces.diff` | `hardware/lineage/interfaces` | 4f6225db0d3c | `git apply` | the camera provider ignores SIGPIPE; the light HAL sets the brightness before the timer trigger |
 | `external-libyaml.diff` | `external/libyaml` | 318d5470782b | `git apply` | visible to `hardware/libcamera` |
 | `system-vold-fsck-timeout.diff` | `system/vold` | 11d8982f824d | `git apply` | 300 s for the check of an untrusted volume, 45 s in AOSP |
@@ -111,7 +156,7 @@ Six binaries. The build fails without them, because they are the sources of modu
 `mesa-prebuilt/Android.bp` and `firmware/Android.bp`.
 
 Mesa: build `github.com/t-chamb/mesa`, branch `cappu-26.3`, or Mesa 26.3.1 (fec8830) with
-the same sixteen commits from [../android/mesa-26.3-cappu/](../android/mesa-26.3-cappu/),
+the same twenty-one commits from [../android/mesa-26.3-cappu/](../android/mesa-26.3-cappu/),
 as [../android/mesa-26.3-BUILD-NOTES.txt](../android/mesa-26.3-BUILD-NOTES.txt) says: host
 tools first (its step 1), then the cross build with `android/mesa-android-aarch64.cross`
 for API level 37 (step 2). The tree's own `external/mesa3d` is generated for gfxstream only.
@@ -124,8 +169,8 @@ Four of the results go into `device/xiaomi/cappu_ml/mesa-prebuilt/lib64/` under 
 | `libEGL.so` | `libEGL_mesa.so` |
 | `libGLESv2.so` | `libGLESv2_mesa.so` |
 
-Since 2026-12-21 the libraries on the tablet are built from all sixteen commits (item 6 of
-the build notes). `android/mesa-BUILD-NOTES.txt` and `android/mesa-pvr-android.patch` are
+Since 2026-12-22 the libraries on the tablet are built from all twenty-one commits (item 6
+of the build notes). `android/mesa-BUILD-NOTES.txt` and `android/mesa-pvr-android.patch` are
 the earlier 26.1.6, kept for the record.
 
 VPU firmware: `vpu_d.bin` and `vpu_p.bin` from `mediatek/mt8173/` of linux-firmware
@@ -318,7 +363,10 @@ looks wrong. The `mesa.*` properties are set at every start; only the GPU stack 
 | `mesa.loader.driver.override` | zink | `init.cappu.rc` (`early-boot`) | GLES through zink; there is no Gallium driver for the PowerVR |
 | `mesa.pvr.i.want.a.broken.vulkan.driver` | 1 | `init.cappu.rc` (`early-boot`) | without it the driver reports no device on the GX6250, and SurfaceFlinger aborts |
 | `mesa.zink.debug` | rp | `init.cappu.rc` (`early-boot`) | zink's render-pass tracking; without it a window is drawn in two passes per frame |
-| `mesa.pvr.async.submit` | 1 | `init.cappu.rc` (`early-boot`); Mesa patch 0001 | `vkQueueSubmit` does not wait for the previous submission |
+| `mesa.pvr.async.submit` | 1 | `init.cappu.rc` (`early-boot`); Mesa patches 0001 and 0017 | `vkQueueSubmit` does not wait for the previous submission. The default since 0017, so setting it changes nothing; 0 turns it off |
+| `vendor.hwc.drm.scale_with_gpu` | 1 | `graphics-common.mk`, read by drm_hwcomposer when it starts | layers that need scaling go to SurfaceFlinger's client target, the others to planes; without it one scaled layer (the wallpaper) sends the whole frame to the GPU |
+| `debug.sf.use_phase_offsets_as_durations`, `debug.sf.late.sf.duration`, `debug.sf.late.app.duration` | 1, 10500000, 21800000 | `graphics-common.mk` | SurfaceFlinger's frame timing as work durations ("Interface speed"); `service call SurfaceFlinger 1047 i64 SF i64 EARLY_SF i64 APP` changes them at run time |
+| `ro.vendor.hwc.drm.cursor_plane_as_overlay` | 1 | `graphics-common.mk`, read by the patched drm_hwcomposer | the OVL's fourth layer, which mediatek-drm offers as a cursor plane, is used as a fourth overlay plane, the topmost. Without it, frames with four layers (wallpaper, launcher, status bar, shade) composed one of them on the GPU |
 | `mesa.pvr.debug.renderpass` | not set | Mesa patch 0001 | one log line per render pass with its area, attachments and load and store ops |
 | `ro.vendor.v4l2_codec2.mt21c.output_format` | nv12 or yv12 | `init.cappu.rc`, by stack; patched v4l2_codec2 (0022) | the layout the hardware decoders deliver: NV12 for the GPU, YV12 for SwiftShader |
 | `vendor.v4l2_codec2.mt21c.cached_capture` | not set (`ro.` value `all`) | patched v4l2_codec2 (0001), `full.mk` | run-time override, `auto`, `all` or `none`: which codecs get cached capture buffers |
@@ -431,6 +479,11 @@ Untested:
 
 Known limits:
 
+- Animations that redraw the whole window run at 28 to 39 frames per second (the app
+  drawer, the notification shade, recents); scrolling a list runs at 60. The limit is the
+  GPU's fragment rate: a 1536x2048 pass that only clears takes 4.6 ms, one with a textured
+  full-screen layer 9.1 ms, each blended full-screen layer adds about 3.5 ms, and a drawer
+  frame is about 19 ms ([NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt), "Open").
 - Cameras are slow: the software ISP debayers on the CPU. Preview about 15 frames per
   second in a dim room, recording 13 to 15 with the hardware H.264 encoder. The ISP hardware
   is not used, the rear camera has no autofocus (no driver for its focus motor), and CTS's

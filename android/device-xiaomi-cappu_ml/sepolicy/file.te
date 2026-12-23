@@ -26,3 +26,8 @@ type cappu_vcodec_device, dev_type;
 type cappu_mdp_device, dev_type;
 # /vendor/firmware: the VPU firmware, read by the kernel's firmware loader
 type vendor_cappu_firmware_file, vendor_file_type, file_type;
+# /dev/cappu-usbhost, the USB host setting that init.cappu.rc writes for the charge guard
+# of the boot helper, and /dev/cappu-usbhost.ufp, the guard's answer (kernel.te, init.te).
+# Plain files in /dev: with the generic label (device) the guard, in the kernel domain,
+# could not be allowed to read them (core domains may not use unlabelled /dev files).
+type cappu_usbhost_device, dev_type;

@@ -1,0 +1,105 @@
+A CPU floor for the Ubuntu session (uclamp)
+==========================================
+
+files/tuning.list installs the two files here (build-rootfs.sh into a new image,
+apply-tuning.sh onto the tablet) and enables the user unit, since 2026-12-22.
+
+The measurement that decided it, with mesa-cappu cappu21 and es2gears full screen in the
+GNOME (ubuntu) session: in a 3 s trace of 181 refreshes, GNOME Shell composited 171 and
+169 frames in two runs without the floor and 181 with it set by hand (step 2 below);
+es2gears showed 59.0 to 60.0 fps without and 59.6 to 59.9 with. Phosh composited every
+refresh without it already (phoc is not covered anyway, see below).
+
+What it is
+----------
+LineageOS 24 writes cpu.uclamp.min 65 to the foreground app's cgroup (top-app,
+device/xiaomi/cappu_ml/init.cappu.rc). Without it the scheduler ran UI and render threads
+on the A53s half of the time and let both clusters drop to 0.5 GHz between frames;
+with it the time from vsync to a finished frame went from 23-25 ms to about 12 ms
+(docs/bring-up-log.md). 65 % of 1024 is 666, more than an A53's capacity (598), so a
+task with that floor is placed on an A72 when one is free, and schedutil keeps the clock
+up while it runs. Ubuntu has nothing like it; systemd has no unit setting for uclamp.
+
+  user@1000.service.d-cappu-uclamp.conf
+      -> /etc/systemd/system/user@1000.service.d/cappu-uclamp.conf
+      As root, after the user's manager has started: 65 on user.slice,
+      user.slice/user-1000.slice and user.slice/user-1000.slice/user@1000.service.
+  cappu-uclamp.service
+      -> /etc/systemd/user/cappu-uclamp.service, then
+         systemctl --global enable cappu-uclamp.service
+      As the user, in every session: 65 on .../user@1000.service/session.slice and
+      .../user@1000.service/app.slice.
+
+Why both halves: a cgroup's floor counts only up to the effective floor of its parent,
+and a new cgroup asks for 0 (kernel/sched/core.c, cpu_util_update_eff()). Tasks take the
+value of the nearest cgroup that has the cpu controller enabled: session.slice and
+app.slice have it, because systemd's own session.slice and app.slice set CPUWeight=100,
+and the units inside them set no CPU property, so the controller is not enabled further
+down and their tasks fall under the slice.
+
+What it does not cover: phoc. GDM runs the session program (phosh-session, which execs
+phoc) in the login session's scope, user.slice/user-1000.slice/session-N.scope, not in
+the user's manager. That scope asks for 0, so phoc keeps no floor; the scope is made
+after user@1000.service has started, so the system half cannot reach it either. Phosh
+itself (mobi.phosh.Shell.service), GNOME Shell (org.gnome.Shell@ubuntu.service) and the
+applications are covered. A floor for phoc would be a per-task one (sched_setattr, as
+uclampset does), which phoc's children inherit; test it with step 3 below first.
+
+Testing it again by hand (as root over ssh), with the files removed
+--------------------------------------------------------------------
+How the measurement above was made; to repeat it, take the installed floor away first
+(see "Installed" at the end) and log in again.
+1. The layout. Each line must hold "cpu":
+     cat /sys/fs/cgroup/cgroup.subtree_control
+     cat /sys/fs/cgroup/user.slice/cgroup.subtree_control
+     cat /sys/fs/cgroup/user.slice/user-1000.slice/cgroup.subtree_control
+     cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cgroup.subtree_control
+   and these two should NOT hold "cpu" (if they do, the units below have cgroups of
+   their own with a floor of 0, and the slice's value does not reach their tasks):
+     cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/session.slice/cgroup.subtree_control
+     cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/cgroup.subtree_control
+   Where the processes are:
+     for p in phoc phosh gnome-shell nautilus; do pgrep -x $p >/dev/null && echo $p $(cat /proc/$(pgrep -xo $p)/cgroup); done
+
+2. The cgroup floor by hand (gone at the next login; step 5 undoes it at once):
+     G=/sys/fs/cgroup/user.slice
+     for c in $G $G/user-1000.slice $G/user-1000.slice/user@1000.service \
+              $G/user-1000.slice/user@1000.service/session.slice \
+              $G/user-1000.slice/user@1000.service/app.slice; do echo 65 > $c/cpu.uclamp.min; done
+   Check that it arrived: "effective uclamp.min" in /proc/PID/sched should read 666 for
+   Phosh and an application, and 0 for phoc:
+     grep uclamp /proc/$(pgrep -xo phosh)/sched
+
+3. phoc on its own, per task, all threads (also gone when phoc restarts):
+     uclampset -a -m 666 -p $(pgrep -xo phoc)
+   (uclampset takes the scheduler's own scale, 0 to 1024, where cpu.uclamp.min takes a
+   percentage; -a includes the threads phoc and Mesa have already started.)
+
+4. Measure each state against the same run without it, on the same kernel and Mesa:
+     bench/gears.sh 20                       (in the session, frames per second)
+     bench/trace-session.sh OUTDIR           (as root; GPU jobs and vblanks, jobstat.py)
+   and a GNOME session the same way (busctl ... SetSession s ubuntu; systemctl restart
+   gdm3), where the CPU side is the likelier limit (42-51 fps with a 10.7 ms GPU frame).
+   Add sched:sched_switch and power:cpu_frequency to the trace to see which cluster and
+   clock the shell's and the client's threads got. Note the temperatures as well: under
+   long loads the thermal governor holds the A72s near 1 GHz.
+
+5. Undo by hand: the same loop as in step 2 with 0 in place of 65, and
+     uclampset -a -m -1 -p $(pgrep -xo phoc)       (-1: back to the default)
+
+Installed
+---------
+files/tuning.list does what these lines do by hand:
+     install -D -m 644 user@1000.service.d-cappu-uclamp.conf /etc/systemd/system/user@1000.service.d/cappu-uclamp.conf
+     install -D -m 644 cappu-uclamp.service /etc/systemd/user/cappu-uclamp.service
+     systemctl daemon-reload
+     systemctl --global enable cappu-uclamp.service
+   and it takes effect at the next login (or: systemctl stop gdm3 user@1000.service;
+   systemctl start gdm3). Check with step 1 and the /proc/PID/sched line of step 2.
+   Remove: systemctl --global disable cappu-uclamp.service, delete both files,
+   systemctl daemon-reload, log in again (and take its three lines out of the tuning
+   list, or apply-tuning.sh puts them back).
+
+Costs to watch: more time on the A72s at higher clocks, so more power and heat, and the
+floor applies to everything the session and the applications run, background work they
+start included.

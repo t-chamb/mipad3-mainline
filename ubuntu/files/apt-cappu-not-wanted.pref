@@ -1,0 +1,20 @@
+# Mi Pad 3 (cappu), Ubuntu: packages this tablet has no use for, installed as
+# /etc/apt/preferences.d/cappu-not-wanted.pref. A priority below zero keeps apt from
+# installing a package (apt_preferences(5)): not with the image, and not later, when a new
+# version of another package recommends one of them.
+#
+# None of them is a dependency of anything the image installs. They came in only as
+# recommended packages (of network-manager, geoclue-2.0, gnome-shell, gnome-control-center,
+# libcellbroadcast-0.0-0, update-notifier), and each one ran as a daemon or on a timer:
+#   modemmanager         a resident system daemon; the tablet has Wi-Fi and no modem
+#   cellbroadcastd       a resident daemon in every user session, a ModemManager client
+#   fwupd, fwupd-signed  an hourly timer (fwupd-refresh) that starts the fwupd daemon and
+#                        its device scan; LK boots this tablet, and fwupd can update
+#                        nothing on it
+#   switcheroo-control   a resident daemon for laptops with two GPUs
+#   whoopsie, apport     Ubuntu's crash reporting (whoopsie was enabled, apport is not
+#                        installed); systemd-coredump keeps crashes on the tablet instead
+# To install one of them after all, take it out of this list first.
+Package: modemmanager cellbroadcastd fwupd fwupd-signed switcheroo-control whoopsie apport
+Pin: release *
+Pin-Priority: -1

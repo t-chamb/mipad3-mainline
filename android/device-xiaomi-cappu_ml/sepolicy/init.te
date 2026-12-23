@@ -1,0 +1,4 @@
+# init.cappu.rc writes the USB host setting to /dev/cappu-usbhost (created with its label
+# from file_contexts) and waits for the boot helper's answer, /dev/cappu-usbhost.ufp,
+# before a shutdown or restart (file.te, kernel.te)
+allow init cappu_usbhost_device:file { create getattr open write };

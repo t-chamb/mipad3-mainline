@@ -19,6 +19,27 @@
     -->
     <bool name="config_intrusiveNotificationLed">true</bool>
 
+    <!--
+      No wallpaper zoom. With the default maximum of 1.10 the wallpaper zooms out while
+      the shade, the app drawer or recents opens, so its layer changes every frame of
+      those animations. The composer sends the scaled wallpaper to SurfaceFlinger's
+      client target (vendor.hwc.drm.scale_with_gpu in graphics-common.mk), and a changed
+      layer there means another full-screen GPU pass, about 20 ms on the GX6250. With
+      the maximum equal to the minimum (1) the zoom does nothing and the client target
+      is reused.
+    -->
+    <item name="config_wallpaperMaxScale" format="float" type="dimen">1</item>
+
+    <!--
+      Task snapshots (recents thumbnails, snapshot starting windows) at 0.6 of the
+      screen instead of all of it: SurfaceFlinger takes them on the GPU during the
+      home and recents transitions, and a full 1536x2048 capture costs about as much as
+      composing a frame. The reduced ones stay below that (TaskSnapshotController wants
+      low < high <= 1). The 32-bit format is kept: 16-bit bands gradients.
+    -->
+    <item name="config_highResTaskSnapshotScale" format="float" type="dimen">0.6</item>
+    <item name="config_lowResTaskSnapshotScale" format="float" type="dimen">0.3</item>
+
     <integer-array name="config_autoBrightnessLevels">
         <item>10</item>
         <item>200</item>

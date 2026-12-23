@@ -106,7 +106,12 @@ compositor waiting for ever" and "Mesa 26.3.1".
 | `hangwatch.sh` | Tablet. Keeps that trace running and, when the compositor stops answering three checks in a row, saves what is needed to find the fence everybody waits for (through `stallcap.sh`). |
 | `stallcap.sh` | Tablet. `begin` saves the kernel side of a stall (thread stacks, interrupts, GPU and display state) without stopping the trace; `end` stops the trace and saves it with the logs. |
 | `hwr-watch.sh` | Tablet. Watches the GPU firmware's hardware-recovery counter and notes which process the faulting job belonged to. |
-| `soak-monitor.sh` | Host side of a soak: asks the tablet every 2 minutes about restarts, captures, GPU recoveries, the overlay watch, the load script and the battery, and stops at the first event or after HOURS. `soak-monitor.sh DIR_ON_TABLET HOURS`. |
+| `soak-monitor.sh` | Host side of a soak: asks the tablet every 2 minutes about restarts, captures, GPU recoveries, the overlay watch, the load script and the battery, and stops at the first event or after HOURS. `soak-monitor.sh LABEL HOURS`, for a soak that writes to `/data/local/tmp/LABEL`. |
+| `los24-soak-start.sh` | Starts a soak on LineageOS 24 over root adb: `android-ui-stress.sh` with `hwr-watch.sh`, `ovl-watch.sh` and `hangwatch.sh`, all detached on the tablet, logs in `/data/local/tmp/LABEL`. Saves the stay-awake setting and the kernel trace state first. `los24-soak-start.sh LABEL HOURS`, then `soak-monitor.sh LABEL HOURS` on the host. |
+| `los24-soak-stop.sh` | Stops that soak and reports on it (rounds, GPU recoveries, captures, crashes and ANRs, kernel warnings, battery), copies the logs to `$OUT/LABEL-logs/` and puts back what the start script saved. |
+| `los24-verify.sh` | After a new boot or vendor image: kernel, the GLES and Vulkan driver builds, cgroup and composer errors, crashes, SELinux denials. `WANT_KERNEL`, `WANT_GLES` and `WANT_VK` are printed beside what the tablet reports. |
+| `los24-uibench.sh` | The same interface scenarios before and after a change, ROUNDS times each: Settings list scroll, app drawer, notification shade, recents, with SurfaceFlinger's timestats and the app's frame statistics per scenario; then cold starts of three apps. Touches only runtime state, except the stay-awake setting, which it puts back. `los24-uibench.sh LABEL [ROUNDS]`; `SCEN` picks scenarios, `COLD=0` skips the cold starts. |
+| `los24-uibench-summary.py` | The medians of `los24-uibench.sh` runs side by side: frame rate while animating, share of single-refresh intervals, GPU-composed frames, the app's janky share and percentiles, cold-start times. `los24-uibench-summary.py DIR [DIR...]`. |
 
 ## USB link, network block devices and the gadget
 

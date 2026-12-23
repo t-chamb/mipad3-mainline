@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Verbose logging as the user sets it (Developer options, "Enable Wi-Fi verbose
+      logging"). The Wi-Fi module's default, 1, turns it on in every userdebug build, and
+      then Wi-Fi wrote a third of the main log (about 340 of 940 lines a minute:
+      WifiThroughputPredictor, WifiScoreCard, WifiClientModeImpl, WifiDataStall), all
+      through system_server and logd.
+    -->
+    <integer translatable="false" name="config_wifiVerboseLoggingAlwaysOnLevel">0</integer>
+</resources>

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Tue, 22 Dec 2026 18:27:54 -0600
+Subject: [PATCH 21/21] pco: shrink vecs with collated sources
+
+pco_shrink_vecs() skipped every vec with a collated (multi-channel)
+source. Texture samples build their data vector with 16 channels and
+pad the unused ones with undef, and the coordinates of a 2D sample are
+usually collated into it, so the data vector of most samples kept all
+16 channels. The register allocator then reserved 16 temporaries for
+it and filled the padding channels with moves.
+
+Keep the shortest run of leading sources that covers the used
+channels. A collated source references a whole vector (see
+try_collate_vec()), so it is kept or dropped as a whole, and a shrunk
+vec may keep a few channels more than are used. For vecs of scalars
+this is the same as before.
+
+A shrunk vec can still have fewer sources than channels.
+pco_opt_comp_only_vecs(), which runs after it, skips such vecs since the
+previous commit.
+
+On GX6250, the fragment shader of a full-screen textured quad goes
+from 18 to 8 temporaries and from 57 to 43 instruction groups, and the
+draw from 11.4 ms to 9.1 ms.
+---
+ src/imagination/pco/pco_opt.c | 32 ++++++++++++++++----------------
+ 1 file changed, 16 insertions(+), 16 deletions(-)
+
+diff --git a/src/imagination/pco/pco_opt.c b/src/imagination/pco/pco_opt.c
+index ad0dff18d58..18e3817e928 100644
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -679,16 +679,6 @@ bool pco_dce(pco_shader *shader)
+    return progress;
+ }
+ 
+-static inline bool only_uncollated_elems(pco_instr *vec)
+-{
+-   pco_foreach_instr_src (psrc, vec) {
+-      if (pco_ref_get_chans(*psrc) > 1)
+-         return false;
+-   }
+-
+-   return true;
+-}
+-
+ /**
+  * \brief Shrinks vectors with unused components.
+  *
+@@ -704,10 +694,6 @@ bool pco_shrink_vecs(pco_shader *shader)
+          if (vec->op != PCO_OP_VEC)
+             continue;
+ 
+-         /* Can't shrink if has collated elems. */
+-         if (!only_uncollated_elems(vec))
+-            continue;
+-
+          pco_ref *pdest = &vec->dest[0];
+          unsigned chans_used = 0;
+          unsigned chans = pco_ref_get_chans(*pdest);
+@@ -740,9 +726,23 @@ bool pco_shrink_vecs(pco_shader *shader)
+          if (chans_used == chans)
+             continue;
+ 
++         /* Keep the shortest run of leading sources that covers the used
++          * channels. A collated (multi-channel) source references a whole
++          * vector, so it is kept or dropped as a whole.
++          */
++         unsigned num_srcs = 0;
++         unsigned new_chans = 0;
++         while (new_chans < chans_used) {
++            assert(num_srcs < vec->num_srcs);
++            new_chans += pco_ref_get_chans(vec->src[num_srcs++]);
++         }
++
++         if (new_chans == chans)
++            continue;
++
+          /* Update the vec. */
+-         vec->num_srcs = chans_used;
+-         *pdest = pco_ref_chans(*pdest, chans_used);
++         vec->num_srcs = num_srcs;
++         *pdest = pco_ref_chans(*pdest, new_chans);
+ 
+          progress = true;
+       }

@@ -1,0 +1,8 @@
+// Settings of the Wi-Fi module for the Mi Pad 3, see res/values/config.xml.
+runtime_resource_overlay {
+    name: "CappuWifiOverlay",
+    resource_dirs: ["res"],
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    vendor: true,
+}

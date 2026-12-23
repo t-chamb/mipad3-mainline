@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 00:10:55 -0600
-Subject: [PATCH 13/16] pco: only feed back to the ISP from shaders that
+Subject: [PATCH 13/21] pco: only feed back to the ISP from shaders that
  discard
 
 Every fragment shader fed is_helper_invocation back to the ISP as its
@@ -22,7 +22,7 @@ each of them is a demote.
  1 file changed, 13 insertions(+), 2 deletions(-)
 
 diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
-index d7ff5c9..ebe827b 100644
+index d7ff5c9289a..ebe827b156e 100644
 --- a/src/imagination/pco/pco_nir_pvfio.c
 +++ b/src/imagination/pco/pco_nir_pvfio.c
 @@ -35,6 +35,8 @@ struct pfo_state {

@@ -1,0 +1,52 @@
+# The tuning of the Ubuntu image, in one list for both places it is applied:
+# build-rootfs.sh installs it into the image, apply-tuning.sh into a running system, so
+# that both end up the same. Each file's own header says why it is there.
+#   file SOURCE DESTINATION   SOURCE is in files/; installed with mode 644, directories
+#                             made as needed
+#   mask-user UNIT            systemctl --global mask UNIT: for every user
+#   enable-user UNIT          systemctl --global enable UNIT: for every user
+# Not in this list, because they are packages: the APT pin below keeps out what a
+# Wi-Fi-only tablet does not use, and build-rootfs.sh / apply-tuning.sh install the VPU
+# firmware, v4l-utils, the patched gstreamer1.0-plugins-good and the patched phoc
+# themselves.
+
+# 1. crash policy, swap, the boot console
+file sysctl-cappu.conf          /etc/sysctl.d/60-cappu.conf
+file systemd-system-cappu.conf  /etc/systemd/system.conf.d/cappu.conf
+file zram-generator.conf        /etc/systemd/zram-generator.conf
+
+# 2. what a Wi-Fi-only tablet does not use, and the daily apt jobs in the background
+file apt-cappu-not-wanted.pref  /etc/apt/preferences.d/cappu-not-wanted.pref
+file systemd-background.conf    /etc/systemd/system/apt-daily.service.d/cappu-background.conf
+file systemd-background.conf    /etc/systemd/system/apt-daily-upgrade.service.d/cappu-background.conf
+file systemd-background.conf    /etc/systemd/system/apt-news.service.d/cappu-background.conf
+file systemd-background.conf    /etc/systemd/system/esm-cache.service.d/cappu-background.conf
+file ibus-not-in-phosh.conf     /etc/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/cappu.conf
+# GNOME's settings daemon helpers that Phosh's session starts: no smartcard reader, no
+# modem, no printing system (CUPS is not installed), no usbguard
+mask-user org.gnome.SettingsDaemon.Smartcard.service
+mask-user org.gnome.SettingsDaemon.Wwan.service
+mask-user org.gnome.SettingsDaemon.PrintNotifications.service
+mask-user org.gnome.SettingsDaemon.UsbProtection.service
+# autostart programs that the Phosh session does not use: evolution-data-server's
+# reminders (no calendar application is installed) and Lomiri's network indicator.
+# Hidden in /etc/xdg/xdg-phosh, which comes first in the Phosh session only (each file's
+# header says why a mask of the generated unit would not do). The session finds that
+# directory through DESKTOP_SESSION=phosh, which GDM sets and the phosh.service drop-in
+# sets for the session started without GDM.
+file xdg-phosh-autostart/org.gnome.Evolution-alarm-notify.desktop /etc/xdg/xdg-phosh/autostart/org.gnome.Evolution-alarm-notify.desktop
+file xdg-phosh-autostart/lomiri-indicator-network.desktop /etc/xdg/xdg-phosh/autostart/lomiri-indicator-network.desktop
+file phosh-service-cappu.conf   /etc/systemd/system/phosh.service.d/cappu.conf
+
+# 3. LVM: autoactivate only Ubuntu's own volume
+file lvmlocal.conf              /etc/lvm/lvmlocal.conf
+
+# 4. video: keep the patched GStreamer plugins over Ubuntu's updates
+file apt-cappu-gst-good.pref    /etc/apt/preferences.d/cappu-gst-good.pref
+
+# 5. a CPU floor (cpu.uclamp.min 65) for the session's shells and the applications, as
+# LineageOS 24 gives its foreground app: their threads go to the A72s and the clocks
+# stay up between frames (uclamp/README: what it covers, and the measurement)
+file uclamp/user@1000.service.d-cappu-uclamp.conf /etc/systemd/system/user@1000.service.d/cappu-uclamp.conf
+file uclamp/cappu-uclamp.service /etc/systemd/user/cappu-uclamp.service
+enable-user cappu-uclamp.service

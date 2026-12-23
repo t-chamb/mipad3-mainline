@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 08:49:16 -0600
-Subject: [PATCH 01/16] pvr, zink, util: Android bring-up changes for the Mi
+Subject: [PATCH 01/21] pvr, zink, util: Android bring-up changes for the Mi
  Pad 3 (GX6250)
 
 The 26.1.6 patch merged onto 26.3.1:
@@ -37,7 +37,7 @@ The 26.1.6 patch merged onto 26.3.1:
  13 files changed, 547 insertions(+), 31 deletions(-)
 
 diff --git a/src/gallium/drivers/zink/zink_device_info.py b/src/gallium/drivers/zink/zink_device_info.py
-index e639b1e..f432d65 100644
+index e639b1ea556..f432d65621d 100644
 --- a/src/gallium/drivers/zink/zink_device_info.py
 +++ b/src/gallium/drivers/zink/zink_device_info.py
 @@ -791,7 +791,7 @@ zink_get_physical_device_info(struct zink_screen *screen)
@@ -50,7 +50,7 @@ index e639b1e..f432d65 100644
        %endif
           }
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 84af8b8..773b0aa 100644
+index 84af8b846c6..773b0aae328 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -66,6 +66,8 @@
@@ -191,7 +191,7 @@ index 84af8b8..773b0aa 100644
     resume = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT_KHR;
  
 diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
-index 89e8139..45a020c 100644
+index 89e8139512b..45a020c552e 100644
 --- a/src/imagination/vulkan/pvr_arch_device.c
 +++ b/src/imagination/vulkan/pvr_arch_device.c
 @@ -25,6 +25,7 @@
@@ -222,7 +222,7 @@ index 89e8139..45a020c 100644
     pvr_arch_border_color_table_finish(device);
     pvr_robustness_buffer_finish(device);
 diff --git a/src/imagination/vulkan/pvr_arch_queue.c b/src/imagination/vulkan/pvr_arch_queue.c
-index cb6203e..efc3694 100644
+index cb6203eade7..efc3694900e 100644
 --- a/src/imagination/vulkan/pvr_arch_queue.c
 +++ b/src/imagination/vulkan/pvr_arch_queue.c
 @@ -29,6 +29,7 @@
@@ -439,7 +439,7 @@ index cb6203e..efc3694 100644
        return result;
  
 diff --git a/src/imagination/vulkan/pvr_arch_spm.c b/src/imagination/vulkan/pvr_arch_spm.c
-index 73808e4..d5bf08b 100644
+index 73808e457e2..d5bf08b90f6 100644
 --- a/src/imagination/vulkan/pvr_arch_spm.c
 +++ b/src/imagination/vulkan/pvr_arch_spm.c
 @@ -592,7 +592,7 @@ VkResult pvr_arch_spm_init_eot_state(
@@ -461,7 +461,7 @@ index 73808e4..d5bf08b 100644
     if (result != VK_SUCCESS)
        return result;
 diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
-index 5b9e96d..d098966 100644
+index 5b9e96d94e2..d09896690e3 100644
 --- a/src/imagination/vulkan/pvr_device.h
 +++ b/src/imagination/vulkan/pvr_device.h
 @@ -53,6 +53,11 @@ struct pvr_compute_query_shader {
@@ -489,7 +489,7 @@ index 5b9e96d..d098966 100644
  
  struct pvr_device_memory {
 diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
-index 16cb03b..c247cf8 100644
+index 16cb03b6d6d..c247cf82885 100644
 --- a/src/imagination/vulkan/pvr_physical_device.c
 +++ b/src/imagination/vulkan/pvr_physical_device.c
 @@ -34,6 +34,7 @@
@@ -517,7 +517,7 @@ index 16cb03b..c247cf8 100644
  
  err_free_pipeline_cache:
 diff --git a/src/imagination/vulkan/pvr_rt_dataset.c b/src/imagination/vulkan/pvr_rt_dataset.c
-index 8f110ce..eaf7b49 100644
+index 8f110ce707b..eaf7b492383 100644
 --- a/src/imagination/vulkan/pvr_rt_dataset.c
 +++ b/src/imagination/vulkan/pvr_rt_dataset.c
 @@ -60,6 +60,110 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset)
@@ -632,7 +632,7 @@ index 8f110ce..eaf7b49 100644
  {
     struct pvr_device *device = rt_dataset->device;
 diff --git a/src/imagination/vulkan/pvr_rt_dataset.h b/src/imagination/vulkan/pvr_rt_dataset.h
-index c0e56aa..5995cc0 100644
+index c0e56aaf1bf..5995cc01a3c 100644
 --- a/src/imagination/vulkan/pvr_rt_dataset.h
 +++ b/src/imagination/vulkan/pvr_rt_dataset.h
 @@ -54,6 +54,12 @@ struct pvr_rt_dataset {
@@ -676,7 +676,7 @@ index c0e56aa..5995cc0 100644
        render_target->rt_dataset[valid_idx] = NULL;
        render_target->valid_mask &= ~BITFIELD_BIT(valid_idx);
 diff --git a/src/imagination/vulkan/pvr_spm.c b/src/imagination/vulkan/pvr_spm.c
-index 5e66a69..c224ee8 100644
+index 5e66a6923e8..c224ee85b2d 100644
 --- a/src/imagination/vulkan/pvr_spm.c
 +++ b/src/imagination/vulkan/pvr_spm.c
 @@ -184,7 +184,13 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
@@ -695,7 +695,7 @@ index 5e66a69..c224ee8 100644
     } else {
        VkResult result;
 diff --git a/src/imagination/vulkan/pvr_usc.c b/src/imagination/vulkan/pvr_usc.c
-index 7c86d01..f1f4d85 100644
+index 7c86d013906..f1f4d85e8f4 100644
 --- a/src/imagination/vulkan/pvr_usc.c
 +++ b/src/imagination/vulkan/pvr_usc.c
 @@ -27,6 +27,7 @@
@@ -847,7 +847,7 @@ index 7c86d01..f1f4d85 100644
   * Generate a transfer queue shader.
   *
 diff --git a/src/imagination/vulkan/pvr_usc.h b/src/imagination/vulkan/pvr_usc.h
-index 67b3ccd..139893f 100644
+index 67b3ccda361..139893f12a8 100644
 --- a/src/imagination/vulkan/pvr_usc.h
 +++ b/src/imagination/vulkan/pvr_usc.h
 @@ -43,6 +43,15 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
@@ -867,7 +867,7 @@ index 67b3ccd..139893f 100644
  struct pvr_tq_props {};
  
 diff --git a/src/util/os_misc.c b/src/util/os_misc.c
-index ea73839..fc6bbe2 100644
+index ea738396032..fc6bbe2c4c8 100644
 --- a/src/util/os_misc.c
 +++ b/src/util/os_misc.c
 @@ -179,8 +179,12 @@ static char *

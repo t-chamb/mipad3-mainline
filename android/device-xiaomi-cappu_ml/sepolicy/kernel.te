@@ -5,3 +5,22 @@ allow kernel vendor_cappu_firmware_file:dir search;
 allow kernel vendor_cappu_firmware_file:file r_file_perms;
 allow kernel vendor_cappu_firmware_file:system firmware_load;
 allow kernel vendor_file:dir search;
+
+# The charge guard of the boot helper (cappu-helper, process "cappu-charge") stays in the
+# kernel domain, which it had before Android's init started. On every pass (every 15 s,
+# and on each power supply event) it reads the USB host setting that init.cappu.rc writes
+# to /dev/cappu-usbhost, through init's root (/proc/1/root), and it answers a 0 with
+# /dev/cappu-usbhost.ufp. Following /proc/1/root takes search on init's /proc directory,
+# read on the link, and read on init itself (the kernel's ptrace read check for another
+# process's root). Both files have their own type (file.te); the answer, which the guard
+# creates, gets it by name. Unallowed, each pass logged up to five denials, and the
+# audit rate limit dropped others (audit_lost about 50000).
+allow kernel init:dir search;
+allow kernel init:lnk_file read;
+allow kernel init:file read;
+allow kernel device:dir { write add_name remove_name };
+type_transition kernel device:file cappu_usbhost_device "cappu-usbhost.ufp";
+allow kernel cappu_usbhost_device:file { create getattr open read write unlink };
+# It holds the wakelock "cappu-charging" while the charger has a good input.
+allow kernel sysfs_wake_lock:file rw_file_perms;
+allow kernel self:global_capability2_class_set block_suspend;

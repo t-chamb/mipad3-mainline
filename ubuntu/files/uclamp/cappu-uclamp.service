@@ -1,0 +1,33 @@
+# Mi Pad 3 (cappu), Ubuntu: the user half of a CPU floor for the user's session, a user
+# unit installed as /etc/systemd/user/cappu-uclamp.service and enabled for every user
+# ("enable-user" in files/tuning.list: systemctl --global enable cappu-uclamp.service).
+# The system half, which sets the same value on the cgroups above, is
+# user@1000.service.d-cappu-uclamp.conf.
+#
+# LineageOS 24 gives the foreground app's group cpu.uclamp.min 65 (init.cappu.rc): its
+# threads then run on the A72s and the clocks stay up between frames, which halved the
+# time from vsync to a finished frame there. This asks for the same floor on the two
+# slices of the user's systemd that hold the session and the applications:
+#   /sys/fs/cgroup/user.slice/user-UID.slice/user@UID.service/session.slice
+#       the shells: Phosh (mobi.phosh.Shell.service), GNOME Shell (org.gnome.Shell@.service)
+#   /sys/fs/cgroup/user.slice/user-UID.slice/user@UID.service/app.slice
+#       applications started from the shells, and D-Bus activated services
+# not on background.slice (indexers and the like), and not on the login session's scope
+# (user-UID.slice/session-N.scope), where phoc runs: see README.
+# Both slices have CPUWeight= set by systemd's own unit files, so the cpu controller is
+# enabled on them; the units inside them set no CPU property, so their tasks fall under
+# the slice's value. The user can write these two files: the user's manager made the
+# cgroups. Wants= starts the slices, so that their cgroups exist when this runs.
+[Unit]
+Description=CPU floor (cpu.uclamp.min) for the session and application slices
+ConditionUser=!@system
+Wants=session.slice app.slice
+After=session.slice app.slice
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for s in session app; do echo 65 > /sys/fs/cgroup/user.slice/user-%U.slice/user@%U.service/$${s}.slice/cpu.uclamp.min; done'
+
+[Install]
+WantedBy=default.target

@@ -1,6 +1,7 @@
 # Ubuntu 26.04 for the tablet
 
-How the tablet's Ubuntu root file system and its Mesa and GStreamer packages are built.
+How the tablet's Ubuntu root file system and its Mesa, GStreamer and phoc packages are
+built.
 What runs, how it went onto the tablet and what is not done: [docs/ubuntu.md](../docs/ubuntu.md).
 The scripts carry the paths of the machine they were written on; the table at the top of
 [docs/ubuntu.md](../docs/ubuntu.md) lists them.
@@ -9,10 +10,19 @@ The scripts carry the paths of the machine they were written on; the table at th
 |---|---|
 | `build-rootfs.sh` | the root file system: an ext4 image for the volume `linux_root`, from ubuntu-base, with Phosh, GNOME, Lomiri, GDM and mesa-cappu (host, as root) |
 | `build-sysroot.sh` | the arm64 sysroot with the -dev packages the Mesa cross build needs (host, as root) |
-| `build-mesa.sh` | the mesa-cappu package: Mesa 26.3.1 with the tablet's 16 commits, cross-built, installed under `/opt/mesa-cappu` |
+| `build-mesa.sh` | the mesa-cappu package: Mesa 26.3.1 with the tablet's commits, cross-built, installed under `/opt/mesa-cappu` |
 | `mesa-aarch64-ubuntu.cross` | the meson cross file of `build-mesa.sh` (clang-21 against the sysroot) |
 | `build-deqp.sh` | the Vulkan conformance tests (deqp-vk) cross-built against the sysroot; only for repeating the GPU test numbers |
+| `build-deqp-gles.sh` | the OpenGL ES conformance tests (deqp-gles2, -gles3, -gles31) from the same source, for zink on the tablet |
+| `apply-tuning.sh` | brings a running system to the tuning of `files/tuning.list` (host makes a bundle, the tablet applies it as root) |
+| `files/tuning.list` and the files it names | the tuning: crash policy, zram, packages kept out, the Phosh session's services, LVM, the GStreamer pin, the CPU floor |
+| `files/uclamp/` | the CPU floor (`cpu.uclamp.min` 65) for the session's shells and the applications, and its README: why, what it covers, how it was measured |
+| `ubuntu-write-vendor.sh` | writes a LineageOS 24 vendor image into the volume `los24_vendor` from Ubuntu and reads it back |
+| `ubuntu-write-recovery.sh` | writes a boot image into the recovery slot from Ubuntu and reads it back |
 | `files/61-sensor-local.hwdb` | the accelerometer's mount matrix for iio-sensor-proxy (auto-rotation) |
 | `gst-plugins-good/README.md` | Ubuntu's gst-plugins-good rebuilt with three patches for the V4L2 encoders: why, how and how to install it |
 | `gst-plugins-good/build-gst-good.sh` | builds that package in an arm64 chroot (host, as root) |
 | `gst-plugins-good/patches/` | the three patches, `0001` to `0003` |
+| `phoc/README.md` | Ubuntu's phoc rebuilt with one patch: opaque surfaces drawn without blending |
+| `phoc/build-phoc.sh` | builds that package in an arm64 chroot, with phoc's test suite (host, as root) |
+| `phoc/patches/` | the patch |

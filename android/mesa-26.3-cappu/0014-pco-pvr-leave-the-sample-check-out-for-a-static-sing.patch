@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 00:10:55 -0600
-Subject: [PATCH 14/16] pco, pvr: leave the sample check out for a static
+Subject: [PATCH 14/21] pco, pvr: leave the sample check out for a static
  single sample
 
 Since "pco: discard invalid instances depending on the sample & valid
@@ -52,7 +52,7 @@ in between.
  5 files changed, 28 insertions(+), 3 deletions(-)
 
 diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
-index 8d61b95..9a4bf75 100644
+index 8d61b95ca62..9a4bf757a15 100644
 --- a/src/imagination/pco/pco_data.h
 +++ b/src/imagination/pco/pco_data.h
 @@ -103,6 +103,7 @@ typedef struct _pco_fs_data {
@@ -72,7 +72,7 @@ index 8d61b95..9a4bf75 100644
     } meta_present;
  
 diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
-index 28fb328..6cd6559 100644
+index 28fb32856c6..6cd65590c41 100644
 --- a/src/imagination/pco/pco_internal.h
 +++ b/src/imagination/pco/pco_internal.h
 @@ -1828,7 +1828,7 @@ bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
@@ -85,7 +85,7 @@ index 28fb328..6cd6559 100644
  bool pco_nir_lower_subgroups(nir_shader *shader);
  bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
-index c3102a0..14c8224 100644
+index c3102a0f203..14c82249c0c 100644
 --- a/src/imagination/pco/pco_nir.c
 +++ b/src/imagination/pco/pco_nir.c
 @@ -1067,7 +1067,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
@@ -98,7 +98,7 @@ index c3102a0..14c8224 100644
        NIR_PASS(_, nir, nir_lower_is_helper_invocation);
        NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
 diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
-index ebe827b..b2d3aa4 100644
+index ebe827b156e..b2d3aa45682 100644
 --- a/src/imagination/pco/pco_nir_pvfio.c
 +++ b/src/imagination/pco/pco_nir_pvfio.c
 @@ -511,12 +511,18 @@ static bool lower_sample_mask_out(nir_builder *b, nir_intrinsic_instr *intr, UNU
@@ -122,7 +122,7 @@ index ebe827b..b2d3aa4 100644
     nir_builder b = nir_builder_at(
        nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader))));
 diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
-index 6554d81..acf6a70 100644
+index 6554d811c38..acf6a704cbc 100644
 --- a/src/imagination/vulkan/pvr_arch_pipeline.c
 +++ b/src/imagination/vulkan/pvr_arch_pipeline.c
 @@ -2305,12 +2305,29 @@ pvr_init_fs_multisample(pco_data *data,

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Tue, 22 Dec 2026 12:07:24 -0600
+Subject: [PATCH 17/21] pvr: chain a submission to the previous one by default
+
+The non-blocking vkQueueSubmit() of "pvr, zink, util: Android bring-up
+changes for the Mi Pad 3 (GX6250)" was opt-in. Without PVR_ASYNC_SUBMIT
+(on Android the property mesa.pvr.async.submit) a submission waited on
+the CPU until the one before it had finished on the GPU, and any value
+of the variable turned it on, 0 included.
+
+The LineageOS 24 vendor image has set the property to 1 since
+2026-11-25. On 26.1.6 that ran 18.7 hours and 3918 rounds of a scripted
+UI stress test without a hang, a stall or a GPU recovery; on 26.3.1, 75
+cold starts of three applications, 6 restarts of the framework and 2
+hours 15 minutes of the same stress test, without either. The hang it
+had once been switched off for was the display controller's. In a
+scrolling list the median time from vsync to a completed frame went
+from 25.2 to 11.6 ms with it.
+
+Ubuntu never set the variable, so every Vulkan client there, zink and
+with it every GL client and the compositors, still waited for the GPU
+in each submission. Make chaining the default, and read the switch the
+way Mesa reads its boolean options: PVR_ASYNC_SUBMIT=0 (or n, no, f,
+false) turns it off, and so does mesa.pvr.async.submit=0 on Android,
+which goes through the same lookup. Android's 1 keeps what it has.
+---
+ src/imagination/vulkan/pvr_arch_queue.c | 25 ++++++++++++-------------
+ 1 file changed, 12 insertions(+), 13 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_queue.c b/src/imagination/vulkan/pvr_arch_queue.c
+index efc3694900e..3dc3a678f1a 100644
+--- a/src/imagination/vulkan/pvr_arch_queue.c
++++ b/src/imagination/vulkan/pvr_arch_queue.c
+@@ -29,7 +29,6 @@
+  * This file implements VkQueue, VkFence, and VkSemaphore
+  */
+ 
+-#include "util/os_misc.h"
+ #include "pvr_queue.h"
+ 
+ #include <assert.h>
+@@ -53,6 +52,7 @@
+ 
+ #include "util/macros.h"
+ #include "util/u_atomic.h"
++#include "util/u_debug.h"
+ #include "vk_alloc.h"
+ #include "vk_fence.h"
+ #include "vk_log.h"
+@@ -1184,6 +1184,16 @@ err_free_waits:
+    return result;
+ }
+ 
++/* Whether a submission is handed to the kernel with the one before it as a
++ * dependency (pvr_chain_last_submits_syncs()) instead of waiting here until that
++ * one has finished on the GPU (pvr_clear_last_submits_syncs(), what upstream
++ * does). On unless PVR_ASYNC_SUBMIT, on Android the property
++ * mesa.pvr.async.submit, is 0, n, no, f or false. It was switched off once as
++ * the suspect for a compositor left waiting on a fence with the GPU idle; that
++ * turned out to be the display controller, not this.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(pvr_async_submit, "PVR_ASYNC_SUBMIT", true)
++
+ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
+                                         struct vk_queue_submit *submit)
+ {
+@@ -1191,18 +1201,7 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
+    struct pvr_device *device = driver_queue->device;
+    VkResult result;
+ 
+-   /* Off unless asked for (PVR_ASYNC_SUBMIT, on Android the property
+-    * mesa.pvr.async.submit), so that by default a submission waits for the one
+-    * before it, as upstream. It was switched off as the suspect for a compositor
+-    * left waiting on a fence with the GPU idle; that turned out to be the display
+-    * controller, not this. It stays opt-in until it has been soaked by itself.
+-    */
+-   static int async_submit = -1;
+-
+-   if (async_submit < 0)
+-      async_submit = os_get_option("PVR_ASYNC_SUBMIT") != NULL;
+-
+-   if (async_submit)
++   if (debug_get_option_pvr_async_submit())
+       result = pvr_chain_last_submits_syncs(driver_queue);
+    else
+       result = pvr_clear_last_submits_syncs(driver_queue);

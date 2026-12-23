@@ -40,8 +40,9 @@ git -C "$SRC" merge-base --is-ancestor "$BASE_TAG" HEAD || die "HEAD is not on t
 N=$(git -C "$SRC" rev-list --count "$BASE_TAG"..HEAD)
 H=$(git -C "$SRC" rev-parse --short=7 HEAD)
 # PKGREV counts builds of the same source with other build options; back to 1 with new
-# commits (cappu14 had a -2 for GLES 1, which has been on since).
-PKGREV=1
+# commits (cappu14 had a -2 for GLES 1, which has been on since; cappu18 has a -2 that
+# ships its own Vulkan driver manifest and replaces mesa-vulkan-drivers).
+PKGREV=${PKGREV:-1}
 VERSION="26.3.1+cappu$N.g$H-$PKGREV"
 say "source $SRC: $BASE_TAG + $N commits, HEAD $H -> package version $VERSION"
 
@@ -103,9 +104,15 @@ rm -rf "$S$PREFIX/include" "$L/pkgconfig"       # runtime only; nothing is built
 D=$S$PREFIX/share/doc/mesa-cappu    # not /usr/share/doc: Ubuntu's minimal images tell dpkg to leave that out
 mkdir -p "$S/etc/ld.so.conf.d" "$D/patches" "$S/DEBIAN"
 echo "$PREFIX/$LIBDIR" > "$S/etc/ld.so.conf.d/00-cappu-mesa.conf"
-# No Vulkan driver manifest of our own: Ubuntu's (mesa-vulkan-drivers) names the driver as
-# "libvulkan_powervr_mesa.so" without a directory, so the loader gets this build through
-# the same linker path. A second manifest would load the driver twice.
+# The Vulkan driver manifest, naming this build by its full path, where the loader looks
+# for it. The package takes the place of Ubuntu's mesa-vulkan-drivers (Provides:
+# vulkan-icd, Conflicts: mesa-vulkan-drivers): of that package's eleven drivers only the
+# PowerVR one can run here, yet the loader opened all of them in every Vulkan process and
+# every GL one (zink), lavapipe and radeon with the 145 MB libLLVM, and lavapipe set up a
+# software device that zink then threw away.
+mkdir -p "$S/usr/share/vulkan/icd.d"
+mv "$S$PREFIX"/share/vulkan/icd.d/powervr_mesa_icd.*.json \
+   "$S/usr/share/vulkan/icd.d/powervr_mesa_cappu_icd.aarch64.json"   # .armv8 after the cross file's cpu
 rm -rf "$S$PREFIX/share/vulkan"
 git -C "$SRC" format-patch -q --no-signature -o "$D/patches" "$BASE_TAG"..HEAD
 cp "$SRC/docs/license.rst" "$D/copyright"
@@ -116,10 +123,13 @@ from source by build-mesa.sh.
 
 It is installed under $PREFIX beside Ubuntu's Mesa packages, which stay installed and
 unchanged. One file puts it in front of them: /etc/ld.so.conf.d/00-cappu-mesa.conf, which
-makes the dynamic linker find libEGL_mesa, libgbm, libgallium and libvulkan_powervr_mesa
-here first. Ubuntu's EGL vendor file and Vulkan driver manifest name those libraries
-without a directory, so they lead here as well.
-"apt purge mesa-cappu" takes all of it away again; restart the session afterwards.
+makes the dynamic linker find libEGL_mesa, libgbm and libgallium here first; Ubuntu's
+EGL vendor file names them without a directory, so it leads here as well. The Vulkan
+driver has a manifest of its own, /usr/share/vulkan/icd.d/powervr_mesa_cappu_icd.aarch64.json,
+and the package replaces Ubuntu's mesa-vulkan-drivers, whose other drivers cannot run on
+this GPU.
+"apt purge mesa-cappu" takes all of it away again; then "apt install mesa-vulkan-drivers"
+for Ubuntu's Vulkan drivers, and restart the session.
 EOF
 
 # Dependencies: the packages of the sysroot that own the libraries these link against.
@@ -144,7 +154,9 @@ Maintainer: local build <root@localhost>
 Section: libs
 Priority: optional
 Installed-Size: $(du -sk --exclude=DEBIAN "$S" | cut -f1)
-Depends: $DEPENDS, libvulkan1, libegl1, libgles2, libegl-mesa0, mesa-vulkan-drivers
+Depends: $DEPENDS, libvulkan1, libegl1, libgles2, libegl-mesa0
+Provides: vulkan-icd
+Conflicts: mesa-vulkan-drivers
 Description: Mesa 26.3.1 with the Mi Pad 3 PowerVR changes
  PowerVR Vulkan driver, zink, EGL and GBM built from upstream $BASE_TAG plus $N local
  commits (shipped as patches in $PREFIX/share/doc/mesa-cappu). Installed under $PREFIX

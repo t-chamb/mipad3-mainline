@@ -7,6 +7,8 @@ run: the test that was under way is recorded as Crash or Timeout and the rest go
 Tests already in RESULTS.tsv are skipped, so an interrupted run can be continued.
 
 The driver is whatever the environment selects (VK_DRIVER_FILES and friends).
+DEQP_BIN names another test binary in DEQP_DIR (default ./deqp-vk, e.g. ./deqp-gles3), and
+DEQP_ARGS adds options to its command line (split at spaces).
 """
 import os
 import re
@@ -16,6 +18,8 @@ import time
 
 deqp_dir, caselist, results_path = sys.argv[1:4]
 timeout_s = int(sys.argv[4]) if len(sys.argv) > 4 else 120
+binary = os.environ.get("DEQP_BIN", "./deqp-vk")
+extra_args = os.environ.get("DEQP_ARGS", "").split()
 
 cases = [l.strip() for l in open(caselist) if l.strip()]
 done = {}
@@ -58,9 +62,9 @@ while remaining:
     if os.path.exists(qpa):
         os.unlink(qpa)
     proc = subprocess.Popen(
-        ["./deqp-vk", "--deqp-caselist-file=" + tmp_list, "--deqp-log-filename=" + qpa,
+        [binary, "--deqp-caselist-file=" + tmp_list, "--deqp-log-filename=" + qpa,
          "--deqp-log-images=disable", "--deqp-log-shader-sources=disable", "--deqp-log-flush=enable",
-         "--deqp-shadercache=disable"],
+         "--deqp-shadercache=disable"] + extra_args,
         cwd=deqp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     seen, last_progress, hung = 0, time.time(), False
     while proc.poll() is None:
@@ -83,7 +87,7 @@ while remaining:
     before = len(remaining)
     remaining = [c for c in remaining if c not in done]
     if len(remaining) == before:  # nothing moved: do not spin on a binary that cannot start
-        print(f"deqp-vk made no progress (exit {proc.returncode}); stopping", file=sys.stderr)
+        print(f"{binary} made no progress (exit {proc.returncode}); stopping", file=sys.stderr)
         sys.exit(1)
     print(f"{len(done)}/{len(cases)} done, {time.time() - start:.0f} s", file=sys.stderr, flush=True)
 

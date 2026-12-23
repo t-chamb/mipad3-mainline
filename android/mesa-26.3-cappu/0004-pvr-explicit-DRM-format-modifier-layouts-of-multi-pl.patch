@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 09:11:30 -0600
-Subject: [PATCH 04/16] pvr: explicit DRM format modifier layouts of
+Subject: [PATCH 04/21] pvr: explicit DRM format modifier layouts of
  multi-planar images
 
 The LINEAR modifier was reported with one memory plane for every format,
@@ -25,7 +25,7 @@ pPlaneLayouts[i] past the end of a one-plane layout.
  2 files changed, 68 insertions(+), 28 deletions(-)
 
 diff --git a/src/imagination/vulkan/pvr_formats.c b/src/imagination/vulkan/pvr_formats.c
-index 770e573..64ff4cd 100644
+index 770e5739010..64ff4cd8dcd 100644
 --- a/src/imagination/vulkan/pvr_formats.c
 +++ b/src/imagination/vulkan/pvr_formats.c
 @@ -472,6 +472,10 @@ static void pvr_get_drm_format_modifier_properties_list(
@@ -58,7 +58,7 @@ index 770e573..64ff4cd 100644
        }
        break;
 diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
-index 6e4e212..0586f1e 100644
+index 6e4e2126ab5..0586f1e6e18 100644
 --- a/src/imagination/vulkan/pvr_image.c
 +++ b/src/imagination/vulkan/pvr_image.c
 @@ -98,7 +98,12 @@ static void pvr_image_plane_init_physical_extent(

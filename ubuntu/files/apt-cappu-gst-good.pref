@@ -1,0 +1,16 @@
+# Mi Pad 3 (cappu), Ubuntu: keep the patched GStreamer plugins, installed as
+# /etc/apt/preferences.d/cappu-gst-good.pref.
+#
+# gstreamer1.0-plugins-good is Ubuntu's source package rebuilt with three patches for the
+# V4L2 encoders on mtk-vcodec-enc (gst-good/build-gst-good.sh), with a version suffix
+# +cappuN. A version above 1000 wins over every archive, so the next Ubuntu update of the
+# package does not replace it and take hardware encoding away again.
+# The price: Ubuntu's updates of this package, security fixes included, are held back
+# too. "apt-cache policy gstreamer1.0-plugins-good" shows what the archive has; to take a
+# new Ubuntu version, rebuild with build-gst-good.sh VERSION=<that version> and install
+# the new +cappu package.
+# The version is matched as a regular expression: a glob that starts with "*" does not
+# match the installed version in apt 3.2 (tried with apt-cache policy).
+Package: gstreamer1.0-plugins-good
+Pin: version /\+cappu[0-9]+$/
+Pin-Priority: 1001

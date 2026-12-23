@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 21:40:15 -0600
-Subject: [PATCH 07/16] pco: write stores through on cores with SLC MCU cache
+Subject: [PATCH 07/21] pco: write stores through on cores with SLC MCU cache
  controls
 
 Since "pco: Add DMA ld/st caching support for ssbo/ubo operations"
@@ -32,7 +32,7 @@ LAZY_WRITE_BACK are left as they are.
  1 file changed, 8 insertions(+), 5 deletions(-)
 
 diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
-index 0a7db01..4b659a2 100644
+index 0a7db01c4b4..4b659a28326 100644
 --- a/src/imagination/pco/pco_trans_nir.c
 +++ b/src/imagination/pco/pco_trans_nir.c
 @@ -214,13 +214,16 @@ static enum pco_mcu_cache_mode_st get_st_cache_mode(nir_intrinsic_instr *intr,

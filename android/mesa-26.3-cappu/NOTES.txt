@@ -1,16 +1,16 @@
 Mesa 26.3.1 for the Mi Pad 3: the patch series
 ==============================================
 
-Sixteen commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
+Twenty-one commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
 bring-up patch; the build recipe is ../mesa-26.3-BUILD-NOTES.txt. Each patch carries its
 own description. This file is about what they were for and what was measured on the
 tablet. The same commits are a branch of a Mesa fork: github.com/t-chamb/mesa, branch
 cappu-26.3.
 
-All sixteen are in the Android build since 2026-12-21: the prebuilt libraries of the
-device tree were rebuilt from 32b5d1f, and LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.1
-(git-32b5d1f0c8)". 0008 to 0016 were written and measured under Ubuntu 26.04 on the same
-tablet; the Ubuntu package mesa-cappu (26.3.1+cappu16.g32b5d1f-1) is built from 32b5d1f
+All twenty-one are in the Android build since 2026-12-22: the prebuilt libraries of the
+device tree were rebuilt from 7321c1a, and LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.1
+(git-7321c1a71a)". 0008 to 0021 were written and measured under Ubuntu 26.04 on the same
+tablet; the Ubuntu package mesa-cappu (26.3.1+cappu21.g7321c1a-1) is built from 7321c1a
 as well.
 
 Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
@@ -297,4 +297,132 @@ Open:
     coverage or sample count does. That was so before the series and is left alone.
   - A textured full-screen layer takes 20 ms where a solid one takes 6.4 ms. Not looked
     into. It is what keeps Phosh at two refreshes per frame; mutter's whole frame for the
-    same client is 10.7 ms and that has not been explained either.
+    same client is 10.7 ms and that has not been explained either. (Explained and mostly
+    solved by 0019 and 0021, next section.)
+
+Waiting for the GPU, load op shaders, and slow texture samples (2026-12-22): 0017 to 0021
+----------------------------------------------------------------------------------------
+
+A round for a smoother interface on both systems. Under Ubuntu, Phosh stayed at 30
+frames per second with any full-screen client, because phoc's composite alone took 18.3 ms
+of GPU time per frame. Replayed off screen, any full-screen draw that samples a texture
+took about 20 ms, against 6 ms for a solid colour (the last Open item above). LineageOS 24
+renders through zink as well, so its interface had the same slow samples.
+
+  0017  vkQueueSubmit() chains a submission to the one before it by default. It was
+        opt-in (PVR_ASYNC_SUBMIT, on Android mesa.pvr.async.submit, set to 1 in the
+        LineageOS 24 vendor image since 2026-11-25), so under Ubuntu every Vulkan client,
+        zink and with it every GL client and the compositors, waited on the CPU for the
+        GPU in each submission. PVR_ASYNC_SUBMIT=0 turns it off.
+  0018  the load op shaders of a render pass (they clear or load its colour attachments)
+        were compiled and uploaded at every vkCmdBeginRendering() and freed with the
+        command buffer: 17 % of the render thread of a scrolling Android app on 26.1.6.
+        The device keeps up to 32 of them by what goes into their code, and render passes
+        with the same key share one.
+  0019  Icenowy Zheng's "pvr, pco: gate 2D view of 3D tex op behind sampler2DViewOf3D"
+        (upstream 116fd763a9c, merge request 47472), picked from Mesa's main branch.
+        26.3.1 rewrote every texture sample for 2D views of 3D images when the feature
+        image2DViewOf3D was on. zink turns that feature on and sampler2DViewOf3D off, so
+        under zink every 2D sample was a 3D sample with a level of detail worked out per
+        pixel.
+  0020  pco_opt_comp_only_vecs() told collated vecs (a source wider than one channel)
+        from the others by the number of their comps. Once dead comps are gone that
+        number can equal the number of sources of a collated vec, and the pass then reads
+        the wrong source. No shader is known to reach it; the pass now also checks the
+        channel count, before 0021 makes shrunk collated vecs common.
+  0021  pco_shrink_vecs() left every vec with a collated source at its full size. The
+        data vector of a texture sample has 16 channels padded with undefined values, and
+        the coordinates of a 2D sample are collated into it, so most samples kept 16
+        registers and the register allocator filled the padding with moves. The vec now
+        keeps the leading sources that cover the channels in use, each source whole.
+
+0020 and 0021 had two adversarial reviews; the first version of 0021 gave a wrong reason
+for leaving some vecs alone (a field no pass reads), and the guard of 0020 is what both
+reviews of that version proposed. Both reviews also traced that no shader the translator
+produces reaches the case 0020 guards against. One older gap was noted and left alone:
+pco_shrink_vecs() counts a multi-channel comp by its offset only, which no translated
+shader reaches either (such comps only read vecs that are also used whole).
+
+Results, off screen on the tablet (ms per frame, 1536x2048; "phoc's frame" replays what
+phoc draws around one maximized client: a solid rectangle, the blended wallpaper, the
+client, the top panel and the home bar):
+
+                                     0001-0018   0001-0019   0001-0021
+    solid colour                         6.1         6.0         6.2
+    one textured full-screen draw       20.0        11.4         9.1
+    phoc's frame                        22.4        17.0        14.5
+    phoc's frame, wallpaper opaque      22.1        13.5        11.0
+
+  (Medians of three rounds that took the three drivers in turn; a solid colour does not
+  change, its spread between rounds is 5.8 to 6.5.) The fragment shader of the textured
+  draw has 18 temporaries and 57 instruction groups with 0019, and 8 and 43 with 0021:
+  the 14 padding moves are gone.
+  Tests, each the same for every case as before the five commits (0001 to 0018 or the
+  installed cappu16, with the Vulkan driver of the build under test):
+    the 53 off-screen GLES outputs, byte for byte;
+    the GLES conformance tests through zink, texture and framebuffer groups:
+    dEQP-GLES2 1533 cases (1388 pass, 54 fail, 91 not supported), dEQP-GLES3 8610 (7018
+    pass, 1250 fail, 102 not supported, 240 quality warnings), dEQP-GLES31 2906 (1537 /
+    174 / 1195). The GPU recovers in the failing cases about as often as before (74, 496
+    and 0 recoveries against 74, 512 and 0);
+    dEQP-VK, the 29632 uniform buffer cases of 0015/0016 (14258 / 37 / 15337) and the
+    11150 cases of 0008 to 0014 (3365 / 739 / 7043, 3 quality warnings).
+  dEQP-VK's synchronization groups and the command buffer API, 12797 cases, for 0017:
+  3328 pass, 262 fail, 9207 not supported with cappu16 (no chaining), 3332 / 258 / 9207
+  with all five. 24 cases differ, 14 to Pass and 10 to Fail, all of them the large-image
+  and large-buffer variants (128x128 and 64x64x8 images, 262144-byte buffers), and those
+  change from run to run with either driver: run twice more, the ten that turned to Fail
+  passed every time with the new driver, and the old one failed two and then one of
+  them; of 24 such cases the old driver gave a different result in two runs for 7.
+  Chaining does not make these tests slower. 24 of the slow ones take 154.8 s with
+  cappu16, 153.3 s with all five commits, 154.1 s with PVR_ASYNC_SUBMIT=0 and 154.5 s
+  with 0001 to 0018; a few take 9 to 18 s each with every driver.
+  The tests ran on 5483264, the same tree as 7321c1a with two of its commit messages
+  worded differently; the libraries of the Ubuntu package built from 7321c1a are byte for
+  byte those of 5483264 but for the commit id, and the Android libraries are linked from
+  the same objects (1114 of 1118 identical, the other four differ in the commit id only).
+
+On the tablet, with all five installed (package cappu21 under Ubuntu, the vendor image
+with git-7321c1a71a under LineageOS 24, 2026-12-22):
+
+  Ubuntu, Phosh with a full-screen GLES client (es2gears), the kernel's job fences for
+  the GPU time per frame, medians:
+
+                                          frames/s   phoc's job   client's job   frames in 181 refreshes
+    cappu16, Ubuntu's phoc                   30        18.3 ms       12.7 ms        90
+    cappu21, Ubuntu's phoc                   60        10.8 ms        5.8 ms       178
+    cappu21, phoc 0.54.0-1+cappu1            60         7.8 ms        2.8 ms       181
+
+  (phoc +cappu1 is ../../ubuntu/phoc: it draws a surface without blending when its
+  opaque region covers what is drawn of it, Phosh's wallpaper for one.) The GNOME session gives 181
+  of 181 with the CPU floor of ../../ubuntu/files/uclamp (169 to 172 without), the
+  Lomiri session draws at every second refresh, about 16 ms per frame for its own
+  compositor and as much for the client; that was not looked into.
+
+  LineageOS 24, frames per second while the animation runs, three rounds each, the
+  vendor image with 32b5d1f against the one with 7321c1a (the same kernel and composer
+  in both):
+
+    Settings list scroll        62.1  ->  61.2
+    app drawer open/close       37.0  ->  37.5
+    notification shade          35.7  ->  38.7
+    recents                     28.2  ->  28.0
+
+  Little changed. A trace of the drawer: every launcher frame has one fragment job of
+  about 19 ms, its whole window. The render thread spends about 13 ms drawing the frame
+  and handing it over (5.6 ms of that asleep in eglSwapBuffers while zink's flush thread
+  submits, mostly waiting in the kernel for the GPU's firmware after the submission
+  itself) and about 12 ms waiting for a free buffer, because the frame before is still
+  on the GPU. With the big cores held at 2.1 GHz the rates are the same (drawer 36.2,
+  shade 35.5), so the CPU is not the limit; the fragment rate of the GPU is.
+
+Open:
+  - The fragment rate. A 1536x2048 pass that only clears and stores its target takes
+    4.6 ms (fillbench, ../../userspace/tests/gpu-bench), about 1.1 pixels per GPU clock
+    at 600 MHz; one textured full-screen layer makes it 9.1 ms (the table above), and
+    each blended full-screen layer on top adds about 3.5 ms (phoc's frame with the
+    wallpaper blended against opaque). A drawer frame of LineageOS 24 is several such
+    layers deep. Where the time of the bare pass goes (the clear, the store to memory,
+    the work per tile) has not been measured.
+  - 0017 to 0021 have not been sent upstream. 0019 is upstream already; 0020 and 0021
+    would go to main as they are.

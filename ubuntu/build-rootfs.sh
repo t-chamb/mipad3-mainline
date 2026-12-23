@@ -11,6 +11,10 @@
 # public ssh key put in for that user and root, and the user's first password (Phosh
 # unlocks with it on a number pad, so digits are the practical choice; change it later).
 # TIMEZONE (default Etc/UTC) is a name under /usr/share/zoneinfo.
+# GST_OUT (default /ssd/tmp/gst-build/out) is where gst-good/build-gst-good.sh left the
+# patched GStreamer plugins and their SHA256SUMS; PHOC_OUT (default
+# /ssd/tmp/cappu-perf/phoc/out) the same for phoc/build-phoc.sh and the patched phoc.
+# The tuning in files/tuning.list goes onto a running system with apply-tuning.sh.
 set -eu
 W=/mnt/aosp/tmp/work/linux
 IMG=${IMG:-$W/root.img}; MNT=${MNT:-$W/mnt}; SIZE=${SIZE:-10240}
@@ -51,6 +55,14 @@ if [ ! -e $IMG ]; then
   umount $MNT
 fi
 up
+
+# Packages a Wi-Fi-only tablet has no use for and that come in only as recommended
+# packages: ModemManager and cellbroadcastd (no modem), fwupd with its hourly refresh
+# (LK boots this tablet; nothing on it is updatable), switcheroo-control (one GPU),
+# whoopsie and apport (systemd-coredump keeps crashes here). Each one ran as a daemon or
+# on a timer. An APT pin below zero keeps them out of the image and out of later upgrades;
+# the file says more. It goes in before the first install.
+install -D -m 644 $W/files/apt-cappu-not-wanted.pref $MNT/etc/apt/preferences.d/cappu-not-wanted.pref
 
 cr apt-get update
 cr apt-get -y dist-upgrade
@@ -142,28 +154,70 @@ WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
 WLR_RENDERER=gles2
 E
 
-# The same for phosh.service, which starts Phosh without a login screen. The unit is not
-# enabled (GDM starts the sessions, see the end of this script); it is kept usable for
-# tests: "systemctl stop gdm3; systemctl start phosh".
-install -d $MNT/etc/systemd/system/phosh.service.d
-cat > $MNT/etc/systemd/system/phosh.service.d/cappu.conf <<'E'
-# The display controller (mediatek-drm) has no GPU of its own: the compositor has to be
-# told to render on the PowerVR device. GLES there is zink on the Vulkan driver.
-[Service]
-Environment=WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
-Environment=WLR_RENDERER=gles2
-Environment=PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1
-Environment=ZINK_DEBUG=rp
-E
+# The same for phosh.service, which starts Phosh without a login screen (not enabled, kept
+# for tests): files/phosh-service-cappu.conf, installed with the tuning below, so that
+# apply-tuning.sh brings a running system to the same file.
 
 # Mesa with the PowerVR changes, built by build-mesa.sh (the newest package there is). It
 # goes in beside Ubuntu's Mesa and in front of it; "apt purge mesa-cappu" undoes it. With
 # it full-screen opaque layers are shaded once however many there are under them.
+# mesa-cappu Conflicts with mesa-vulkan-drivers (installed above for the tools that want a
+# Vulkan driver at all) and takes its place: apt removes it here.
 MESA_DEB=$(ls -t $W/mesa-cappu_*_arm64.deb | head -1)
 sha256sum -c "$MESA_DEB.sha256"
 cp "$MESA_DEB" $MNT/var/tmp/
 cr apt-get install -y --no-install-recommends "/var/tmp/$(basename "$MESA_DEB")"
 rm -f "$MNT/var/tmp/$(basename "$MESA_DEB")"
+
+# Video (docs/ubuntu.md, "Video"). The VPU's firmware is in Ubuntu's
+# linux-firmware-mediatek (mediatek/mt8173/vpu_d.bin.zst, vpu_p.bin.zst; the kernel reads
+# the compressed files); without it the encoders and the MDP do not start ("vpu_p.bin" -2
+# at boot). v4l-utils for looking at the devices.
+cr apt-get -y install --no-install-recommends linux-firmware-mediatek v4l-utils
+# GStreamer as Ubuntu builds it crashes in v4l2h264enc and v4l2vp8enc on the first frame:
+# gstreamer1.0-plugins-good rebuilt with three patches (gst-good/build-gst-good.sh), the
+# newest +cappu package there, checked against its SHA256SUMS. It must be newer than the
+# archive's own version, or it would take back fixes Ubuntu made since; then rebuild it on
+# that version first. files/apt-cappu-gst-good.pref (from the tuning list below) keeps it
+# over Ubuntu's later updates.
+GST_OUT=${GST_OUT:-/ssd/tmp/gst-build/out}
+GST_DEB=$(ls -t $GST_OUT/gstreamer1.0-plugins-good_*+cappu*_arm64.deb | head -1)
+[ -n "$GST_DEB" ] || { echo "no gstreamer1.0-plugins-good +cappu package in $GST_OUT" >&2; exit 1; }
+(cd $GST_OUT && grep " $(basename "$GST_DEB")\$" SHA256SUMS | sha256sum -c -)
+GST_VER=$(dpkg-deb -f "$GST_DEB" Version)
+newest() { local v n=""; while read -r v; do [ -n "$v" ] || continue; { [ -z "$n" ] || dpkg --compare-versions "$v" gt "$n"; } && n=$v; done; echo "$n"; }
+GST_ARCHIVE=$(cr apt-cache madison gstreamer1.0-plugins-good | awk -F'|' '{gsub(/ /,"",$2); print $2}' | newest)
+if [ -n "$GST_ARCHIVE" ] && ! dpkg --compare-versions "$GST_VER" gt "$GST_ARCHIVE"; then
+  echo "gstreamer1.0-plugins-good $GST_ARCHIVE in the archive is not older than $GST_VER:" \
+    "rebuild with gst-good/build-gst-good.sh VERSION=$GST_ARCHIVE" >&2
+  exit 1
+fi
+cp "$GST_DEB" $MNT/var/tmp/
+cr apt-get install -y --no-install-recommends "/var/tmp/$(basename "$GST_DEB")"
+rm -f "$MNT/var/tmp/$(basename "$GST_DEB")"
+
+# phoc as Ubuntu builds it blends every surface with an alpha channel, opaque or not. On
+# the GX6250 a blended layer makes the hardware shade everything under it: the output's
+# clear and Phosh's wallpaper under each maximised client, 3 ms of every frame (phoc's
+# GPU job 10.8 -> 7.8 ms at 60 fps). phoc rebuilt with one patch (phoc/build-phoc.sh), the
+# newest +cappu package there, checked against its SHA256SUMS. It must be built on the
+# archive's newest version: an Ubuntu update of 0.54.0-1 (0.54.0-1ubuntu0.1) sorts below
+# 0.54.0-1+cappu1, so apt would never offer it, and the patched build would hold back
+# Ubuntu's fixes without a word. No pin is needed for the same reason.
+PHOC_OUT=${PHOC_OUT:-/ssd/tmp/cappu-perf/phoc/out}
+PHOC_DEB=$(ls -t $PHOC_OUT/phoc_*+cappu*_arm64.deb | head -1)
+[ -n "$PHOC_DEB" ] || { echo "no phoc +cappu package in $PHOC_OUT" >&2; exit 1; }
+(cd $PHOC_OUT && grep " $(basename "$PHOC_DEB")\$" SHA256SUMS | sha256sum -c -)
+PHOC_VER=$(dpkg-deb -f "$PHOC_DEB" Version)
+PHOC_ARCHIVE=$(cr apt-cache madison phoc | awk -F'|' '{gsub(/ /,"",$2); print $2}' | newest)
+if [ -n "$PHOC_ARCHIVE" ] && dpkg --compare-versions "$PHOC_ARCHIVE" gt "${PHOC_VER%+cappu*}"; then
+  echo "phoc $PHOC_ARCHIVE in the archive is newer than ${PHOC_VER%+cappu*}, which $PHOC_VER is built on:" \
+    "rebuild with phoc/build-phoc.sh VERSION=$PHOC_ARCHIVE" >&2
+  exit 1
+fi
+cp "$PHOC_DEB" $MNT/var/tmp/
+cr apt-get install -y --no-install-recommends "/var/tmp/$(basename "$PHOC_DEB")"
+rm -f "$MNT/var/tmp/$(basename "$PHOC_DEB")"
 
 # sound stays off for now: the speaker amplifiers have no protection DSP, and nothing
 # here knows the safe routes and levels yet (Android has a script for it)
@@ -182,7 +236,38 @@ echo 'f /run/systemd/reboot-param 0644 root root - recovery' > $MNT/etc/tmpfiles
 
 install -d $MNT/etc/systemd/journald.conf.d
 printf '[Journal]\nSystemMaxUse=100M\n' > $MNT/etc/systemd/journald.conf.d/cappu.conf
-printf '[zram0]\nzram-size = ram / 2\n' > $MNT/etc/systemd/zram-generator.conf	# the kernel's zram has lz4 only
+
+# The tuning, from files/tuning.list; apply-tuning.sh puts the same files and masks on a
+# running system. Each file's header says why; in short:
+#  - kernel settings (/etc/sysctl.d/60-cappu.conf): the boot's crash policy (a panic on
+#    a task blocked for 30 s, on a soft lockup, on any oops) ends with the boot, as it
+#    does under LineageOS (a panic under Ubuntu probably ends on the fastboot screen).
+#    Swap settings for zram (swappiness 100, page-cluster 0).
+#  - zram: half of the RAM, with lz4 named, the only algorithm this kernel has.
+#  - systemd's boot status lines only for errors: the command line is forced and has no
+#    "quiet", so every unit's line was drawn on the panel's framebuffer console.
+#  - apt's daily jobs and the Ubuntu Pro jobs they start, at the lowest CPU and I/O
+#    priority, as Ubuntu runs man-db.
+#  - the Phosh session without IBus (Phosh's keyboards do not use it), without the GNOME
+#    settings helpers for smartcards, WWAN, printing and USB protection (masked for every
+#    user), and without the calendar reminders or Lomiri's network indicator (autostart
+#    files hidden in /etc/xdg/xdg-phosh, which only the Phosh session reads).
+#  - phosh.service's environment: the GPU variables, and DESKTOP_SESSION=phosh as GDM
+#    sets it, so that a Phosh session started without GDM reads /etc/xdg/xdg-phosh too.
+#  - LVM autoactivates only linux_root, so LineageOS 24's volumes stay inactive here.
+#    This file replaces lvm2's own /etc/lvm/lvmlocal.conf, so it goes in after lvm2.
+#  - the APT pins: the packages kept out above, and the patched GStreamer plugins kept.
+#  - a CPU floor (cpu.uclamp.min 65) for the shells and the applications, as LineageOS 24
+#    gives its foreground app: GNOME Shell composited 181 of 181 refreshes with it, 169
+#    to 172 without (files/uclamp/README).
+grep -Ev '^[[:space:]]*(#|$)' $W/files/tuning.list | while read -r kind a b; do
+  case $kind in
+    file) install -D -m 644 "$W/files/$a" "$MNT$b" ;;
+    mask-user) cr systemctl --global mask "$a" < /dev/null ;;
+    enable-user) cr systemctl --global enable "$a" < /dev/null ;;
+    *) echo "files/tuning.list: unknown entry $kind" >&2; exit 1 ;;
+  esac
+done
 
 # 2048x1536 on 7.9 inches
 install -d $MNT/etc/phosh

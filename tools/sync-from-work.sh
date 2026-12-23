@@ -24,7 +24,9 @@ cp -p $W/cappu-init/cappu-helper.c $W/spike-shell.py $W/mkspike-bootimg.sh $W/bu
       $W/gputrace-setup.sh $W/stallcap.sh $W/disp-regs.sh $W/ovl-watch.sh \
       $W/android-try-libs.sh $W/android-coldstart-loop.sh $W/hwr-watch.sh \
       $W/exit-test.sh $W/soak-monitor.sh $W/preloader-peek.py $W/los-boot-ramoops.py \
-      $W/android-boot-lvm.conf $W/android-boot-lvm-linux.conf $W/android-boot-rescue.conf $T/
+      $W/android-boot-lvm.conf $W/android-boot-lvm-linux.conf $W/android-boot-rescue.conf \
+      $W/los24-uibench.sh $W/los24-uibench-summary.py $W/los24-verify.sh \
+      $W/los24-soak-start.sh $W/los24-soak-stop.sh $T/
 # the configuration the boot image's toybox was built with
 cp -p $W/toybox-build/.config $T/toybox.config
 for f in spike-loop.sh spike-park.sh pull-crashlog.sh wait-then-loop.sh spike-soak.sh \
@@ -47,16 +49,26 @@ cp -p $MB/ondevice/lvm.conf $MB/ondevice/lvm-android.conf $MB/ondevice/android-b
       $T/multiboot/ondevice/
 cp -p $MB/vm/*.c $MB/vm/*.sh $MB/vm/*.py $MB/vm/*.conf $T/multiboot/vm/
 
-# Ubuntu: the root file system, the Mesa package, the GStreamer package, and the GPU
+# Ubuntu: the root file system, the Mesa, GStreamer and phoc packages, and the GPU
 # measurements behind android/mesa-26.3-cappu/NOTES.txt (sources, scripts and results)
 L=$W/linux; UB=$T/../ubuntu; GB=$T/../userspace/tests/gpu-bench
 mkdir -p $UB/files $UB/gst-plugins-good/patches $GB
 cp -p $L/build-rootfs.sh $L/build-sysroot.sh $L/build-mesa.sh $L/build-deqp.sh \
-      $L/mesa-aarch64-ubuntu.cross $UB/
-cp -p $L/files/61-sensor-local.hwdb $UB/files/
+      $L/build-deqp-gles.sh $L/apply-tuning.sh $L/ubuntu-write-vendor.sh \
+      $L/ubuntu-write-recovery.sh $L/mesa-aarch64-ubuntu.cross $UB/
+# the tuning (files/tuning.list names every file) and the rotation hwdb
+mkdir -p $UB/files/xdg-phosh-autostart $UB/files/uclamp
+cp -p $L/files/61-sensor-local.hwdb $L/files/tuning.list $L/files/*.conf $L/files/*.pref $UB/files/
+cp -p $L/files/xdg-phosh-autostart/*.desktop $UB/files/xdg-phosh-autostart/
+cp -p $L/files/uclamp/README $L/files/uclamp/cappu-uclamp.service \
+      $L/files/uclamp/user@1000.service.d-cappu-uclamp.conf $UB/files/uclamp/
 cp -p $L/gst-good/build-gst-good.sh $UB/gst-plugins-good/
 rm -f $UB/gst-plugins-good/patches/*.patch
 cp -p $L/gst-good/patches/*.patch $UB/gst-plugins-good/patches/
+mkdir -p $UB/phoc/patches
+cp -p $L/phoc/build-phoc.sh $UB/phoc/
+rm -f $UB/phoc/patches/*.patch
+cp -p $L/phoc/patches/*.patch $UB/phoc/patches/
 cp -p $L/bench/*.c $L/bench/*.py $L/bench/*.sh $L/bench/fillbench-*.txt \
       $L/bench/EXPERIMENT-opaque-classification.diff $GB/
 

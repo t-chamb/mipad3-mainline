@@ -12,7 +12,15 @@
 #   tablet-driver.sh deqp-start LABEL       run the case list with that driver, detached (hours)
 #   tablet-driver.sh deqp-status LABEL      how far it is
 #   tablet-driver.sh deqp-fetch LABEL       results -> bench/rt/deqp-LABEL.tsv
-#   tablet-driver.sh clean                  remove everything this script put on the tablet
+#   tablet-driver.sh gles-push MODULE BUILD CASES   deqp-MODULE (gles2, gles3 or gles31) from the
+#                                           build-deqp-gles.sh build dir BUILD, its data and the case
+#                                           list -> /var/tmp/pvrtest-gles/MODULE
+#   tablet-driver.sh gles-start LABEL MODULE   that case list through zink on that driver, detached
+#   tablet-driver.sh gles-status LABEL MODULE  how far it is
+#   tablet-driver.sh gles-fetch LABEL MODULE   results -> bench/rt/gles-MODULE-LABEL.tsv
+#   tablet-driver.sh clean                  end the awake hold; the drivers in /tmp/pvrtest go at the
+#                                           next boot, /var/tmp/pvrtest-deqp and pvrtest-gles stay for the next run
+#                                           (systemd-tmpfiles removes it after 30 days unused)
 set -euo pipefail
 B=$(dirname "$(readlink -f "$0")")
 T=root@10.77.0.2
@@ -20,6 +28,12 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o UserKnownHostsFile="$B/known_ho
 SCP=(scp -q -o BatchMode=yes -o ConnectTimeout=5 -o UserKnownHostsFile="$B/known_hosts.mipad3" -o HostKeyAlias=mipad3-ubuntu)
 R=/tmp/pvrtest
 D=/var/tmp/pvrtest-deqp
+G=/var/tmp/pvrtest-gles
+# the GLES tests render into 256x256 pbuffers through EGL_MESA_platform_surfaceless (as in
+# Mesa's own CI for surfaceless GLES runs). They dlopen() libEGL.so and libGLESv2.so, the
+# names only the -dev packages install: $G/lib holds those two names as links to libglvnd's
+# libraries, for the test runs alone (LD_LIBRARY_PATH).
+GLES_ARGS="--deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 --deqp-surface-width=256 --deqp-surface-height=256 --deqp-visibility=hidden"
 # the user's session, zink on the PowerVR Vulkan driver named by the manifest
 # (the label "installed" stands for whatever driver the system has: no manifest is named)
 env_for() {
@@ -47,7 +61,7 @@ fillbench)
 rendertest)
   label=$1; mkdir -p "$B/rt/$label"
   "${SCP[@]}" "$B/rendertest" $T:$R/rendertest < /dev/null
-  "${SSH[@]}" $T "chmod a+rx $R/rendertest; rm -rf $R/out-$label; mkdir -p $R/out-$label; chown 1000 $R/out-$label; $(env_for $label) timeout 170 $R/rendertest $R/out-$label /dev/dri/renderD128 > $R/out-$label.txt 2> $R/out-$label.err; echo exit=\$?; cat $R/out-$label.err" < /dev/null
+  "${SSH[@]}" $T "chmod a+rx $R/rendertest; mkdir -p $R/out-$label; rm -f $R/out-$label/*.rgba; chown 1000 $R/out-$label; $(env_for $label) timeout 170 $R/rendertest $R/out-$label /dev/dri/renderD128 > $R/out-$label.txt 2> $R/out-$label.err; echo exit=\$?; cat $R/out-$label.err" < /dev/null
   rm -f "$B/rt/$label"/*.rgba
   "${SCP[@]}" "$T:$R/out-$label/*.rgba" "$B/rt/$label/" < /dev/null
   "${SCP[@]}" "$T:$R/out-$label.txt" "$B/rt/$label.txt" < /dev/null
@@ -66,7 +80,9 @@ deqp-push)
   ;;
 deqp-start)
   label=$1
-  "${SSH[@]}" $T "cd $D && rm -f $label.tsv $label.log && $(env_for $label) setsid nohup python3 $D/deqp-batch.py $D $D/cases.txt $D/$label.tsv 180 > $D/$label.log 2>&1 < /dev/null & sleep 2; pgrep -f deqp-batch.py | head -1" < /dev/null
+  # only the test run goes to the background, with all of its output in the log: a
+  # background list ("a && b &") would keep ssh's channel open until the run ends
+  "${SSH[@]}" $T "cd $D && rm -f $label.tsv $label.log || exit 1; $(env_for $label) setsid nohup python3 $D/deqp-batch.py $D $D/cases.txt $D/$label.tsv 180 > $D/$label.log 2>&1 < /dev/null & sleep 2; pgrep -f deqp-batch.py | head -1" < /dev/null
   ;;
 deqp-status)
   label=$1
@@ -78,8 +94,32 @@ deqp-fetch)
   "${SCP[@]}" $T:$D/$label.log "$B/rt/deqp-$label.log" < /dev/null
   cut -f2 "$B/rt/deqp-$label.tsv" | sort | uniq -c
   ;;
+gles-push)
+  m=$1 build=$2 cases=$3
+  case $m in gles2|gles3|gles31) ;; *) echo "no module $m" >&2; exit 2;; esac
+  "${SSH[@]}" $T "mkdir -p $G/$m && df -h /var/tmp | tail -1" < /dev/null
+  tar -C "$build/modules/$m" -cf - "deqp-$m" "$m" | "${SSH[@]}" $T "tar -C $G/$m -xf -"
+  "${SCP[@]}" "$B/deqp-batch.py" $T:$G/ < /dev/null
+  "${SCP[@]}" "$cases" $T:$G/$m/cases.txt < /dev/null
+  "${SSH[@]}" $T "mkdir -p $G/lib && ln -sfn /usr/lib/aarch64-linux-gnu/libEGL.so.1 $G/lib/libEGL.so && ln -sfn /usr/lib/aarch64-linux-gnu/libGLESv2.so.2 $G/lib/libGLESv2.so; chown -R 1000 $G; du -sh $G/$m; wc -l < $G/$m/cases.txt" < /dev/null
+  ;;
+gles-start)
+  label=$1 m=$2
+  # as deqp-start: only the test run goes to the background
+  "${SSH[@]}" $T "cd $G/$m && rm -f $label.tsv $label.log || exit 1; $(env_for $label) LD_LIBRARY_PATH=$G/lib DEQP_BIN=./deqp-$m DEQP_ARGS='$GLES_ARGS' setsid nohup python3 $G/deqp-batch.py $G/$m $G/$m/cases.txt $G/$m/$label.tsv 180 > $G/$m/$label.log 2>&1 < /dev/null & sleep 2; pgrep -f deqp-batch.py | head -1" < /dev/null
+  ;;
+gles-status)
+  label=$1 m=$2
+  "${SSH[@]}" $T "tail -n 2 $G/$m/$label.log; wc -l < $G/$m/$label.tsv; pgrep -f '[d]eqp-batch.py' > /dev/null && echo running || echo not-running" < /dev/null
+  ;;
+gles-fetch)
+  label=$1 m=$2; mkdir -p "$B/rt"
+  "${SCP[@]}" $T:$G/$m/$label.tsv "$B/rt/gles-$m-$label.tsv" < /dev/null
+  "${SCP[@]}" $T:$G/$m/$label.log "$B/rt/gles-$m-$label.log" < /dev/null
+  cut -f2 "$B/rt/gles-$m-$label.tsv" | sort | uniq -c
+  ;;
 clean)
-  "${SSH[@]}" $T "systemctl stop pvrtest-awake 2>/dev/null; rm -rf $R $D; ls -d $R $D 2>&1 | head -2" < /dev/null
+  "${SSH[@]}" $T "systemctl stop pvrtest-awake 2>/dev/null; du -sh $R $D $G 2>/dev/null" < /dev/null
   ;;
 *) echo "usage: see the head of $0" >&2; exit 2;;
 esac

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 00:10:55 -0600
-Subject: [PATCH 09/16] pco, pvr: don't count color write enable as a
+Subject: [PATCH 09/21] pco, pvr: don't count color write enable as a
  framebuffer fetch
 
 When the color write enables are dynamic, or some are statically off,
@@ -34,7 +34,7 @@ keep the pass type they had.
  4 files changed, 56 insertions(+), 35 deletions(-)
 
 diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
-index ab4129b..2c75655 100644
+index ab4129b6a9e..2c75655c40e 100644
 --- a/src/imagination/pco/pco_data.h
 +++ b/src/imagination/pco/pco_data.h
 @@ -128,6 +128,9 @@ typedef struct _pco_fs_data {
@@ -48,7 +48,7 @@ index ab4129b..2c75655 100644
  
  /** PCO compute shader-specific data. */
 diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
-index 1c469b4..2ac11b2 100644
+index 1c469b4b8d7..2ac11b2146a 100644
 --- a/src/imagination/pco/pco_nir.c
 +++ b/src/imagination/pco/pco_nir.c
 @@ -289,9 +289,6 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
@@ -62,7 +62,7 @@ index 1c469b4..2ac11b2 100644
     data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
  }
 diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
-index b46f8a9..aa7a9bb 100644
+index b46f8a9b8d7..aa7a9bbab3c 100644
 --- a/src/imagination/pco/pco_nir_pvfio.c
 +++ b/src/imagination/pco/pco_nir_pvfio.c
 @@ -372,6 +372,12 @@ static bool lower_pfo_load(nir_builder *b,
@@ -184,7 +184,7 @@ index b46f8a9..aa7a9bb 100644
  
     if (!shader->info.internal)
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 4b63094..02971d8 100644
+index 4b630947004..02971d81250 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -6999,6 +6999,8 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 14:12:08 -0600
-Subject: [PATCH 06/16] pvr: sample a plane view of a multi-planar image from
+Subject: [PATCH 06/21] pvr: sample a plane view of a multi-planar image from
  its plane
 
 A single-plane view of one plane of a multi-planar image (aspect
@@ -32,7 +32,7 @@ to the image's memory, which is a matter of its own.
  3 files changed, 36 insertions(+), 7 deletions(-)
 
 diff --git a/src/imagination/vulkan/pvr_arch_image.c b/src/imagination/vulkan/pvr_arch_image.c
-index a757c32..1a28dd1 100644
+index a757c326dce..1a28dd175e7 100644
 --- a/src/imagination/vulkan/pvr_arch_image.c
 +++ b/src/imagination/vulkan/pvr_arch_image.c
 @@ -92,7 +92,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
@@ -67,7 +67,7 @@ index a757c32..1a28dd1 100644
     info.format = pCreateInfo->format;
     info.layer_size = plane->layer_size;
 diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
-index 4634096..f3e5f31 100644
+index 46340967aa0..f3e5f316c66 100644
 --- a/src/imagination/vulkan/pvr_image.c
 +++ b/src/imagination/vulkan/pvr_image.c
 @@ -117,11 +117,14 @@ static void pvr_image_plane_init_physical_extent(
@@ -90,7 +90,7 @@ index 4634096..f3e5f31 100644
  }
  
 diff --git a/src/imagination/vulkan/pvr_image.h b/src/imagination/vulkan/pvr_image.h
-index 693c226..71601f6 100644
+index 693c226af88..71601f63cec 100644
 --- a/src/imagination/vulkan/pvr_image.h
 +++ b/src/imagination/vulkan/pvr_image.h
 @@ -16,6 +16,7 @@

@@ -1,0 +1,598 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Tue, 22 Dec 2026 12:20:57 -0600
+Subject: [PATCH 18/21] pvr: keep load op shaders and share them between render
+ passes
+
+Every vkCmdBeginRendering() that clears or loads a color attachment
+generated a load op shader: it built the NIR, ran the whole pco compile,
+uploaded the binary with two PDS programs, and the reset of the command
+buffer freed all of it again. In a scrolling Android app that was 17%
+of the render thread (simpleperf, 26.1.6). zink renders with dynamic
+rendering, so every GL client and every compositor does this for every
+frame, and the same few shaders come out each time.
+
+What goes into the shader is small: the clear and load masks, the
+formats of those render targets and where each of them is written (an
+output register, or a tile buffer and an offset), whether a loaded one
+is multisampled, which loaded ones are 2D views of 3D images, and the
+depth clear register with its output. The clear colors and the image
+and sampler state of what is loaded are not in the code. They are
+uploaded for each render pass into the shared registers the shader reads
+them from, and that stays as it was. The two PDS programs depend on
+nothing but the uploaded shader.
+
+The device now keeps up to 32 of them, compiled and uploaded, in a table
+by that key, and the load ops with the same key share one. A load op
+holds a reference from its creation until its command buffer is reset or
+its render pass is destroyed, which is after the GPU is done with it, as
+it was for the buffers it used to own. A shader that no load op holds
+stays until its slot is taken by a new one, in turn, or the device goes.
+When every slot is held, a new shader stays out of the table and goes
+with its load op. The locking and the replacement in turn follow the
+end-of-tile shader cache of "pvr, zink, util: Android bring-up changes
+for the Mi Pad 3 (GX6250)"; the table is per device because the buffers
+are. A kept shader keeps the 128 KiB suballocator buffers its uploads
+were cut from, which is why the table is not larger. The load ops of
+VkRenderPass objects go through the same table.
+
+Not measured on the tablet yet. On the x86 build of the driver under its
+noop DRM shim (no GPU), with assertions and AddressSanitizer: a program
+that records the same three render passes eight times per frame compiles
+three load op shaders in four frames where it compiled 96, with the same
+binaries as before. Recording 1410 render passes over six frames, up to
+422 different attachment layouts in one command buffer (more than the
+table holds), with dynamic rendering and with render passes, submitting
+them and destroying everything: a build that compiles the shader again
+at every hit and compares found all 604 hits equal byte for byte in
+code, shared register count, temps and tile buffer count, and there was
+no leak or bad access.
+---
+ src/imagination/vulkan/pvr_arch_device.c |  12 +
+ src/imagination/vulkan/pvr_arch_mrt.c    | 279 ++++++++++++++++++++---
+ src/imagination/vulkan/pvr_arch_pass.c   |  11 +-
+ src/imagination/vulkan/pvr_device.h      |  17 ++
+ src/imagination/vulkan/pvr_mrt.h         |  69 +++++-
+ 5 files changed, 349 insertions(+), 39 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index 45a020c552e..402cdce2010 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -27,6 +27,7 @@
+ #include "pvr_job_render.h"
+ #include "pvr_rt_dataset.h"
+ #include "pvr_macros.h"
++#include "pvr_mrt.h"
+ #include "pvr_physical_device.h"
+ #include "pvr_query.h"
+ #include "pvr_queue.h"
+@@ -955,6 +956,11 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
+    list_inithead(&device->render_states);
+    simple_mtx_init(&device->rt_dataset_cache_mtx, mtx_plain);
+    memset(device->rt_dataset_cache, 0, sizeof(device->rt_dataset_cache));
++   simple_mtx_init(&device->load_op_program_cache_mtx, mtx_plain);
++   memset(device->load_op_program_cache,
++          0,
++          sizeof(device->load_op_program_cache));
++   device->load_op_program_cache_next = 0;
+ 
+    *pDevice = pvr_device_to_handle(device);
+ 
+@@ -1053,6 +1059,12 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
+    pvr_rt_dataset_cache_flush(device);
+    simple_mtx_destroy(&device->rt_dataset_cache_mtx);
+ 
++   /* After everything that could hold a load op, before the suballocators
++    * that the shaders' buffers come from.
++    */
++   pvr_arch_load_op_program_cache_flush(device);
++   simple_mtx_destroy(&device->load_op_program_cache_mtx);
++
+    pvr_device_dummy_rt_finish(device);
+    pvr_arch_border_color_table_finish(device);
+    pvr_robustness_buffer_finish(device);
+diff --git a/src/imagination/vulkan/pvr_arch_mrt.c b/src/imagination/vulkan/pvr_arch_mrt.c
+index bd59ccd64c5..a10a7e3f22c 100644
+--- a/src/imagination/vulkan/pvr_arch_mrt.c
++++ b/src/imagination/vulkan/pvr_arch_mrt.c
+@@ -360,18 +360,11 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
+    return VK_SUCCESS;
+ }
+ 
+-static void pvr_load_op_fini(struct pvr_load_op *load_op)
+-{
+-   pvr_bo_suballoc_free(load_op->pds_tex_state_prog.pvr_bo);
+-   pvr_bo_suballoc_free(load_op->pds_frag_prog.pvr_bo);
+-   pvr_bo_suballoc_free(load_op->usc_frag_prog_bo);
+-}
+-
+ static void pvr_load_op_destroy(struct pvr_device *device,
+                                 const VkAllocationCallbacks *allocator,
+                                 struct pvr_load_op *load_op)
+ {
+-   pvr_load_op_fini(load_op);
++   pvr_arch_load_op_fini(load_op);
+    vk_free2(&device->vk.alloc, allocator, load_op);
+ }
+ 
+@@ -386,7 +379,7 @@ void pvr_arch_mrt_load_op_state_cleanup(const struct pvr_device *device,
+       const uint32_t load_op_idx = state->load_op_count;
+       struct pvr_load_op *load_op = &state->load_ops[load_op_idx];
+ 
+-      pvr_load_op_fini(load_op);
++      pvr_arch_load_op_fini(load_op);
+    }
+ 
+    vk_free2(&device->vk.alloc, alloc, state);
+@@ -638,39 +631,143 @@ static VkResult pvr_pds_fragment_program_create_and_upload(
+    return VK_SUCCESS;
+ }
+ 
+-VkResult
+-pvr_arch_load_op_shader_generate(struct pvr_device *device,
+-                                 const VkAllocationCallbacks *allocator,
+-                                 struct pvr_load_op *load_op)
++/* The load op shader of a render pass that clears or loads a color attachment
++ * was generated, compiled and uploaded for every vkCmdBeginRendering(); in a
++ * scrolling Android app that was 17% of the render thread's time. What goes
++ * into one is small (struct pvr_load_op_program_key), and an application clears
++ * and loads the same few formats over and over, so the device keeps the shaders,
++ * uploaded, for the load ops with the same key to share. Neither the clear
++ * colors nor the images loaded from are in a shader: they are uploaded for each
++ * render pass, into the shared registers the shader reads them from (see
++ * pvr_load_op_constants_create_and_upload()). The two PDS programs depend on
++ * nothing but the shader.
++ *
++ * A load op holds its shader until it is destroyed, with its command buffer or
++ * render pass, which is after the GPU is done with it. A shader that no load op
++ * holds stays in the table until its slot is taken for another one, in turn, or
++ * the device is destroyed. If every slot is held, a new shader stays out of the
++ * table and goes with its last load op. Two threads that miss the same key at
++ * once each compile and keep a shader of their own; that is rare and harmless.
++ */
++static void
++pvr_load_op_program_output_init(struct pvr_load_op_program_output *output,
++                                const struct usc_mrt_resource *mrt_resource)
++{
++   /* As pvr_uscgen_loadop() tells the two apart. */
++   if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG) {
++      output->index = mrt_resource->reg.output_reg;
++   } else {
++      output->tile_buffer = true;
++      output->index = mrt_resource->mem.tile_buffer;
++      output->offset_dw = mrt_resource->mem.offset_dw;
++   }
++}
++
++static void pvr_load_op_program_key_init(struct pvr_load_op_program_key *key,
++                                         const struct pvr_load_op *load_op)
++{
++   const struct usc_mrt_setup *mrt_setup =
++      load_op->clears_loads_state.mrt_setup;
++   const uint16_t rt_clear_mask = load_op->clears_loads_state.rt_clear_mask;
++   const uint16_t rt_load_mask = load_op->clears_loads_state.rt_load_mask;
++   const int32_t depth_idx = load_op->clears_loads_state.depth_clear_to_reg;
++
++   /* All of it, padding included: the keys are compared as memory. The rest
++    * of the render target setup is not read, and not all of it is
++    * initialized.
++    */
++   memset(key, 0, sizeof(*key));
++
++   key->rt_clear_mask = rt_clear_mask;
++   key->rt_load_mask = rt_load_mask;
++   key->rt_2d_view_3d_mask =
++      load_op->clears_loads_state.rt_2d_view_3d_mask & rt_load_mask;
++   key->msaa =
++      (load_op->clears_loads_state.unresolved_msaa_mask & rt_load_mask) != 0;
++
++   u_foreach_bit (rt_idx, rt_clear_mask | rt_load_mask) {
++      key->dest_vk_format[rt_idx] =
++         load_op->clears_loads_state.dest_vk_format[rt_idx];
++      pvr_load_op_program_output_init(&key->rts[rt_idx],
++                                      &mrt_setup->mrt_resources[rt_idx]);
++   }
++
++   key->depth_clear_to_reg = depth_idx;
++   if (depth_idx != PVR_NO_DEPTH_CLEAR_TO_REG) {
++      const struct usc_mrt_resource *mrt_resource =
++         &mrt_setup->mrt_resources[depth_idx];
++
++      pvr_load_op_program_output_init(&key->depth, mrt_resource);
++      key->depth_intermediate_size = mrt_resource->intermediate_size;
++   }
++}
++
++static void pvr_load_op_program_destroy(struct pvr_load_op_program *program)
++{
++   struct pvr_device *device = program->device;
++
++   pvr_bo_suballoc_free(program->pds_tex_state_prog.pvr_bo);
++   pvr_bo_suballoc_free(program->pds_frag_prog.pvr_bo);
++   pvr_bo_suballoc_free(program->usc_frag_prog_bo);
++   vk_free(&device->vk.alloc, program);
++}
++
++static VkResult
++pvr_load_op_program_create(struct pvr_device *device,
++                           const VkAllocationCallbacks *allocator,
++                           struct pvr_load_op *load_op,
++                           const struct pvr_load_op_program_key *key,
++                           struct pvr_load_op_program **const program_out)
+ {
+    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
++   struct pvr_load_op_program *program;
++   VkResult result;
++
++   /* It can outlive the object the load op is for, so the device's allocator
++    * and not the object's.
++    */
++   program = vk_zalloc(&device->vk.alloc,
++                       sizeof(*program),
++                       8,
++                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!program)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   program->device = device;
++   program->key = *key;
++
++   /* The generator sets the register counts in the load op, the tile buffer
++    * count only if there are tile buffers.
++    */
++   load_op->num_tile_buffers = 0;
+ 
+    pco_shader *loadop = pvr_uscgen_loadop(device->pdevice->pco_ctx, load_op);
+ 
+-   VkResult result = pvr_gpu_upload_usc(device,
+-                                        pco_shader_binary_data(loadop),
+-                                        pco_shader_binary_size(loadop),
+-                                        cache_line_size,
+-                                        &load_op->usc_frag_prog_bo);
++   assert(load_op->const_shareds_count == load_op->shareds_count);
++   program->shareds_count = load_op->shareds_count;
++   program->num_tile_buffers = load_op->num_tile_buffers;
++
++   result = pvr_gpu_upload_usc(device,
++                               pco_shader_binary_data(loadop),
++                               pco_shader_binary_size(loadop),
++                               cache_line_size,
++                               &program->usc_frag_prog_bo);
+ 
+    if (result != VK_SUCCESS) {
+       ralloc_free(loadop);
+-      return result;
++      goto err_free_program;
+    }
+ 
+-   const bool msaa = load_op->clears_loads_state.unresolved_msaa_mask &
+-                     load_op->clears_loads_state.rt_load_mask;
+-
+    result =
+       pvr_pds_fragment_program_create_and_upload(device,
+                                                  allocator,
+                                                  loadop,
+-                                                 load_op->usc_frag_prog_bo,
+-                                                 &load_op->pds_frag_prog,
+-                                                 msaa);
++                                                 program->usc_frag_prog_bo,
++                                                 &program->pds_frag_prog,
++                                                 key->msaa);
+ 
+-   load_op->temps_count = pco_shader_data(loadop)->common.temps;
++   program->temps_count = pco_shader_data(loadop)->common.temps;
+    ralloc_free(loadop);
+ 
+    if (result != VK_SUCCESS)
+@@ -685,17 +782,141 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
+       allocator,
+       1U,
+       0U,
+-      &load_op->pds_tex_state_prog);
++      &program->pds_tex_state_prog);
+    if (result != VK_SUCCESS)
+       goto err_free_pds_frag_prog;
+ 
++   *program_out = program;
++
+    return VK_SUCCESS;
+ 
+ err_free_pds_frag_prog:
+-   pvr_bo_suballoc_free(load_op->pds_frag_prog.pvr_bo);
++   pvr_bo_suballoc_free(program->pds_frag_prog.pvr_bo);
+ 
+ err_free_usc_frag_prog_bo:
+-   pvr_bo_suballoc_free(load_op->usc_frag_prog_bo);
++   pvr_bo_suballoc_free(program->usc_frag_prog_bo);
++
++err_free_program:
++   vk_free(&device->vk.alloc, program);
+ 
+    return result;
+ }
++
++/* For a shader just created: its load op holds the first reference. It takes
++ * the next slot in turn that no load op holds.
++ */
++static void pvr_load_op_program_cache_add(struct pvr_device *device,
++                                          struct pvr_load_op_program *program)
++{
++   struct pvr_load_op_program *evicted = NULL;
++
++   program->ref_count = 1;
++   program->cached = false;
++
++   simple_mtx_lock(&device->load_op_program_cache_mtx);
++
++   for (uint32_t u = 0; u < PVR_LOAD_OP_PROGRAM_CACHE_SIZE; u++) {
++      const uint32_t slot = (device->load_op_program_cache_next + u) %
++                            PVR_LOAD_OP_PROGRAM_CACHE_SIZE;
++      struct pvr_load_op_program *entry = device->load_op_program_cache[slot];
++
++      if (entry && entry->ref_count)
++         continue;
++
++      evicted = entry;
++      device->load_op_program_cache[slot] = program;
++      program->cached = true;
++      device->load_op_program_cache_next =
++         (slot + 1) % PVR_LOAD_OP_PROGRAM_CACHE_SIZE;
++      break;
++   }
++
++   simple_mtx_unlock(&device->load_op_program_cache_mtx);
++
++   /* Out of the table, so no new load op can find it, and no load op holds
++    * it.
++    */
++   if (evicted)
++      pvr_load_op_program_destroy(evicted);
++}
++
++VkResult
++pvr_arch_load_op_shader_generate(struct pvr_device *device,
++                                 const VkAllocationCallbacks *allocator,
++                                 struct pvr_load_op *load_op)
++{
++   struct pvr_load_op_program *program = NULL;
++   struct pvr_load_op_program_key key;
++
++   pvr_load_op_program_key_init(&key, load_op);
++
++   simple_mtx_lock(&device->load_op_program_cache_mtx);
++   for (uint32_t u = 0; u < PVR_LOAD_OP_PROGRAM_CACHE_SIZE; u++) {
++      struct pvr_load_op_program *entry = device->load_op_program_cache[u];
++
++      if (entry && !memcmp(&entry->key, &key, sizeof(key))) {
++         entry->ref_count++;
++         program = entry;
++         break;
++      }
++   }
++   simple_mtx_unlock(&device->load_op_program_cache_mtx);
++
++   if (!program) {
++      VkResult result =
++         pvr_load_op_program_create(device, allocator, load_op, &key, &program);
++      if (result != VK_SUCCESS)
++         return result;
++
++      pvr_load_op_program_cache_add(device, program);
++   }
++
++   load_op->program = program;
++   load_op->pds_frag_prog = program->pds_frag_prog;
++   load_op->pds_tex_state_prog = program->pds_tex_state_prog;
++   load_op->temps_count = program->temps_count;
++   load_op->const_shareds_count = program->shareds_count;
++   load_op->shareds_count = program->shareds_count;
++   load_op->num_tile_buffers = program->num_tile_buffers;
++
++   return VK_SUCCESS;
++}
++
++void pvr_arch_load_op_fini(struct pvr_load_op *load_op)
++{
++   struct pvr_load_op_program *program = load_op->program;
++   struct pvr_device *device;
++   bool destroy;
++
++   if (!program)
++      return;
++
++   device = program->device;
++
++   simple_mtx_lock(&device->load_op_program_cache_mtx);
++   assert(program->ref_count);
++   destroy = !--program->ref_count && !program->cached;
++   simple_mtx_unlock(&device->load_op_program_cache_mtx);
++
++   if (destroy)
++      pvr_load_op_program_destroy(program);
++
++   load_op->program = NULL;
++}
++
++/* For when the device goes away: its command buffers and render passes, and
++ * with them the load ops, are gone by then.
++ */
++void pvr_arch_load_op_program_cache_flush(struct pvr_device *device)
++{
++   for (uint32_t u = 0; u < PVR_LOAD_OP_PROGRAM_CACHE_SIZE; u++) {
++      struct pvr_load_op_program *program = device->load_op_program_cache[u];
++
++      if (!program)
++         continue;
++
++      assert(!program->ref_count);
++      pvr_load_op_program_destroy(program);
++      device->load_op_program_cache[u] = NULL;
++   }
++}
+diff --git a/src/imagination/vulkan/pvr_arch_pass.c b/src/imagination/vulkan/pvr_arch_pass.c
+index f9dec8a8a72..c3a0e1115ba 100644
+--- a/src/imagination/vulkan/pvr_arch_pass.c
++++ b/src/imagination/vulkan/pvr_arch_pass.c
+@@ -330,18 +330,11 @@ static VkResult pvr_render_load_op_init(
+    return pvr_arch_load_op_shader_generate(device, allocator, load_op);
+ }
+ 
+-static void pvr_load_op_fini(struct pvr_load_op *load_op)
+-{
+-   pvr_bo_suballoc_free(load_op->pds_tex_state_prog.pvr_bo);
+-   pvr_bo_suballoc_free(load_op->pds_frag_prog.pvr_bo);
+-   pvr_bo_suballoc_free(load_op->usc_frag_prog_bo);
+-}
+-
+ static void pvr_load_op_destroy(struct pvr_device *device,
+                                 const VkAllocationCallbacks *allocator,
+                                 struct pvr_load_op *load_op)
+ {
+-   pvr_load_op_fini(load_op);
++   pvr_arch_load_op_fini(load_op);
+    vk_free2(&device->vk.alloc, allocator, load_op);
+ }
+ 
+@@ -357,7 +350,7 @@ pvr_render_load_op_state_destroy(struct pvr_device *device,
+       const uint32_t load_op_idx = load_op_state->load_op_count;
+       struct pvr_load_op *load_op = &load_op_state->load_ops[load_op_idx];
+ 
+-      pvr_load_op_fini(load_op);
++      pvr_arch_load_op_fini(load_op);
+    }
+ 
+    vk_free2(&device->vk.alloc, pAllocator, load_op_state);
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index d09896690e3..147c34a65fd 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -39,6 +39,7 @@ typedef struct _pdsc_program pdsc_program;
+ struct pvr_border_color_table;
+ struct pvr_device_static_clear_state;
+ struct pvr_instance;
++struct pvr_load_op_program;
+ struct pvr_queue;
+ struct pvr_render_target;
+ 
+@@ -58,6 +59,14 @@ struct pvr_compute_query_shader {
+  */
+ #define PVR_RT_DATASET_CACHE_SIZE 8
+ 
++/* Load op shaders a device keeps, compiled and uploaded, for the render passes
++ * that clear or load the same formats in the same layout. A process uses a
++ * handful of different ones. A kept shader also keeps alive the 128 KiB
++ * suballocator buffers its three small uploads were cut from, which is why
++ * the table is not larger.
++ */
++#define PVR_LOAD_OP_PROGRAM_CACHE_SIZE 32
++
+ struct pvr_device {
+    struct vk_device vk;
+    struct pvr_instance *instance;
+@@ -182,6 +191,14 @@ struct pvr_device {
+     */
+    simple_mtx_t rt_dataset_cache_mtx;
+    struct pvr_rt_dataset *rt_dataset_cache[PVR_RT_DATASET_CACHE_SIZE];
++
++   /* Load op shaders, shared between the load ops with the same key: see
++    * pvr_arch_load_op_shader_generate().
++    */
++   simple_mtx_t load_op_program_cache_mtx;
++   struct pvr_load_op_program
++      *load_op_program_cache[PVR_LOAD_OP_PROGRAM_CACHE_SIZE];
++   uint32_t load_op_program_cache_next;
+ };
+ 
+ struct pvr_device_memory {
+diff --git a/src/imagination/vulkan/pvr_mrt.h b/src/imagination/vulkan/pvr_mrt.h
+index 249a913f770..d6748ac3194 100644
+--- a/src/imagination/vulkan/pvr_mrt.h
++++ b/src/imagination/vulkan/pvr_mrt.h
+@@ -101,10 +101,68 @@ struct usc_mrt_setup {
+  */
+ #define PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS (PVR_MAX_COLOR_ATTACHMENTS * 2)
+ 
++/* Where pvr_uscgen_loadop() has a render target written: an output register or
++ * a place in a tile buffer.
++ */
++struct pvr_load_op_program_output {
++   uint32_t tile_buffer;
++   /* The output register, or the tile buffer. */
++   uint32_t index;
++   /* The offset in dwords within the tile buffer. */
++   uint32_t offset_dw;
++};
++
++/* Everything pvr_uscgen_loadop() reads to build a load op shader, so the key
++ * that a compiled and uploaded one is kept by. Compared as memory: it is
++ * zeroed before it is filled in, and only what the generator reads is filled
++ * in.
++ */
++struct pvr_load_op_program_key {
++   uint16_t rt_clear_mask;
++   uint16_t rt_load_mask;
++   /* Of the loaded render targets. */
++   uint16_t rt_2d_view_3d_mask;
++   /* Whether a loaded render target is multisampled. */
++   bool msaa;
++
++   /* Of the cleared and loaded render targets. */
++   VkFormat dest_vk_format[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
++   struct pvr_load_op_program_output rts[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
++
++   int32_t depth_clear_to_reg;
++   struct pvr_load_op_program_output depth;
++   uint32_t depth_intermediate_size;
++};
++
++/* A load op shader, compiled and uploaded, with what the hardware state of a
++ * render needs to know about it. The load ops with the same key share it: see
++ * pvr_arch_load_op_shader_generate().
++ */
++struct pvr_load_op_program {
++   struct pvr_device *device;
++   struct pvr_load_op_program_key key;
++
++   struct pvr_suballoc_bo *usc_frag_prog_bo;
++   struct pvr_pds_upload pds_frag_prog;
++   struct pvr_pds_upload pds_tex_state_prog;
++   uint32_t temps_count;
++   uint32_t shareds_count;
++   uint32_t num_tile_buffers;
++
++   /* Under pvr_device::load_op_program_cache_mtx: the load ops that hold it,
++    * and whether the device's table has it.
++    */
++   uint32_t ref_count;
++   bool cached;
++};
++
+ struct pvr_load_op {
+    bool is_hw_object;
+ 
+-   struct pvr_suballoc_bo *usc_frag_prog_bo;
++   /* The shader. It owns the buffers; pds_frag_prog, pds_tex_state_prog and
++    * the counts below are copied from it.
++    */
++   struct pvr_load_op_program *program;
+    uint32_t const_shareds_count;
+    uint32_t shareds_count;
+    uint32_t num_tile_buffers;
+@@ -215,6 +273,15 @@ VkResult
+ #   define pvr_arch_load_op_shader_generate \
+       PVR_PER_ARCH(load_op_shader_generate)
+ 
++void PVR_PER_ARCH(load_op_fini)(struct pvr_load_op *load_op);
++
++#   define pvr_arch_load_op_fini PVR_PER_ARCH(load_op_fini)
++
++void PVR_PER_ARCH(load_op_program_cache_flush)(struct pvr_device *device);
++
++#   define pvr_arch_load_op_program_cache_flush \
++      PVR_PER_ARCH(load_op_program_cache_flush)
++
+ VkResult PVR_PER_ARCH(mrt_load_ops_setup)(struct pvr_cmd_buffer *cmd_buffer,
+                                           const VkAllocationCallbacks *alloc,
+                                           struct pvr_load_op_state **state);

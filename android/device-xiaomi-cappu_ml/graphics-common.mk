@@ -16,6 +16,49 @@ PRODUCT_PACKAGES += \
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.gralloc=minigbm
 
+# Layers that need scaling go to SurfaceFlinger's client target, the rest to planes. The
+# OVL has no scaler: mediatek-drm's plane check refuses any scaled layer (-ERANGE), and
+# drm_hwcomposer's planner then composes the whole frame on the GPU. The wallpaper is
+# such a layer (a 1920x1920 crop shown at 1536x2048), so home, app drawer, shade and
+# recents were composed entirely by RenderEngine, 31 to 49 ms of GPU time a frame.
+# With this, only the wallpaper goes to the client target, which SurfaceFlinger reuses
+# while the wallpaper does not change (see config_wallpaperMaxScale in
+# CappuFrameworksOverlay). Read once when the composer starts (ResourceManager). It
+# takes the kernel's "allow framebuffers smaller than 64 pixels" change as well: before
+# it the 56-pixel status bar could not get a framebuffer at all, and a GPU-composed
+# status bar on top with the wallpaper at the bottom took every layer in between to the
+# GPU too (drm_hwcomposer composes one contiguous range of layers on the GPU).
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.hwc.drm.scale_with_gpu=1
+
+# The OVL has four layers, and mediatek-drm offers the fourth as a cursor plane, which
+# drm_hwcomposer keeps for cursor layers. A tablet without a mouse has none, so frames
+# were composed with three planes: with the notification shade open (wallpaper,
+# launcher, status bar, shade) the launcher joined the wallpaper in the client target and
+# was composed on the GPU each time it changed, 32 ms of GPU time a frame. With this
+# (read by a local change to drm_hwcomposer's DrmDisplayPipeline) the cursor plane is a
+# fourth overlay plane, the topmost; a mouse pointer, when there is one, is composed like
+# any other layer.
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.vendor.hwc.drm.cursor_plane_as_overlay=1
+
+# SurfaceFlinger's frame timing as work durations. Without them it uses the legacy phase
+# offsets: it wakes 1.1 ms after each vblank and holds what it latched for 15.2 ms, so an
+# app frame whose GPU work ends a little after vblank + 1.1 ms waits a whole refresh. In
+# a Settings fling 36-44% of the frames finished in that window, which gave a 2-1-1
+# cadence (about 45 fps) and 32-36 ms dequeue stalls every third frame. SurfaceFlinger
+# commits within 1.9 ms of waking (p99 5.9 ms), so it gets 10.5 ms; apps get 21.8 ms
+# (two refreshes less SurfaceFlinger's 10.5 and 1 ms), which keeps their wakeup where it
+# is today, at vblank + 1.1 ms, and gives app plus GPU 5 ms more to make the latch. No
+# early or earlyGl values: they fall back to these, and SurfaceFlinger counts a reused
+# client target as GPU composition, so screens with more layers than the three planes
+# run on the earlyGl timing all the time. "service call SurfaceFlinger 1047 i64 <sf> i64
+# <early sf> i64 <app>" changes the durations at run time for comparisons.
+PRODUCT_VENDOR_PROPERTIES += \
+    debug.sf.use_phase_offsets_as_durations=1 \
+    debug.sf.late.sf.duration=10500000 \
+    debug.sf.late.app.duration=21800000
+
 # Display brightness (drm_hwcomposer writes /sys/class/backlight/lcd-backlight). The panel
 # backlight, a TI LP8556 in register mode, is linear in light output, but its driver
 # (lp855x) sets no scale and sysfs says "unknown"; drm_hwcomposer then applies the HLG curve

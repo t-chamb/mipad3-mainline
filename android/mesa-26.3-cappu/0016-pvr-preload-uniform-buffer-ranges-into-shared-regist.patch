@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 12:19:10 -0600
-Subject: [PATCH 16/16] pvr: preload uniform buffer ranges into shared
+Subject: [PATCH 16/21] pvr: preload uniform buffer ranges into shared
  registers
 
 Mark plain uniform buffer bindings with a single descriptor as
@@ -62,7 +62,7 @@ ones inside the range and zeroes for the rest.
  4 files changed, 201 insertions(+), 22 deletions(-)
 
 diff --git a/src/imagination/vulkan/pds/pvr_pds.h b/src/imagination/vulkan/pds/pvr_pds.h
-index fe133bc..0021f22 100644
+index fe133bce841..0021f228020 100644
 --- a/src/imagination/vulkan/pds/pvr_pds.h
 +++ b/src/imagination/vulkan/pds/pvr_pds.h
 @@ -1107,23 +1107,35 @@ struct pvr_const_map_entry_descriptor_set {
@@ -106,7 +106,7 @@ index fe133bc..0021f22 100644
  } PVR_PACKED;
  
 diff --git a/src/imagination/vulkan/pds/pvr_pipeline_pds.c b/src/imagination/vulkan/pds/pvr_pipeline_pds.c
-index 0b58cba..4932b8f 100644
+index 0b58cbab52d..4932b8f1c3f 100644
 --- a/src/imagination/vulkan/pds/pvr_pipeline_pds.c
 +++ b/src/imagination/vulkan/pds/pvr_pipeline_pds.c
 @@ -175,6 +175,24 @@ static ALWAYS_INLINE uint32_t pvr_pds_encode_doutu(uint32_t cc,
@@ -225,7 +225,7 @@ index 0b58cba..4932b8f 100644
        next_const64++;
        next_const32++;
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 05369f8..a75e6d6 100644
+index 05369f84aae..a75e6d65ac2 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -5885,6 +5885,79 @@ static VkResult pvr_setup_descriptor_mappings(
@@ -309,7 +309,7 @@ index 05369f8..a75e6d6 100644
           const struct pvr_const_map_entry_descriptor_set *desc_set_entry =
              (struct pvr_const_map_entry_descriptor_set *)entries;
 diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
-index acf6a70..4607ecb 100644
+index acf6a704cbc..4607ecb76a1 100644
 --- a/src/imagination/vulkan/pvr_arch_pipeline.c
 +++ b/src/imagination/vulkan/pvr_arch_pipeline.c
 @@ -544,6 +544,28 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
