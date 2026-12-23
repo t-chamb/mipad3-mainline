@@ -52,7 +52,8 @@ push)
   "${SSH[@]}" $T "mkdir -p $R/$label && printf '{\n \"ICD\": {\n  \"api_version\": \"1.2.0\",\n  \"library_path\": \"$R/$label/libvulkan_powervr_mesa.so\"\n },\n \"file_format_version\": \"1.0.1\"\n}\n' > $R/$label.json" < /dev/null
   "${SCP[@]}" "$so" $T:$R/$label/libvulkan_powervr_mesa.so < /dev/null
   if [ -n "${3:-}" ]; then
-    gl=(libEGL_mesa.so.0 libgallium-26.3.1.so libgbm.so.1)
+    gal=$(cd "$3" && ls libgallium-*.so | head -1)
+    gl=(libEGL_mesa.so.0 "$gal" libgbm.so.1)
     "${SSH[@]}" $T "mkdir -p $R/$label/lib && rm -f $R/$label/lib/*" < /dev/null
     "${SCP[@]}" "${gl[@]/#/$3/}" $T:$R/$label/lib/ < /dev/null
   fi

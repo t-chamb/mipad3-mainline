@@ -10,7 +10,7 @@ The scripts carry the paths of the machine they were written on; the table at th
 |---|---|
 | `build-rootfs.sh` | the root file system: an ext4 image for the volume `linux_root`, from ubuntu-base, with Phosh, GNOME, Lomiri, GDM and mesa-cappu (host, as root) |
 | `build-sysroot.sh` | the arm64 sysroot with the -dev packages the Mesa cross build needs (host, as root) |
-| `build-mesa.sh` | the mesa-cappu package: Mesa 26.3.1 with the tablet's commits, cross-built, installed under `/opt/mesa-cappu` |
+| `build-mesa.sh` | the mesa-cappu package: Mesa 26.3.3 with the tablet's commits, cross-built, installed under `/opt/mesa-cappu` |
 | `mesa-aarch64-ubuntu.cross` | the meson cross file of `build-mesa.sh` (clang-21 against the sysroot) |
 | `build-deqp.sh` | the Vulkan conformance tests (deqp-vk) cross-built against the sysroot; only for repeating the GPU test numbers |
 | `build-deqp-gles.sh` | the OpenGL ES conformance tests (deqp-gles2, -gles3, -gles31) from the same source, for zink on the tablet |

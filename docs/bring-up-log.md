@@ -2301,6 +2301,86 @@ Open: the light of the touch keys is on whenever the tablet is, as before; 19.1 
 off with the screen. LineageOS's button light settings need a "buttons" light in the lights
 service.
 
+## Mesa 26.3.3 and hardware decoding in GStreamer (2026-12-23)
+
+**Mesa 26.3.3.** The series moved from 26.3.1 to the 26.3.3 release (`fdf425f`), as
+branch `cappu-26.3.3` of `github.com/t-chamb/mesa`; `cappu-26.3` stays as it was
+published. Twenty-two of the 23 commits applied as they were. 26.3.3 has f49d97c54ed
+("pvr: fix offset for single-plane image views on multi-plane images"), which sets the
+plane's offset for a view of one plane, and our 0006 added the same offset to the texture
+address: kept whole, the offset would have counted twice. 0006 now gives the view its
+plane's extent only. One commit was added: Alex Novak's zink fix from Nura (0024).
+zink's shadow blit for an attachment left that attachment's pending clears enabled, so
+binding the blit's own framebuffer flushed them, which started the render pass again,
+which blitted again, until the stack ran out. The fix saves and zeroes the pending clears
+around the blit. The details are in `android/mesa-26.3-cappu/NOTES.txt`, "Mesa 26.3.3".
+
+Checked against the installed 26.3.1+cappu23, per test: the 53 off-screen GLES outputs of
+the render test, byte for byte; dEQP-GLES2 (17165 cases: 16989 pass, 63 fail, 110 not
+supported, 3 quality warnings) and dEQP-GLES3 (11192: 10529 / 494 / 119 / 50), the same
+for every case but two stencil tests of GLES2 (`rbo_rgb565_stencil_index8`,
+`tex2d_rgb_stencil_index8`) that fail and pass from run to run with either library (three
+more runs of each: both failed every time with 26.3.1, and one of them passed once with
+26.3.3); dEQP-GLES31 without `copy_image` (8469 cases: 5534 pass, 147 fail, 2783 not
+supported, 5 quality warnings against 5533 / 148), the one difference a synchronization
+test (`inter_call.with_memory_barrier.image_atomic_overwrite`) that passed with 26.3.3;
+and 3616 dEQP-VK cases (354 / 11 / 3251), identical. The GPU recovered once in each
+GLES 3.1 run and seven times in each Vulkan run, the same for both.
+
+**A GPU lockup that was already there.** The first GLES 3.1 run, on the installed
+26.3.1+cappu23, had 4002 failures, and 3853 of them were in `copy_image`
+(`glCopyImageSubData`): 2612 in `non_compressed`, 1073 in `mixed`, 168 in `compressed`.
+They came with about 30000 GPU recoveries: lockups the firmware blamed on the fragment
+data master, with a page fault at the same address each time. After the run the kernel's
+GPU scheduler hung. The test process was a zombie with one thread asleep in
+`drm_sched_entity_kill`, called from `pvr_queue_kill` and `pvr_context_destroy` when the
+file was closed, and `pvr_queue_get_job_cccb_fence` warned. No GPU job ran after that,
+and the shutdown waited on the process until the power key restarted the tablet. That is
+two bugs of their own: the copies that lock up the GPU (Mesa's driver or zink), and a
+context teardown in drm/imagination that never finishes after a run of recoveries. Both
+are open. The 26.3.3 runs leave `copy_image` out.
+
+**Decoding in GStreamer.** The decoder writes only MT21C, MediaTek's tiled format, so
+GStreamer under Ubuntu had no hardware decoder ("Video at the panel's size"). Alex Novak
+had written the two patches for Nura: MT21C as caps of its own, and each decoder whose only
+output is MT21C registered as a bin of the decoder and `v4l2convert`, the MDP, which reads
+MT21C and imports the decoder's buffers as dma-bufs. Ported to Ubuntu's 1.28.2 they are
+0004 and 0005 of `ubuntu/gst-plugins-good/`. The port had two bugs, both in 0004:
+
+- The plugin crashed while loading, and GStreamer then blacklisted it (encoders and all).
+  `gst_element_register()` runs the raw decoder's class_init at once, which frees its
+  class data, and the bin's data was read from it afterwards. The original has the same
+  order. The bin's data is now filled in first.
+- `v4l2convert` refused the decoder's output: "does support non-contiguous planes". 1.28
+  marks a two-plane format by the branch that maps caps to a fourcc (`fourcc_nc`), where
+  main has a flag in its format table, and the port had taken the one-plane branch.
+
+That gave pictures, and a comparison with the software decoders (openh264, libvpx) on the
+same streams gave identical frames for VP8 and VP9 at 1280x720 and 1920x1080 and for
+H.264 at 1280x720. H.264 at 1920x1080 was at 19.5 dB: the top rows were exact, row 1060
+of the hardware's picture was row 1068 of openh264's, and the bottom rows were black. The
+MDP was scaling 1088 rows into 1080. GStreamer takes the visible size from
+`V4L2_SEL_TGT_COMPOSE_DEFAULT`, which the stateful decoder interface says equals the crop
+rectangle, and mtk-vcodec answered it with the coded size. (Android's codec2 HAL and our
+own tools read `V4L2_SEL_TGT_COMPOSE`, which was right.) The kernel commit `9918dd7deffd`
+answers both from the stream's crop. With it, all six streams decode identically to the
+software decoders, frame for frame, and no frame is copied on the way into the MDP.
+
+The test streams come from the tablet's own encoders where they can make them
+(`v4l2h264enc`, `v4l2vp8enc`) and from openh264 and libvpx otherwise. The encoders take
+sizes in steps of 16 from 160x128, so not 1920x1080, and `v4l2h264enc` writes the baseline
+profile by default, which the decoder refuses (it takes constrained baseline, main and
+high). The script is `userspace/tests/gpu-bench/gst-decode-check.sh`, with
+`gst-decode-cmp.py` on the host.
+
+Installed on 2026-12-23: mesa-cappu 26.3.3+cappu24.g5948020-1 under Ubuntu, a vendor volume
+with the same commits under LineageOS 24 ("OpenGL ES 3.1 Mesa 26.3.3 (git-5948020cc6)"),
+gst-plugins-good `+cappu5` under Ubuntu, and `boot-lvm-rc7-perf4.img` in the recovery slot
+(7.4.0-rc7-00131-g9918dd7deffd). LineageOS 24, frames per second while animating, three
+rounds, against the images installed in the morning: Settings list 62.5 and 62.5, app
+drawer 51.7 and 52.2, notification shade 40.8 and 43.1, recents 36.6 and 36.9; the same
+within the noise.
+
 ## Two lessons from 2026-11-22
 
 ### A shell that cannot be killed (lesson of 2026-11-22)

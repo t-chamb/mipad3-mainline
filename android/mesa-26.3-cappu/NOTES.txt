@@ -1,17 +1,18 @@
-Mesa 26.3.1 for the Mi Pad 3: the patch series
+Mesa 26.3.3 for the Mi Pad 3: the patch series
 ==============================================
 
-Twenty-three commits on Mesa 26.3.1 (fec8830), in the order they apply. 0001 is the Android
+Twenty-four commits on Mesa 26.3.3 (fdf425f), in the order they apply. 0001 is the Android
 bring-up patch; the build recipe is ../mesa-26.3-BUILD-NOTES.txt. Each patch carries its
 own description. This file is about what they were for and what was measured on the
 tablet. The same commits are a branch of a Mesa fork: github.com/t-chamb/mesa, branch
-cappu-26.3.
+cappu-26.3.3. The series was first written on 26.3.1 (fec8830, branch cappu-26.3, which
+stays as it was published); the move to 26.3.3 is described at the end ("Mesa 26.3.3").
 
-All twenty-three are in both systems since 2026-12-23. The prebuilt libraries of the
-LineageOS 24 device tree were rebuilt from them, and the Ubuntu package is mesa-cappu
-26.3.1+cappu23.g475e851-1. Its version names 475e851, the first spelling of 0023; the
-commits were reworded afterwards (colour to color) without a change to any file, so 851f2a0
-on the branch has the same tree. 0008 to 0023 were written and measured on the tablet.
+0001 to 0023 are ours except 0019, Icenowy Zheng's (upstream in main); 0024 is Alex
+Novak's zink fix. The Ubuntu package is mesa-cappu 26.3.3+cappu24.g5948020-1, and the prebuilt
+libraries of the LineageOS 24 device tree are built from the same commits (their version
+string reads "Mesa 26.3.3 (git-5948020cc6)"). 0008 to 0023 were written and measured on
+the tablet.
 
 Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
 -------------------------------------------------------------------
@@ -30,9 +31,11 @@ magenta, and 1080p30 showed at 12 frames per second.
         multi-planar images take their plane offsets.
   0005  vkCreateImage fails for the modifier layouts the driver would misread, where it
         had an assert.
-  0006  a view of one plane of a multi-planar image samples that plane. Rendering into
-        such a view is left alone: on the GX6250 it locks up the geometry data master,
-        one GPU recovery per render, with 26.3.1 and with these patches alike.
+  0006  a view of one plane of a multi-planar image samples that plane (on 26.3.3 the
+        patch gives the view its plane's extent only; 26.3.3 sets the plane's offset
+        itself, see "Mesa 26.3.3" below). Rendering into such a view is left alone: on
+        the GX6250 it locks up the geometry data master, one GPU recovery per render,
+        with 26.3.1 and with these patches alike.
 
 Outside Mesa: the hardware decoders write NV12 for the GPU stack (v4l2_codec2,
 ro.vendor.v4l2_codec2.mt21c.output_format; YV12 for the SwiftShader stack, which cannot
@@ -476,11 +479,57 @@ with git-7321c1a71a under LineageOS 24, 2026-12-22):
   on the GPU. With the big cores held at 2.1 GHz the rates are the same (drawer 36.2,
   shade 35.5), so the CPU is not the limit; the fragment rate of the GPU is.
 
+Mesa 26.3.3 (2026-12-23): 0006 changed, 0024
+--------------------------------------------
+
+The series moved from 26.3.1 to the 26.3.3 release (fdf425f). Twenty-two of the
+twenty-three commits apply as they were (the same patch ids); 0006 does not:
+
+  0006  26.3.3 has f49d97c54ed ("pvr: fix offset for single-plane image views on
+        multi-plane images"), which sets the plane's offset in the view's image info;
+        the texture address is the image's address plus that offset. 0006 added the
+        plane's offset to the address as well, so kept whole it would have counted the
+        offset twice. It now gives the view its plane's extent only, and its subject
+        says so ("give a plane view of a multi-planar image its plane's extent").
+  0024  Alex Novak's zink fix from Nura: zink_render_attachment_shadow() cleared every
+        pending clear but its own attachment's before the replicate blit, and binding the
+        blit's framebuffer flushed that clear, which began rendering again, which blitted
+        again, until the stack overflowed. The pending clears are saved and zeroed around
+        the blit and put back after it.
+
+Checks, per test, against the installed 26.3.1+cappu23 with the same kernel:
+  the 53 off-screen GLES outputs, byte for byte;
+  dEQP-GLES2, 17165 cases (16989 pass, 63 fail, 110 not supported, 3 quality warnings),
+  and dEQP-GLES3, 11192 (10529 / 494 / 119 / 50): the same for each case but two stencil
+  tests of GLES2 (rbo_rgb565_stencil_index8, tex2d_rgb_stencil_index8) that pass and fail
+  from run to run with both libraries;
+  dEQP-GLES31 without copy_image, 8469 cases: 5534 pass, 147 fail, 2783 not supported,
+  5 quality warnings, against 5533 / 148 / 2783 / 5; the one difference is
+  synchronization.inter_call.with_memory_barrier.image_atomic_overwrite, a pass with
+  26.3.3;
+  dEQP-VK, 3616 cases (354 / 11 / 3251), identical.
+The GPU recovered once in each GLES 3.1 run and seven times in each Vulkan run, the same
+for both libraries.
+
+copy_image is left out because it locks up the GPU with 26.3.1+cappu23 already: 3853 of
+the 4002 GLES 3.1 failures of the full run (12601 cases) were in it, with about 30000
+recoveries, each a lockup of the fragment data master with a page fault at the same
+address. After that run the kernel could not tear the test's context down (a thread
+asleep in drm_sched_entity_kill, from pvr_context_destroy) and no GPU job ran until the
+tablet was restarted. See Open.
+
+LineageOS 24 with the vendor image of 5948020, frames per second while animating, three
+rounds, against the image of 851f2a0 (0001 to 0023 on 26.3.1): Settings list 62.5 and
+62.5, app drawer 51.7 and 52.2, notification shade 40.8 and 43.1, recents 36.6 and 36.9.
+
 Open:
   - The fragment rate (measured since: see 0022 and 0023 above; the bare pass runs at the
     hardware's rate). What is left in a blended shader is instruction throughput: four
     copies of shared registers that copy propagation could drop, blending in 32 bits
     where 16 would do, and the unpack and pack around it. GLES through zink also pays
     about 1.2 ms more per pass than the same pass in Vulkan (3.3 ms against 2.1 ms).
+  - glCopyImageSubData (dEQP-GLES31 copy_image) locks up the GPU, thousands of times in a
+    run, and after such a run drm/imagination does not finish tearing the context down.
+    Neither is looked into yet.
   - 0017 to 0023 have not been sent upstream. 0019 is upstream already; 0020 and 0021
     would go to main as they are; 0022 and 0023 have to be checked against main.

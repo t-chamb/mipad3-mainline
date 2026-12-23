@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 00:10:55 -0600
-Subject: [PATCH 11/23] pco, pvr: get early fragment test shaders that write to
+Subject: [PATCH 11/24] pco, pvr: get early fragment test shaders that write to
  memory shaded
 
 Hidden surface removal does not shade the fragments of opaque and
@@ -77,7 +77,7 @@ index 22b5893c039..d7ff5c9289a 100644
        /* Clamp depth to [0..1] */
        state->depth_feedback_src = nir_fsat(b, state->depth_feedback_src);
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 02971d81250..05369f84aae 100644
+index 54a298dc1cd..2d27966e68c 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -8751,6 +8751,9 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
@@ -139,7 +139,7 @@ index 052f2ac6e37..2a6a0e264f7 100644
     else
        fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
 diff --git a/src/imagination/vulkan/pvr_cmd_buffer.h b/src/imagination/vulkan/pvr_cmd_buffer.h
-index 36e9c5c033d..5d079dcd039 100644
+index a5b8c8c6cd8..a3b9105a3ee 100644
 --- a/src/imagination/vulkan/pvr_cmd_buffer.h
 +++ b/src/imagination/vulkan/pvr_cmd_buffer.h
 @@ -164,6 +164,11 @@ struct pvr_sub_cmd_gfx {

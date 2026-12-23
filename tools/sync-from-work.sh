@@ -118,10 +118,11 @@ M3=${CAPPU_MESA3:-/mnt/aosp/mainline/mesa-android-26.3}
 [ -d $M3 ] && cp -p $M3/BUILD-NOTES.txt $T/../android/mesa-26.3-BUILD-NOTES.txt
 # the Mesa 26.3 source changes as a series (NOTES.txt beside them is written by hand)
 MS=${CAPPU_MESA_SRC:-/mnt/aosp/mainline/mesa-26.3.1}
-if git -C $MS rev-parse -q --verify cappu-26.3-wt >/dev/null 2>&1; then
+# (on Mesa 26.3.3 since 2026-12-23: the tag mesa-26.3.3 and the branch cappu-26.3.3)
+if git -C $MS rev-parse -q --verify cappu-26.3.3 >/dev/null 2>&1; then
   rm -f $T/../android/mesa-26.3-cappu/0*.patch
   git -C $MS format-patch -q --no-signature --zero-commit \
-    fec8830e9c94b1d67f3d8469467d5529fb2978cd..cappu-26.3-wt -o $T/../android/mesa-26.3-cappu
+    mesa-26.3.3..cappu-26.3.3 -o $T/../android/mesa-26.3-cappu
 fi
 # the kernel itself is published as branches of github.com/t-chamb/linux (README)
 # LineageOS 19.1's kernel: the f_fs backports its boot image carries (README of lineageos-19.1/)

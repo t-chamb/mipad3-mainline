@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Novak <neur-alx@agentmail.to>
+Date: Mon, 21 Dec 2026 21:00:00 +0100
+Subject: [PATCH 24/24] zink: prevent attachment shadow blit recursion on
+ pending clears
+
+In zink_render_attachment_shadow(), clear_mask selects every attachment
+except i. Clearing ~clear_mask before util_blitter_blit_generic() leaves
+bit i active in ctx->clears_enabled and ctx->rp_clears_enabled. When
+util_blitter_blit_generic() binds the transient surface via
+pipe->set_framebuffer_state(), zink_set_framebuffer_state() calls
+zink_flush_clears() before ctx->transient_attachments is cleared,
+re-entering begin_rendering(ctx, true) -> zink_render_attachment_shadow()
+and triggering u_blitter recursion followed by stack overflow.
+
+Save and zero all pending clears around the internal replicate blit so
+zink_set_framebuffer_state() cannot flush clears recursively, then
+restore ctx->clears_enabled and ctx->rp_clears_enabled verbatim so
+partial/explicit clears on attachment i and all clears on other
+attachments are preserved for the render pass. Full clears on attachment
+i already skip the blit via zink_fb_clear_full_exists().
+
+Do not gate flush_clears on !ctx->blitting in zink_set_framebuffer_state(),
+as zink_blit() relies on flushing clears during util_blitter_blit() when
+!can_store_clears.
+
+Signed-off-by: Alex Novak <neur-alx@agentmail.to>
+---
+ src/gallium/drivers/zink/zink_render_pass.c | 11 ++++-------
+ 1 file changed, 4 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_render_pass.c b/src/gallium/drivers/zink/zink_render_pass.c
+index 70daf65cd21..32a0e492b17 100644
+--- a/src/gallium/drivers/zink/zink_render_pass.c
++++ b/src/gallium/drivers/zink/zink_render_pass.c
+@@ -217,13 +217,10 @@ zink_render_attachment_shadow(struct zink_context *ctx, uint32_t attachment_shad
+       ctx->blitting = false;
+       zink_blit_barriers(ctx, zink_resource(src), transient, true);
+       ctx->blitting = true;
+-      unsigned clear_mask = i == PIPE_MAX_COLOR_BUFS ?
+-                              (BITFIELD_MASK(PIPE_MAX_COLOR_BUFS) << 2) :
+-                              (PIPE_CLEAR_DEPTHSTENCIL | ((BITFIELD_MASK(PIPE_MAX_COLOR_BUFS) & ~BITFIELD_BIT(i)) << 2));
+-      unsigned clears_enabled = ctx->clears_enabled & clear_mask;
+-      unsigned rp_clears_enabled = ctx->rp_clears_enabled & clear_mask;
+-      ctx->clears_enabled &= ~clear_mask;
+-      ctx->rp_clears_enabled &= ~clear_mask;
++      unsigned clears_enabled = ctx->clears_enabled;
++      unsigned rp_clears_enabled = ctx->rp_clears_enabled;
++      ctx->clears_enabled = 0;
++      ctx->rp_clears_enabled = 0;
+       util_blitter_blit_generic(ctx->blitter, &dst_view, &dstbox,
+                                  src_view, &dstbox, ctx->fb_state.width, ctx->fb_state.height,
+                                  PIPE_MASK_RGBAZS, PIPE_TEX_FILTER_NEAREST, NULL,

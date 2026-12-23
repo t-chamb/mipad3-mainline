@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 00:10:54 -0600
-Subject: [PATCH 08/23] pvr: keep the triangle merging flag in step with the
+Subject: [PATCH 08/24] pvr: keep the triangle merging flag in step with the
  ISP state
 
 Triangle merging is disabled for lines, for punch-through objects and
@@ -20,7 +20,7 @@ changes that let objects be opaque or translucent again.
  1 file changed, 11 insertions(+), 8 deletions(-)
 
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 1351457de39..4b630947004 100644
+index a535e3e1720..0a95647f5e7 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -7097,8 +7097,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,

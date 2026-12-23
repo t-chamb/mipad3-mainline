@@ -1,0 +1,611 @@
+From: Alex Novak <neur-alx@agentmail.to>
+Subject: v4l2: add MT21C caps and decoder-converter bin autoplugging
+Description: v4l2: add MT21C caps and decoder-converter bin autoplugging
+ Expose MediaTek MT21C tiled video format via video/x-mtk-mt21c so hardware
+ decoders (v4l2h264dec/v4l2vp8dec/v4l2vp9dec) plug cleanly through v4l2convert
+ with DMABuf import instead of bypassing into unsupported GL shader conversion.
+ .
+ MT21C is the MT8173 decoder's capture format, which only the MDP (v4l2convert)
+ reads; each such decoder is registered as a bin of the raw decoder and
+ v4l2convert, so playbin plugs the pair and frames go to the MDP as dma-bufs.
+ .
+ From Nura (github.com/Neur-alx/nura-xiaomi-cappu, gst-patches/0001, 3157907),
+ ported to 1.28.2: the format table entry without the GST_V4L2_MPLANE flag
+ (not in 1.28), the colorimetry condition and the caps-to-fourcc branch in
+ 1.28.2's form; that branch sets fourcc_nc, which is how 1.28 marks a
+ non-contiguous (two-plane) format, so v4l2convert asks the MDP for the two
+ planes it reports; the bin's class data is filled in before the raw decoder is
+ registered, since gst_element_register() runs the raw decoder's class_init
+ at once and that frees its cdata (the original read cdata->sink_caps after
+ the free, and the plugin crashed while loading); the rest as written.
+Signed-off-by: Alex Novak <neur-alx@agentmail.to>
+Forwarded: no
+Last-Update: 2026-12-23
+---
+diff --git a/sys/v4l2/gstv4l2bufferpool.c b/sys/v4l2/gstv4l2bufferpool.c
+index 4e59743..990461f 100644
+--- a/sys/v4l2/gstv4l2bufferpool.c
++++ b/sys/v4l2/gstv4l2bufferpool.c
+@@ -641,8 +641,7 @@ gst_v4l2_buffer_pool_set_config (GstBufferPool * bpool, GstStructure * config)
+ 
+   /* keep a GstVideoInfo with defaults for the when we need to copy */
+   gst_video_info_dma_drm_init (&pool->caps_info);
+-  if (!gst_video_info_dma_drm_from_caps (&pool->caps_info, caps) &&
+-      !gst_video_info_from_caps (&pool->caps_info.vinfo, caps)) {
++  if (!gst_v4l2_object_video_info_from_caps (&pool->caps_info, caps)) {
+     goto wrong_config;
+   }
+ 
+diff --git a/sys/v4l2/gstv4l2object.c b/sys/v4l2/gstv4l2object.c
+index 6ae6aec..a6a6e55 100644
+--- a/sys/v4l2/gstv4l2object.c
++++ b/sys/v4l2/gstv4l2object.c
+@@ -232,6 +232,7 @@ static GstV4L2FormatDesc gst_v4l2_formats[] = {
+   {MAP_FMT (NV24, NV24),                        KNOWN_DRM_MAP,                      GST_V4L2_RAW},
+   {MAP_FMT (NV42, UNKNOWN),                     MAP_DRM (NV42, LINEAR),             GST_V4L2_RAW},
+   {MAP_FMT (MM21, NV12_16L32S),                 KNOWN_DRM_MAP,                      GST_V4L2_RAW},
++  {MAP_FMT (MT21C, NV12_16L32S),                MAP_DRM (INVALID, INVALID),         GST_V4L2_RAW},
+   {MAP_FMT (P010, P010_10LE),                   KNOWN_DRM_MAP,                      GST_V4L2_RAW},
+ 
+   /* Bayer formats - see http://www.siliconimaging.com/RGB%20Bayer.htm */
+@@ -1210,6 +1211,7 @@ gst_v4l2_object_format_get_rank (const struct v4l2_fmtdesc *fmt)
+     case V4L2_PIX_FMT_NV61M:   /* Same as NV61      */
+     case V4L2_PIX_FMT_NV24:    /* 24  Y/CrCb 4:4:4  */
+     case V4L2_PIX_FMT_MM21:    /* NV12 Y 16x32, UV 16x16 tile */
++    case V4L2_PIX_FMT_MT21C:   /* MTK compressed block mode */
+     case V4L2_PIX_FMT_NV12M_8L128:
+     case V4L2_PIX_FMT_NV12M_10BE_8L128:
+       rank = YUV_ODD_BASE_RANK;
+@@ -1725,6 +1727,9 @@ gst_v4l2_object_v4l2fourcc_to_bare_struct (guint32 fourcc,
+     case V4L2_PIX_FMT_PWC2:
+       structure = gst_structure_new_empty ("video/x-pwc2");
+       break;
++    case V4L2_PIX_FMT_MT21C:
++      structure = gst_structure_new_empty ("video/x-mtk-mt21c");
++      break;
+     default:
+       break;
+   }
+@@ -1823,7 +1828,8 @@ add_non_colorimetry_caps (GstV4l2Object * v4l2object, GstCaps * caps)
+     GstStructure *structure = gst_caps_get_structure (caps, i);
+     GstCapsFeatures *features = gst_caps_get_features (caps, i);
+ 
+-    if (gst_structure_has_name (structure, "video/x-raw")
++    if ((gst_structure_has_name (structure, "video/x-raw")
++            || gst_structure_has_name (structure, "video/x-mtk-mt21c"))
+         && gst_structure_has_field (structure, "colorimetry")) {
+       GstStructure *alt_s = gst_structure_copy (structure);
+       gst_structure_remove_field (alt_s, "colorimetry");
+@@ -2015,6 +2021,34 @@ gst_v4l2_object_probe_template_caps (const gchar * device, gint video_fd,
+  * @fps_n/@fps_d: location for framerate
+  * @size: location for expected size of the frame or 0 if unknown
+  */
++gboolean
++gst_v4l2_object_video_info_from_caps (GstVideoInfoDmaDrm * info, GstCaps * caps)
++{
++  const GstStructure *s = gst_caps_get_structure (caps, 0);
++
++  if (s && gst_structure_has_name (s, "video/x-mtk-mt21c")) {
++    GstCaps *tmp = gst_caps_copy (caps);
++    GstStructure *ts = gst_caps_get_structure (tmp, 0);
++    gboolean ret;
++
++    gst_structure_set_name (ts, "video/x-raw");
++    gst_structure_set (ts, "format", G_TYPE_STRING, "NV12_16L32S", NULL);
++    gst_caps_set_features (tmp, 0,
++        gst_caps_features_new_single_static_str
++        (GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY));
++    ret = gst_video_info_from_caps (&info->vinfo, tmp);
++    gst_caps_unref (tmp);
++    if (ret) {
++      info->drm_fourcc = DRM_FORMAT_INVALID;
++      info->drm_modifier = DRM_FORMAT_MOD_INVALID;
++    }
++    return ret;
++  }
++
++  return gst_video_info_dma_drm_from_caps (info, caps) ||
++      gst_video_info_from_caps (&info->vinfo, caps);
++}
++
+ static gboolean
+ gst_v4l2_object_get_caps_info (GstV4l2Object * v4l2object, GstCaps * caps,
+     struct v4l2_fmtdesc **format, GstVideoInfoDmaDrm * info)
+@@ -2028,8 +2062,7 @@ gst_v4l2_object_get_caps_info (GstV4l2Object * v4l2object, GstCaps * caps,
+ 
+   mimetype = gst_structure_get_name (structure);
+ 
+-  if (!gst_video_info_dma_drm_from_caps (info, caps) &&
+-      !gst_video_info_from_caps (&info->vinfo, caps))
++  if (!gst_v4l2_object_video_info_from_caps (info, caps))
+     goto invalid_format;
+ 
+   if (g_str_equal (mimetype, "video/x-raw")) {
+@@ -2053,6 +2086,8 @@ gst_v4l2_object_get_caps_info (GstV4l2Object * v4l2object, GstCaps * caps,
+       fourcc_nc = desc->v4l2_format;
+     if (fallback_desc)
+       fourcc = fallback_desc->v4l2_format;
++  } else if (g_str_equal (mimetype, "video/x-mtk-mt21c")) {
++    fourcc_nc = V4L2_PIX_FMT_MT21C;
+   } else if (g_str_equal (mimetype, "video/mpegts")) {
+     fourcc = V4L2_PIX_FMT_MPEG;
+   } else if (g_str_equal (mimetype, "video/x-dv")) {
+@@ -3162,6 +3197,14 @@ gst_v4l2_object_probe_caps_for_format (GstV4l2Object * v4l2object,
+ 
+     step_w = MAX (size.stepwise.step_width, 1);
+     step_h = MAX (size.stepwise.step_height, 1);
++    if (V4L2_TYPE_IS_OUTPUT (v4l2object->type)) {
++      const GstV4L2FormatDesc *desc =
++          gst_v4l2_object_get_desc_from_v4l2fourcc (pixelformat);
++      if (desc && (desc->flags & GST_V4L2_CODEC)) {
++        step_w = 1;
++        step_h = 1;
++      }
++    }
+     w = MAX (size.stepwise.min_width, step_w);
+     h = MAX (size.stepwise.min_height, step_h);
+     maxw = MIN (size.stepwise.max_width, G_MAXINT);
+@@ -3471,6 +3514,10 @@ gst_v4l2_object_setup_pool (GstV4l2Object * v4l2object, GstCaps * caps)
+       if (!V4L2_TYPE_IS_OUTPUT (v4l2object->type) &&
+           gst_v4l2_object_is_dmabuf_supported (v4l2object)) {
+         mode = GST_V4L2_IO_DMABUF;
++      } else if (V4L2_TYPE_IS_OUTPUT (v4l2object->type) &&
++          GST_V4L2_PIXELFORMAT (v4l2object) == V4L2_PIX_FMT_MT21C &&
++          gst_v4l2_object_is_dmabuf_supported (v4l2object)) {
++        mode = GST_V4L2_IO_DMABUF_IMPORT;
+       } else {
+         mode = GST_V4L2_IO_MMAP;
+       }
+@@ -3792,6 +3839,7 @@ static gboolean
+ gst_v4l2_video_colorimetry_matches (const GstVideoColorimetry * cinfo,
+     GstCaps * caps)
+ {
++  GstVideoInfoDmaDrm drm_info;
+   GstVideoInfo info;
+   static const GstVideoColorimetry ci_likely_jpeg = {
+     GST_VIDEO_COLOR_RANGE_0_255, GST_VIDEO_COLOR_MATRIX_BT601,
+@@ -3802,8 +3850,10 @@ gst_v4l2_video_colorimetry_matches (const GstVideoColorimetry * cinfo,
+     GST_VIDEO_TRANSFER_SRGB, GST_VIDEO_COLOR_PRIMARIES_BT709
+   };
+ 
+-  if (!gst_video_info_from_caps (&info, caps))
++  gst_video_info_dma_drm_init (&drm_info);
++  if (!gst_v4l2_object_video_info_from_caps (&drm_info, caps))
+     return FALSE;
++  info = drm_info.vinfo;
+ 
+   /* if colorimetry in caps is unknown, use the default one */
+   if (info.colorimetry.primaries == GST_VIDEO_COLOR_PRIMARIES_UNKNOWN)
+@@ -5757,10 +5807,14 @@ gst_v4l2_object_match_buffer_layout_from_struct (GstV4l2Object * obj,
+         align.padding_right);
+   }
+ 
+-  if (!gst_video_info_from_caps (&info, caps)) {
++  GstVideoInfoDmaDrm drm_info;
++
++  gst_video_info_dma_drm_init (&drm_info);
++  if (!gst_v4l2_object_video_info_from_caps (&drm_info, caps)) {
+     GST_WARNING_OBJECT (obj->dbg_obj, "Failed to create video info");
+     return FALSE;
+   }
++  info = drm_info.vinfo;
+ 
+   if (!gst_video_info_align_full (&info, &align, plane_size)) {
+     GST_WARNING_OBJECT (obj->dbg_obj, "Failed to align video info");
+diff --git a/sys/v4l2/gstv4l2object.h b/sys/v4l2/gstv4l2object.h
+index 2b8dbd1..39bcd31 100644
+--- a/sys/v4l2/gstv4l2object.h
++++ b/sys/v4l2/gstv4l2object.h
+@@ -317,6 +317,8 @@ GstCaps *    gst_v4l2_object_get_caps    (GstV4l2Object * v4l2object, GstCaps *
+ 
+ gboolean     gst_v4l2_object_acquire_format (GstV4l2Object * v4l2object, GstVideoInfoDmaDrm * info);
+ 
++gboolean     gst_v4l2_object_video_info_from_caps (GstVideoInfoDmaDrm * info, GstCaps * caps);
++
+ gboolean     gst_v4l2_object_setup_padding (GstV4l2Object * obj);
+ 
+ gboolean     gst_v4l2_object_decide_allocation (GstV4l2Object * v4l2object, GstQuery * query);
+diff --git a/sys/v4l2/gstv4l2transform.c b/sys/v4l2/gstv4l2transform.c
+index 09b6093..39ec1fa 100644
+--- a/sys/v4l2/gstv4l2transform.c
++++ b/sys/v4l2/gstv4l2transform.c
+@@ -60,6 +60,23 @@ typedef struct
+   GstCaps *src_caps;
+ } GstV4l2TransformCData;
+ 
++static gboolean
++gst_v4l2_caps_has_mt21c (GstCaps * caps)
++{
++  guint i;
++
++  if (!caps)
++    return FALSE;
++
++  for (i = 0; i < gst_caps_get_size (caps); i++) {
++    if (gst_structure_has_name (gst_caps_get_structure (caps, i),
++            "video/x-mtk-mt21c"))
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
+ #define gst_v4l2_transform_parent_class parent_class
+ G_DEFINE_ABSTRACT_TYPE (GstV4l2Transform, gst_v4l2_transform,
+     GST_TYPE_BASE_TRANSFORM);
+@@ -203,7 +220,7 @@ gst_v4l2_transform_set_caps (GstBaseTransform * trans, GstCaps * incaps,
+   GstV4l2Error error = GST_V4L2_ERROR_INIT;
+   GstV4l2Transform *self = GST_V4L2_TRANSFORM (trans);
+ 
+-  if (self->disable_passthrough)
++  if (self->disable_passthrough || gst_v4l2_caps_has_mt21c (incaps))
+     gst_base_transform_set_passthrough (trans, FALSE);
+ 
+   gboolean incaps_changed =
+@@ -396,6 +413,8 @@ gst_v4l2_transform_caps_remove_format_info (GstCaps * caps)
+     /* Only remove format info for the cases when we can actually convert */
+     if (!gst_caps_features_is_any (f)
+         && (gst_caps_features_get_size (alt_f) == 0)) {
++      if (gst_structure_has_name (st, "video/x-mtk-mt21c"))
++        gst_structure_set_name (st, "video/x-raw");
+       gst_structure_remove_fields (st, "format", "drm-format", "colorimetry",
+           "chroma-site", "width", "height", "pixel-aspect-ratio", NULL);
+ 
+@@ -430,12 +449,35 @@ static GstCaps *
+ gst_v4l2_transform_transform_caps (GstBaseTransform * btrans,
+     GstPadDirection direction, GstCaps * caps, GstCaps * filter)
+ {
++  GstV4l2Transform *self = GST_V4L2_TRANSFORM (btrans);
+   GstCaps *tmp, *tmp2;
+   GstCaps *result;
+ 
+   /* Get all possible caps that we can transform to */
+   tmp = gst_v4l2_transform_caps_remove_format_info (caps);
+ 
++  if (direction == GST_PAD_SRC
++      && gst_v4l2_caps_has_mt21c (self->probed_sinkcaps)) {
++    guint i, n = gst_caps_get_size (tmp);
++
++    for (i = 0; i < n; i++) {
++      GstStructure *st = gst_caps_get_structure (tmp, i);
++      GstCapsFeatures *f = gst_caps_get_features (tmp, i);
++
++      if (gst_structure_has_name (st, "video/x-raw")
++          && gst_caps_features_is_equal (f,
++              GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY)) {
++        GstStructure *mt = gst_structure_copy (st);
++        gst_structure_set_name (mt, "video/x-mtk-mt21c");
++        if (!gst_caps_is_subset_structure_full (tmp, mt,
++                GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY))
++          gst_caps_append_structure (tmp, mt);
++        else
++          gst_structure_free (mt);
++      }
++    }
++  }
++
+   if (filter) {
+     tmp2 = gst_caps_intersect_full (filter, tmp, GST_CAPS_INTERSECT_FIRST);
+     gst_caps_unref (tmp);
+diff --git a/sys/v4l2/gstv4l2videodec.c b/sys/v4l2/gstv4l2videodec.c
+index e300d9b..6775acb 100644
+--- a/sys/v4l2/gstv4l2videodec.c
++++ b/sys/v4l2/gstv4l2videodec.c
+@@ -31,6 +31,8 @@
+ 
+ #include "gstv4l2object.h"
+ #include "gstv4l2videodec.h"
++#include "gstv4l2transform.h"
++#include "v4l2-utils.h"
+ #include "ext/drm_fourcc.h"
+ 
+ #include "gstv4l2h264codec.h"
+@@ -464,6 +466,13 @@ gst_v4l2_video_dec_negotiate (GstVideoDecoder * decoder)
+ 
+   acquired_caps = gst_video_info_to_caps (&info.vinfo);
+   if (acquired_caps) {
++    if (GST_V4L2_PIXELFORMAT (self->v4l2capture) == V4L2_PIX_FMT_MT21C) {
++      GstStructure *st;
++      acquired_caps = gst_caps_make_writable (acquired_caps);
++      st = gst_caps_get_structure (acquired_caps, 0);
++      gst_structure_set_name (st, "video/x-mtk-mt21c");
++      gst_structure_remove_field (st, "format");
++    }
+     GST_DEBUG_OBJECT (self, "Acquired caps: %" GST_PTR_FORMAT, acquired_caps);
+     gst_caps_append (fixation_caps, gst_caps_copy (acquired_caps));
+   }
+@@ -1496,12 +1505,216 @@ G_STMT_START { \
+ #undef SET_META
+ }
+ 
++typedef struct
++{
++  GstBin parent;
++} GstV4l2Mt21cDecBin;
++
++typedef struct
++{
++  GstBinClass parent_class;
++  gchar *raw_dec_name;
++} GstV4l2Mt21cDecBinClass;
++
++typedef struct
++{
++  gchar *raw_dec_name;
++  const gchar *longname;
++  const gchar *description;
++  GstCaps *sink_caps;
++  GstCaps *src_caps;
++} GstV4l2Mt21cDecBinCData;
++
++static GType gst_v4l2_mt21c_dec_bin_get_type (void);
++
++G_DEFINE_ABSTRACT_TYPE (GstV4l2Mt21cDecBin, gst_v4l2_mt21c_dec_bin,
++    GST_TYPE_BIN);
++
++static void
++gst_v4l2_mt21c_dec_bin_class_init (GstV4l2Mt21cDecBinClass * klass)
++{
++}
++
++static void
++gst_v4l2_mt21c_dec_bin_init (GstV4l2Mt21cDecBin * self)
++{
++}
++
++static void
++gst_v4l2_mt21c_dec_bin_subclass_init (gpointer g_class, gpointer data)
++{
++  GstV4l2Mt21cDecBinClass *klass = g_class;
++  GstElementClass *element_class = GST_ELEMENT_CLASS (g_class);
++  GstV4l2Mt21cDecBinCData *cdata = data;
++
++  klass->raw_dec_name = cdata->raw_dec_name;
++
++  gst_element_class_set_static_metadata (element_class,
++      cdata->longname,
++      "Codec/Decoder/Video/Hardware",
++      cdata->description,
++      "Nicolas Dufresne <nicolas.dufresne@collabora.com>");
++
++  gst_element_class_add_pad_template (element_class,
++      gst_pad_template_new ("sink", GST_PAD_SINK, GST_PAD_ALWAYS,
++          cdata->sink_caps));
++  gst_element_class_add_pad_template (element_class,
++      gst_pad_template_new ("src", GST_PAD_SRC, GST_PAD_ALWAYS,
++          cdata->src_caps));
++
++  gst_caps_unref (cdata->sink_caps);
++  gst_caps_unref (cdata->src_caps);
++  g_free (cdata);
++}
++
++static void
++gst_v4l2_mt21c_dec_bin_subinstance_init (GTypeInstance * instance,
++    gpointer g_class)
++{
++  GstV4l2Mt21cDecBinClass *klass = g_class;
++  GstBin *bin = GST_BIN (instance);
++  GstElement *dec, *conv;
++  GstPad *sinkpad, *srcpad;
++
++  dec = gst_element_factory_make (klass->raw_dec_name, NULL);
++  conv = gst_element_factory_make ("v4l2convert", NULL);
++  if (!dec || !conv) {
++    GST_ERROR_OBJECT (bin, "Failed to create MT21C decoder chain (%s -> %s)",
++        klass->raw_dec_name, "v4l2convert");
++    gst_clear_object (&dec);
++    gst_clear_object (&conv);
++    return;
++  }
++
++  gst_util_set_object_arg (G_OBJECT (conv), "output-io-mode", "dmabuf-import");
++  g_object_set (conv, "disable-passthrough", TRUE, NULL);
++
++  gst_bin_add_many (bin, dec, conv, NULL);
++  if (!gst_element_link (dec, conv)) {
++    GST_ERROR_OBJECT (bin, "Failed to link %s -> v4l2convert",
++        klass->raw_dec_name);
++    return;
++  }
++
++  sinkpad = gst_element_get_static_pad (dec, "sink");
++  if (sinkpad) {
++    gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("sink", sinkpad));
++    gst_object_unref (sinkpad);
++  }
++
++  srcpad = gst_element_get_static_pad (conv, "src");
++  if (srcpad) {
++    gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("src", srcpad));
++    gst_object_unref (srcpad);
++  }
++}
++
++static gboolean
++gst_v4l2_caps_is_only_mt21c (GstCaps * caps)
++{
++  guint i, n;
++
++  if (!caps || gst_caps_is_empty (caps))
++    return FALSE;
++
++  n = gst_caps_get_size (caps);
++  for (i = 0; i < n; i++) {
++    if (!gst_structure_has_name (gst_caps_get_structure (caps, i),
++            "video/x-mtk-mt21c"))
++      return FALSE;
++  }
++
++  return TRUE;
++}
++
++static gboolean
++gst_v4l2_caps_has_mt21c_dec (GstCaps * caps)
++{
++  guint i;
++
++  if (!caps)
++    return FALSE;
++
++  for (i = 0; i < gst_caps_get_size (caps); i++) {
++    if (gst_structure_has_name (gst_caps_get_structure (caps, i),
++            "video/x-mtk-mt21c"))
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
++static gboolean
++gst_v4l2_find_mt21c_converter (GstCaps ** out_src_caps)
++{
++  GstV4l2Iterator *it;
++  gboolean found = FALSE;
++
++  it = gst_v4l2_iterator_new ();
++  while (!found && gst_v4l2_iterator_next (it)) {
++    struct v4l2_capability vcap;
++    enum v4l2_buf_type output_type, capture_type;
++    GstCaps *sink_caps, *src_caps;
++    guint32 device_caps;
++    gint fd;
++
++    fd = open (it->device_path, O_RDWR | O_CLOEXEC);
++    if (fd < 0)
++      continue;
++
++    memset (&vcap, 0, sizeof (vcap));
++    if (ioctl (fd, VIDIOC_QUERYCAP, &vcap) < 0) {
++      close (fd);
++      continue;
++    }
++
++    device_caps = (vcap.capabilities & V4L2_CAP_DEVICE_CAPS) ?
++        vcap.device_caps : vcap.capabilities;
++    if (!GST_V4L2_IS_M2M (device_caps)) {
++      close (fd);
++      continue;
++    }
++
++    if (device_caps & V4L2_CAP_VIDEO_M2M_MPLANE) {
++      output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++      capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++    } else {
++      output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++      capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    }
++
++    sink_caps = gst_v4l2_object_probe_template_caps (it->device_path, fd,
++        output_type);
++    src_caps = gst_v4l2_object_probe_template_caps (it->device_path, fd,
++        capture_type);
++    close (fd);
++
++    if (gst_v4l2_is_transform (sink_caps, src_caps)
++        && gst_v4l2_caps_has_mt21c_dec (sink_caps)
++        && !gst_v4l2_caps_has_mt21c_dec (src_caps)) {
++      *out_src_caps = gst_caps_ref (src_caps);
++      found = TRUE;
++    }
++
++    gst_caps_unref (sink_caps);
++    gst_caps_unref (src_caps);
++  }
++
++  gst_v4l2_iterator_free (it);
++  return found;
++}
++
+ void
+ gst_v4l2_video_dec_register (GstPlugin * plugin, const gchar * basename,
+     const gchar * device_path, gint video_fd, GstCaps * sink_caps,
+     GstCaps * src_caps)
+ {
+   gint i;
++  gboolean is_mt21c_only = gst_v4l2_caps_is_only_mt21c (src_caps);
++  GstCaps *conv_src_caps = NULL;
++
++  if (is_mt21c_only)
++    gst_v4l2_find_mt21c_converter (&conv_src_caps);
+ 
+   for (i = 0; i < gst_caps_get_size (sink_caps); i++) {
+     GstV4l2VideoDecCData *cdata;
+@@ -1546,20 +1759,64 @@ gst_v4l2_video_dec_register (GstPlugin * plugin, const gchar * basename,
+       }
+     }
+ 
+-    type = gst_v4l2_video_dec_get_type ();
+-    g_type_query (type, &type_query);
+-    memset (&type_info, 0, sizeof (type_info));
+-    type_info.class_size = type_query.class_size;
+-    type_info.instance_size = type_query.instance_size;
+-    type_info.class_init = gst_v4l2_video_dec_subclass_init;
+-    type_info.class_data = cdata;
+-    type_info.instance_init = gst_v4l2_video_dec_subinstance_init;
+-
+-    subtype = g_type_register_static (type, type_name, &type_info, 0);
+-    if (!gst_element_register (plugin, type_name, GST_RANK_PRIMARY + 1,
+-            subtype))
+-      GST_WARNING ("Failed to register plugin '%s'", type_name);
++    if (conv_src_caps) {
++      gchar *raw_type_name = g_strdup_printf ("%sraw", type_name);
++      GstV4l2Mt21cDecBinCData *bdata;
++      GType btype, bsubtype;
++
++      bdata = g_new0 (GstV4l2Mt21cDecBinCData, 1);
++      bdata->raw_dec_name = raw_type_name;
++      bdata->longname = cdata->longname;
++      bdata->description = cdata->description;
++      bdata->sink_caps = gst_caps_ref (cdata->sink_caps);
++      bdata->src_caps = gst_caps_ref (conv_src_caps);
++      GST_MINI_OBJECT_FLAG_SET (bdata->src_caps,
++          GST_MINI_OBJECT_FLAG_MAY_BE_LEAKED);
++
++      type = gst_v4l2_video_dec_get_type ();
++      g_type_query (type, &type_query);
++      memset (&type_info, 0, sizeof (type_info));
++      type_info.class_size = type_query.class_size;
++      type_info.instance_size = type_query.instance_size;
++      type_info.class_init = gst_v4l2_video_dec_subclass_init;
++      type_info.class_data = cdata;
++      type_info.instance_init = gst_v4l2_video_dec_subinstance_init;
++
++      subtype = g_type_register_static (type, raw_type_name, &type_info, 0);
++      if (!gst_element_register (plugin, raw_type_name, GST_RANK_NONE, subtype))
++        GST_WARNING ("Failed to register plugin '%s'", raw_type_name);
++
++      btype = gst_v4l2_mt21c_dec_bin_get_type ();
++      g_type_query (btype, &type_query);
++      memset (&type_info, 0, sizeof (type_info));
++      type_info.class_size = type_query.class_size;
++      type_info.instance_size = type_query.instance_size;
++      type_info.class_init = gst_v4l2_mt21c_dec_bin_subclass_init;
++      type_info.class_data = bdata;
++      type_info.instance_init = gst_v4l2_mt21c_dec_bin_subinstance_init;
++
++      bsubtype = g_type_register_static (btype, type_name, &type_info, 0);
++      if (!gst_element_register (plugin, type_name, GST_RANK_PRIMARY + 1,
++              bsubtype))
++        GST_WARNING ("Failed to register plugin '%s'", type_name);
++    } else {
++      type = gst_v4l2_video_dec_get_type ();
++      g_type_query (type, &type_query);
++      memset (&type_info, 0, sizeof (type_info));
++      type_info.class_size = type_query.class_size;
++      type_info.instance_size = type_query.instance_size;
++      type_info.class_init = gst_v4l2_video_dec_subclass_init;
++      type_info.class_data = cdata;
++      type_info.instance_init = gst_v4l2_video_dec_subinstance_init;
++
++      subtype = g_type_register_static (type, type_name, &type_info, 0);
++      if (!gst_element_register (plugin, type_name, GST_RANK_PRIMARY + 1,
++              subtype))
++        GST_WARNING ("Failed to register plugin '%s'", type_name);
++    }
+ 
+     g_free (type_name);
+   }
++
++  gst_clear_caps (&conv_src_caps);
+ }

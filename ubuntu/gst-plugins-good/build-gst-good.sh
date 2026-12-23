@@ -8,7 +8,9 @@
 # (patches/0001, the reason is in its header); patches/0002 is the upstream 1.28 branch
 # commit that gives multi-plane formats an allocation size (first in 1.28.9); with
 # patches/0003 v4l2h264enc keeps the first frame (the driver's stream header in a buffer
-# of its own took its place).
+# of its own took its place); patches/0004 and 0005 (from Nura, ported to 1.28.2) give the
+# decoders' MT21C output caps of its own and register each decoder as a bin with
+# v4l2convert (the MDP), so playbin decodes in hardware without a copy.
 #
 # Every step must succeed. The package's test suite is not run (DEB_BUILD_OPTIONS
 # nocheck): under qemu-user it is slow and its timing-sensitive tests are not
@@ -18,14 +20,14 @@
 #   package: the binary packages again from a tree the build stage built
 #   B       work directory (default /ssd/tmp/gst-build): chroot/ and out/
 #   VERSION Ubuntu version that must come out of apt-get source (default below)
-#   LOCAL   local suffix (default +cappu2)
+#   LOCAL   local suffix (default +cappu5)
 set -euo pipefail
 W=$(dirname "$(readlink -f "$0")")
 B=${B:-/ssd/tmp/gst-build}; C=$B/chroot
 TAR=/mnt/aosp/tmp/work/linux/dl/ubuntu-base-26.04.1-base-arm64.tar.gz
 SRC=gst-plugins-good1.0
 VERSION=${VERSION:-1.28.2-2ubuntu0.7}
-LOCAL=${LOCAL:-+cappu2}
+LOCAL=${LOCAL:-+cappu5}
 J=${JOBS:-20}
 
 say() { echo "== $(date +%T) $*"; }
@@ -90,7 +92,7 @@ build() {
   cr sh -c "cd /build/$D && QUILT_PATCHES=debian/patches quilt push -a -q && QUILT_PATCHES=debian/patches quilt pop -a -q && rm -rf .pc"
   cr sh -c "cd /build/$D && DEBFULLNAME='local build' DEBEMAIL=root@localhost \
     dch -v $(printf %q "$VERSION$LOCAL") --distribution resolute --force-distribution \
-    'V4L2 encoders on mtk-vcodec-enc: size each plane memory at the plane size, the upstream 1.28 fix for the multi-plane allocation size, and the stream header joined with the first frame.'"
+    'V4L2 encoders on mtk-vcodec-enc: size each plane memory at the plane size, the upstream 1.28 fix for the multi-plane allocation size, and the stream header joined with the first frame; MT21C decoder output through the MDP (v4l2convert) without a copy.'"
   NEW=$(cr dpkg-parsechangelog -l /build/$D/debian/changelog -S Version)
   [ "$NEW" = "$VERSION$LOCAL" ] || die "version came out as $NEW, expected $VERSION$LOCAL"
   # what dpkg-buildpackage -B -uc -us runs, in its order; the binary step is package()

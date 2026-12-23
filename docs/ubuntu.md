@@ -30,13 +30,13 @@ record of the method; to run them elsewhere, change the paths in this table firs
 | system | Ubuntu 26.04.1 LTS, arm64, from Ubuntu's `ubuntu-base-26.04.1-base-arm64.tar.gz`; systemd 259 |
 | where | the logical volume `linux_root` (10 GiB) in the volume group `cappu` on GPT entry 27; ext4 with the label `linux_root` |
 | started by | the "Linux" entry of the boot menu in the recovery slot |
-| kernel | the boot image's, everything built in, no modules; now `cappu-rc7-next` as `7.4.0-rc7-00130-g86cba18691a4`, whose top five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed") |
+| kernel | the boot image's, everything built in, no modules; now `cappu-rc7-next` as `7.4.0-rc7-00131-g9918dd7deffd`: its five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed"), and the top one (2026-12-23) gives the video decoder's visible rectangle to GStreamer |
 | login | GDM, which logs the user in to the Ubuntu desktop without asking (Phosh until 2026-12-23) |
 | sessions | Ubuntu (GNOME Shell, from `ubuntu-desktop-minimal`; the default, with GNOME's touch keyboard and automatic rotation), Phosh, Lomiri |
 | keys | power; the touch keys as under Android in GNOME: left = overview, Home = application grid, Back = Escape (GSettings default + XKB option `cappu:back_as_escape`); volume keys reach GNOME but have no sound device |
-| GPU | mesa-cappu `26.3.1+cappu23.g475e851-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
+| GPU | mesa-cappu `26.3.3+cappu24.g5948020-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
 | compositor | Phosh's phoc `0.54.0-1+cappu1`: Ubuntu's build with one patch, opaque surfaces drawn without blending |
-| video | the encoders and the MDP through GStreamer (gst-plugins-good `+cappu2`); the decoder at the V4L2 level only |
+| video | the decoders (H.264, VP8, VP9), the encoders and the MDP through GStreamer (gst-plugins-good `+cappu5`) |
 | sound | off on purpose |
 | network | the USB network link (`usb0`, 10.77.0.2); Wi-Fi has worked, but the image has no profile for it |
 | sleep | `systemctl suspend` is deep sleep through the SPM |
@@ -362,8 +362,8 @@ The boot time did not change beyond its spread between boots.
 ## The GPU: mesa-cappu
 
 The PowerVR GX6250 has no Gallium driver: OpenGL ES is zink on Mesa's PowerVR Vulkan
-driver. Ubuntu's own Mesa 26.2.4 gives OpenGL ES 2.0 that way. mesa-cappu is Mesa 26.3.1
-with the 21 commits of `github.com/t-chamb/mesa`, branch `cappu-26.3` (head `7321c1a`),
+driver. Ubuntu's own Mesa 26.2.4 gives OpenGL ES 2.0 that way. mesa-cappu is Mesa 26.3.3
+with the 24 commits of `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (head `5948020`),
 the same source as the Android build's libraries. With it a GBM probe on `card1` reports
 "zink Vulkan 1.2 (PowerVR Rogue GX6250)" and OpenGL ES 3.1. What each commit is for and
 what it changed: [../android/mesa-26.3-cappu/NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt).
@@ -394,7 +394,7 @@ from the script's header:
 
 | input | what |
 |---|---|
-| `MESA_SRC` | the Mesa tree: `github.com/t-chamb/mesa`, branch `cappu-26.3`. It must be clean and on top of the tag `mesa-26.3.1` |
+| `MESA_SRC` | the Mesa tree: `github.com/t-chamb/mesa`, branch `cappu-26.3.3`. It must be clean and on top of the tag `BASE_TAG` (default `mesa-26.3.3`) |
 | `sysroot/` | from `build-sysroot.sh` |
 | `dl/wayland/wayland-1.25.0.tar.xz` | the Wayland release, checked against the sha256 in the script |
 | `SPIRV_PC` | the pkg-config directory of a host build of SPIRV-Tools (Ubuntu ships no -dev package for it); the default is one built from the Android tree's `external/SPIRV-Tools`, as item 1 of [../android/mesa-26.3-BUILD-NOTES.txt](../android/mesa-26.3-BUILD-NOTES.txt) says |
@@ -403,8 +403,9 @@ from the script's header:
 
 What it does:
 
-1. It refuses a tree with changes, or one whose HEAD is not on `mesa-26.3.1`. The
-   version is `26.3.1+cappuN.gHASH-1`: N commits on the tag, HASH the short HEAD.
+1. It refuses a tree with changes, or one whose HEAD is not on `BASE_TAG`. The
+   version is `26.3.3+cappuN.gHASH-1` (the tag's version): N commits on the tag, HASH the
+   short HEAD.
 2. wayland-scanner 1.25.0 for the host. Mesa 26.3 needs wayland-protocols 1.49 or later
    and Ubuntu 26.04 has 1.47, so meson builds 1.49 as a subproject; two of its files use
    the "frozen" enum attribute of Wayland 1.25, which Ubuntu's wayland-scanner 1.24
@@ -425,7 +426,7 @@ The host had clang-21 21.1.8, meson 1.10.1 and ninja 1.13.2.
 | path | what |
 |---|---|
 | `/etc/ld.so.conf.d/00-cappu-mesa.conf` | one line, `/opt/mesa-cappu/lib/aarch64-linux-gnu`, which makes the dynamic linker find these libraries before Ubuntu's (a conffile) |
-| `/opt/mesa-cappu/lib/aarch64-linux-gnu/` | `libEGL_mesa.so.0.0.0`, `libgbm.so.1.0.0`, `libgallium-26.3.1.so`, `libvulkan_powervr_mesa.so`, `gbm/dri_gbm.so` |
+| `/opt/mesa-cappu/lib/aarch64-linux-gnu/` | `libEGL_mesa.so.0.0.0`, `libgbm.so.1.0.0`, `libgallium-26.3.3.so`, `libvulkan_powervr_mesa.so`, `gbm/dri_gbm.so` |
 | `/opt/mesa-cappu/share/` | `drirc.d/`, `glvnd/egl_vendor.d/50_mesa.json`, and `doc/mesa-cappu/` with a README, the licence and the 21 patches |
 | `/usr/share/vulkan/icd.d/powervr_mesa_cappu_icd.aarch64.json` | the Vulkan driver's manifest, naming the library above by its full path |
 
@@ -454,7 +455,9 @@ in with apt from `/var/tmp`.
 | `26.3.1+cappu14.g05fa547` | 2026-12-21 | 0008 to 0014: opaque draws are opaque to the hardware again | one, two and four full-screen opaque layers 20.6, 20.7 and 20.6 ms; Phosh with a full-screen es2gears from 11.3 to 14.2 fps |
 | `26.3.1+cappu14.g05fa547-2` | 2026-12-21 | the same, built with GLES 1 | Mir, and with it Lomiri, starts |
 | `26.3.1+cappu16.g32b5d1f-1` | 2026-12-21 | 0015 and 0016: uniform buffer ranges preloaded into shared registers | Phosh from 15.0 to 28.3 fps; phoc's fragment job from 46.9 to 18.4 ms |
-| `26.3.1+cappu21.g7321c1a-1` | 2026-12-22, installed now | 0017 to 0021: submissions chained, load op shaders kept, 2D texture samples no longer done as 3D ones, smaller sample vectors; its own Vulkan manifest, in place of `mesa-vulkan-drivers` | Phosh from 30 to 60 fps with a full-screen client, phoc's GPU job from 18.3 to 10.8 ms; GNOME from 42-51 to 59-60 fps |
+| `26.3.1+cappu21.g7321c1a-1` | 2026-12-22 | 0017 to 0021: submissions chained, load op shaders kept, 2D texture samples no longer done as 3D ones, smaller sample vectors; its own Vulkan manifest, in place of `mesa-vulkan-drivers` | Phosh from 30 to 60 fps with a full-screen client, phoc's GPU job from 18.3 to 10.8 ms; GNOME from 42-51 to 59-60 fps |
+| `26.3.1+cappu23.g475e851-1` | 2026-12-23 | 0022 and 0023: alpha-to-one only where the pipeline can turn it on, no dynamic color write enable in zink on this driver | a blended solid full-screen layer from 5.28 to 3.81 ms |
+| `26.3.3+cappu24.g5948020-1` | 2026-12-23, installed now | the series on Mesa 26.3.3, 0006 without the plane offset 26.3.3 now sets, and Alex Novak's zink fix (0024) | the same results per test as cappu23 (render test, dEQP GLES2/3/3.1 and VK; [bring-up-log.md](bring-up-log.md), "Mesa 26.3.3 and hardware decoding in GStreamer") |
 
 For cappu16 the 53 off-screen GLES outputs of the render test stayed identical, and each
 of 29632 dEQP-VK cases gave the same result as before (14258 pass, 37 fail, 15337 not
@@ -470,7 +473,7 @@ cases through zink, those 29632 Vulkan cases, 11150 more of the render pass chan
 | variable | set in | needed |
 |---|---|---|
 | `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` | `/etc/environment.d/50-cappu-gpu.conf`, `/etc/environment`, the `phosh.service` drop-in | yes: without it the Vulkan driver hides this GPU (the upstream gate in `pvr_physical_device.c`). Android sets the same as the property `mesa.pvr.i.want.a.broken.vulkan.driver` (`init.cappu.rc`) |
-| `ZINK_DEBUG=rp` | the same three | no: zink 26.3.1 turns render pass tracking on by itself for this driver (`zink_screen.c`). Still set |
+| `ZINK_DEBUG=rp` | the same three | no: zink 26.3 turns render pass tracking on by itself for this driver (`zink_screen.c`). Still set |
 | `WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128` | `/etc/environment`, the drop-in | kept, but Phosh through GDM also ran without it (wlroots then renders through kmsro), at the same 15 fps. The script's comment that phoc "has to be pointed at the render device" says more than was found |
 | `WLR_RENDERER=gles2` | `/etc/environment`, the drop-in | wlroots' GLES renderer. Its Vulkan renderer, with Nura's patches, was tried and was not faster (28.9 against 28.5 fps) |
 
@@ -501,13 +504,13 @@ hand:
 The encoders and the MDP. GStreamer 1.28.2 as Ubuntu builds it crashed in
 `v4l2h264enc` and `v4l2vp8enc` on the first frame, and with that fixed `v4l2h264enc`
 still lost the first two frames, the IDR picture among them. `ubuntu/gst-plugins-good/`
-rebuilds Ubuntu's source package 1.28.2-2ubuntu0.7 with three patches as
-`1.28.2-2ubuntu0.7+cappu2`
+rebuilds Ubuntu's source package 1.28.2-2ubuntu0.7 with five patches as
+`1.28.2-2ubuntu0.7+cappu5`
 ([../ubuntu/gst-plugins-good/README.md](../ubuntu/gst-plugins-good/README.md)). Only
 `gstreamer1.0-plugins-good` of it is installed on the tablet, with apt, over Ubuntu's
 build; the next Ubuntu update of the package replaces it. `v4l-utils` went in beside it.
 After installing, delete GStreamer's registry cache (`~/.cache/gstreamer-1.0/registry.*.bin`)
-and check with `gst-inspect-1.0 v4l2h264enc`.
+and check with `gst-inspect-1.0 v4l2h264enc` and `gst-inspect-1.0 video4linux2`.
 
 The build takes a shortcut. The host's qemu-user-static is 8.2.2 and lacks `openat2()`,
 which Ubuntu 26.04's tar uses for every file, so `build-gst-good.sh` unpacks the source
@@ -521,11 +524,18 @@ work through GStreamer. The eight test pipelines of
 `userspace/tests/video/gst-panel-test.sh` gave 60 of 60 frames each, at 42.2 to 48.6 dB
 PSNR.
 
-The decoder. Neither GStreamer nor FFmpeg has a hardware decoder for this tablet: the
-decoder writes only MT21C, which neither knows. Decoding works at the V4L2 level, with
-`userspace/tests/video/vdec-test.c`, bit-exact at the panel's 1536x2048 both ways. VP8
-frames wider than 1024 pixels that keep the previous frame's segment map decode wrong.
-That is a limit of the VPU firmware, the same under Android.
+The decoders. The hardware decoder writes only MediaTek's tiled MT21C, which neither
+GStreamer nor FFmpeg knew. Patches 0004 and 0005 of the package (Alex Novak's, from
+Nura's postmarketOS port, ported to 1.28.2) register each decoder as a bin of the decoder
+and `v4l2convert`, the MDP, which reads MT21C and imports the decoder's buffers without a
+copy; `decodebin` and `playbin` take them (rank primary + 1). H.264 (constrained baseline,
+main, high), VP8 and VP9 decode to NV12 identically, frame for frame, to openh264 and
+libvpx at 1280x720 and 1920x1080 (`userspace/tests/gpu-bench/gst-decode-check.sh`); 1080p
+H.264 needs the kernel of 2026-12-23 ([bring-up-log.md](bring-up-log.md), "Mesa 26.3.3
+and hardware decoding in GStreamer"). Without GStreamer, `userspace/tests/video/vdec-test.c`
+decodes at the V4L2 level, bit-exact at the panel's 1536x2048 both ways. VP8 frames wider
+than 1024 pixels that keep the previous frame's segment map decode wrong. That is a limit
+of the VPU firmware, the same under Android.
 
 `build-rootfs.sh` installs none of linux-firmware-mediatek, v4l-utils and the GStreamer
 package, so a newly built image has no hardware video until they are added.

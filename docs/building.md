@@ -25,7 +25,7 @@ The kernel changes are in `github.com/t-chamb/linux`:
 
 | Branch | Head | What it is |
 |---|---|---|
-| `cappu-rc7-next` | `d6d4b362499f` | `cappu-rc7` plus deep sleep through the SPM (the default), Ryan Brue's fixes to the GPU driver, the USB gadget and pinctrl, and compressed firmware; since 2026-12-22 also the minimum framebuffer size, overlay blending and plane alpha of the MT8173, cgroup v1 moves under CAP_SYS_NICE, writeback throttling and the blkio priority class. The tablet runs it, as 7.4.0-rc7-00130-g86cba18691a4: built from 86cba18691a4, the same tree with the last commit message worded differently. Check this one out to build what the tablet runs |
+| `cappu-rc7-next` | `9918dd7deffd` | `cappu-rc7` plus deep sleep through the SPM (the default), Ryan Brue's fixes to the GPU driver, the USB gadget and pinctrl, and compressed firmware; since 2026-12-22 also the minimum framebuffer size, overlay blending and plane alpha of the MT8173, cgroup v1 moves under CAP_SYS_NICE, writeback throttling and the blkio priority class; since 2026-12-23 the video decoder's visible rectangle as its default compose rectangle. The tablet runs it, as 7.4.0-rc7-00131-g9918dd7deffd. Check this one out to build what the tablet runs |
 | `cappu-rc7` | `c1526e8aa3fa` | `cappu-mainline` rebased onto v7.4-rc7 |
 | `cappu-mainline` | `7d0810717371` | v7.4-rc3 plus the board's commits. It has no deep-sleep driver, and its board file lacks the deep-sleep nodes at the end (the `mcucfg` syscon and `spm-suspend`) |
 | `cappu-ashmem` | `7b9f3e6b953a` | `cappu-mainline` plus Android's ashmem driver. It has only run in a virtual machine |
@@ -117,8 +117,8 @@ is not recorded.
 
 Since 2026-12-20 the rc7 branches run on the tablet: first `cappu-rc7` (`cappu-mainline`
 rebased onto v7.4-rc7) as 7.4.0-rc7-00108-gc1526e8aa3fa, then, from 2026-12-21,
-`cappu-rc7-next`, first as 7.4.0-rc7-00125-gb7de9ee683d6 and since 2026-12-22 as
-7.4.0-rc7-00130-g86cba18691a4.
+`cappu-rc7-next`, first as 7.4.0-rc7-00125-gb7de9ee683d6, from 2026-12-22 as
+7.4.0-rc7-00130-g86cba18691a4 and since 2026-12-23 as 7.4.0-rc7-00131-g9918dd7deffd.
 
 ## What goes into a boot image
 
@@ -265,10 +265,10 @@ The kernel and the DTB come from a build directory, packed and checked by
 donor. The donor must be a header version 0 image without an extra command line.
 `NEW.img` is written only once every check has passed, and is read back first: the same
 ramdisk and header as the donor, the new kernel. The script prints the SHA-256 of the result
-and never flashes. The image now in the recovery slot, `boot-lvm-rc7-next3.img`, was made
+and never flashes. The image now in the recovery slot, `boot-lvm-rc7-perf4.img`, was made
 like this:
 
-    S=TREE O=BUILDDIR tools/swap-kernel-bootimg.sh spike/boot-lvm-rc7-base.img spike/boot-lvm-rc7-next3.img
+    S=TREE O=BUILDDIR tools/swap-kernel-bootimg.sh spike/boot-lvm-rc7-base.img spike/boot-lvm-rc7-perf4.img
 
 ## Putting an image into the recovery slot
 

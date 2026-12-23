@@ -301,12 +301,13 @@ The images that went onto the tablet are local files in `spike/`, not published.
 conversion used one built from `android-boot-rescue.conf` (`boot-rescue-rc7-base.img`),
 and the first everyday image was built from `android-boot-lvm.conf`
 (`boot-lvm-rc7-base.img`); both have the `cappu-rc7` kernel,
-7.4.0-rc7-00108-gc1526e8aa3fa. The recovery slot now holds `boot-lvm-rc7-perf3.img`: the
-`cappu-rc7-next` kernel, 7.4.0-rc7-00130-g86cba18691a4 (since 2026-12-22; before that
+7.4.0-rc7-00108-gc1526e8aa3fa. The recovery slot now holds `boot-lvm-rc7-perf4.img`: the
+`cappu-rc7-next` kernel, 7.4.0-rc7-00131-g9918dd7deffd (since 2026-12-23; before that
+`boot-lvm-rc7-perf3.img` with 7.4.0-rc7-00130-g86cba18691a4 from 2026-12-22, and
 `boot-lvm-rc7-next3.img` with 7.4.0-rc7-00125-gb7de9ee683d6), put under the ramdisk of
 `boot-lvm-rc7-base.img` with `swap-kernel-bootimg.sh`, so LineageOS 24 is the default after
 5 s. The same kernel under the ramdisk of `boot-lvm-rc7-base-linux.img` makes
-`boot-lvm-rc7-perf3-linux.img`, with Linux as the default.
+`boot-lvm-rc7-perf4-linux.img`, with Linux as the default.
 
 ## Moving between systems
 

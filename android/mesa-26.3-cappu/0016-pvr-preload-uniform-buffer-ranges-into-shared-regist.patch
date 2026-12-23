@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 12:19:10 -0600
-Subject: [PATCH 16/23] pvr: preload uniform buffer ranges into shared
+Subject: [PATCH 16/24] pvr: preload uniform buffer ranges into shared
  registers
 
 Mark plain uniform buffer bindings with a single descriptor as
@@ -225,7 +225,7 @@ index 0b58cbab52d..4932b8f1c3f 100644
        next_const64++;
        next_const32++;
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 05369f84aae..a75e6d65ac2 100644
+index 2d27966e68c..ab01ccb020f 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -5885,6 +5885,79 @@ static VkResult pvr_setup_descriptor_mappings(

@@ -1,38 +1,38 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 14:12:08 -0600
-Subject: [PATCH 06/23] pvr: sample a plane view of a multi-planar image from
- its plane
+Subject: [PATCH 06/24] pvr: give a plane view of a multi-planar image its
+ plane's extent
 
 A single-plane view of one plane of a multi-planar image (aspect
-PLANE_1 or PLANE_2, for one) took plane 0's address and the whole
-image's extent: CreateImageView set the texture address to
-image->dev_addr without the plane's offset and the extent to the
-image's, so sampling such a view read the luma plane, at twice the size
-of a 4:2:0 chroma plane.
+PLANE_1 or PLANE_2, for one) had the whole image's extent, so sampling
+a 4:2:0 chroma plane through such a view read it at twice its size.
+The plane's offset was missing as well; f49d97c54ed ("pvr: fix offset
+for single-plane image views on multi-plane images", in 26.3.3) adds
+it, and this change no longer does.
 
 This was out of reach while explicit DRM format modifier layouts of
 multi-planar images were refused; they are taken now, and a
 VK_KHR_sampler_ycbcr_conversion path in zink would make these views.
 
-Use the plane's offset and its extent (the image extent divided by the
-plane's subsampling) for the texture state of a plane view. The
-physical extent of a subsampled plane is rounded up, as the plane
-covers every pixel of the image (an odd size is not valid for the
-4:2:0 and 4:2:2 formats, but rounding down left the size one chroma row
-or column short).
+Use the plane's extent (the image extent divided by the plane's
+subsampling) for the texture state of a plane view. The physical
+extent of a subsampled plane is rounded up, as the plane covers every
+pixel of the image (an odd size is not valid for the 4:2:0 and 4:2:2
+formats, but rounding down left the size one chroma row or column
+short).
 
 Rendering into such a view is left alone: with or without this, a
-render pass with a plane view as its colour attachment writes nothing
+render pass with a plane view as its color attachment writes nothing
 to the image's memory, which is a matter of its own.
 ---
- src/imagination/vulkan/pvr_arch_image.c | 10 +++++++---
+ src/imagination/vulkan/pvr_arch_image.c |  7 +++++--
  src/imagination/vulkan/pvr_image.c      | 11 +++++++----
  src/imagination/vulkan/pvr_image.h      | 22 ++++++++++++++++++++++
- 3 files changed, 36 insertions(+), 7 deletions(-)
+ 3 files changed, 34 insertions(+), 6 deletions(-)
 
 diff --git a/src/imagination/vulkan/pvr_arch_image.c b/src/imagination/vulkan/pvr_arch_image.c
-index a757c326dce..1a28dd175e7 100644
+index 196a956d1e9..391a469ce50 100644
 --- a/src/imagination/vulkan/pvr_arch_image.c
 +++ b/src/imagination/vulkan/pvr_arch_image.c
 @@ -92,7 +92,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
@@ -56,16 +56,6 @@ index a757c326dce..1a28dd175e7 100644
     info.aspect_mask = iview->vk.aspects;
     info.is_cube = (info.type == VK_IMAGE_VIEW_TYPE_CUBE ||
                     info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
-@@ -119,7 +122,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
-    info.mem_layout = image->memlayout;
-    info.flags = 0;
-    info.sample_count = image->vk.samples;
--   info.addr = image->dev_addr;
-+   info.addr = plane_view ? PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->offset)
-+                          : image->dev_addr;
- 
-    info.format = pCreateInfo->format;
-    info.layer_size = plane->layer_size;
 diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
 index 46340967aa0..f3e5f316c66 100644
 --- a/src/imagination/vulkan/pvr_image.c

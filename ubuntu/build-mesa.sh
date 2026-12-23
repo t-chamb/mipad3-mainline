@@ -20,7 +20,8 @@ set -euo pipefail
 
 W=$(dirname "$(readlink -f "$0")")
 SRC=${MESA_SRC:-/mnt/aosp/mainline/mesa-26.3.1}
-BASE_TAG=mesa-26.3.1
+BASE_TAG=${BASE_TAG:-mesa-26.3.3}
+UPV=${BASE_TAG#mesa-}
 SPIRV_PC=${SPIRV_PC:-/mnt/aosp/mainline/mesa-android/host-tools/lib/pkgconfig}
 WL=1.25.0
 WL_SHA=c065f040afdff3177680600f249727e41a1afc22fccf27222f15f5306faa1f03
@@ -43,7 +44,7 @@ H=$(git -C "$SRC" rev-parse --short=7 HEAD)
 # commits (cappu14 had a -2 for GLES 1, which has been on since; cappu18 has a -2 that
 # ships its own Vulkan driver manifest and replaces mesa-vulkan-drivers).
 PKGREV=${PKGREV:-1}
-VERSION="26.3.1+cappu$N.g$H-$PKGREV"
+VERSION="$UPV+cappu$N.g$H-$PKGREV"
 say "source $SRC: $BASE_TAG + $N commits, HEAD $H -> package version $VERSION"
 
 # "build-mesa.sh package" repeats only the install and packaging steps of a finished build.
@@ -157,7 +158,7 @@ Installed-Size: $(du -sk --exclude=DEBIAN "$S" | cut -f1)
 Depends: $DEPENDS, libvulkan1, libegl1, libgles2, libegl-mesa0
 Provides: vulkan-icd
 Conflicts: mesa-vulkan-drivers
-Description: Mesa 26.3.1 with the Mi Pad 3 PowerVR changes
+Description: Mesa $UPV with the Mi Pad 3 PowerVR changes
  PowerVR Vulkan driver, zink, EGL and GBM built from upstream $BASE_TAG plus $N local
  commits (shipped as patches in $PREFIX/share/doc/mesa-cappu). Installed under $PREFIX
  beside the distribution's Mesa.

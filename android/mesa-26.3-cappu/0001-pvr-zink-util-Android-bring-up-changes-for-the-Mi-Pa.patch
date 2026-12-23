@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 08:49:16 -0600
-Subject: [PATCH 01/23] pvr, zink, util: Android bring-up changes for the Mi
+Subject: [PATCH 01/24] pvr, zink, util: Android bring-up changes for the Mi
  Pad 3 (GX6250)
 
 The 26.1.6 patch merged onto 26.3.1:
@@ -50,7 +50,7 @@ index e639b1ea556..f432d65621d 100644
        %endif
           }
 diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-index 84af8b846c6..773b0aae328 100644
+index f2651435a94..c271c9eeb42 100644
 --- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 +++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
 @@ -66,6 +66,8 @@
@@ -489,7 +489,7 @@ index 5b9e96d94e2..d09896690e3 100644
  
  struct pvr_device_memory {
 diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
-index 16cb03b6d6d..c247cf82885 100644
+index de4a9429ec4..0c939b11483 100644
 --- a/src/imagination/vulkan/pvr_physical_device.c
 +++ b/src/imagination/vulkan/pvr_physical_device.c
 @@ -34,6 +34,7 @@

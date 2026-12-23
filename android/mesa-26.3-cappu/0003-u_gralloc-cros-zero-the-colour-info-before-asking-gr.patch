@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 08:59:56 -0600
-Subject: [PATCH 03/23] u_gralloc/cros: zero the colour info before asking
+Subject: [PATCH 03/24] u_gralloc/cros: zero the colour info before asking
  gralloc for it
 
 minigbm's gralloc0 returns 0 from CROS_GRALLOC_DRM_GET_BUFFER_COLOR_INFO
