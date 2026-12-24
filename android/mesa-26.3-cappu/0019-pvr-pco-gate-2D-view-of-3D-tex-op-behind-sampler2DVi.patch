@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Icenowy Zheng <zhengxingda@iscas.ac.cn>
 Date: Thu, 17 Dec 2026 01:26:53 +0800
-Subject: [PATCH 19/24] pvr, pco: gate 2D view of 3D tex op behind
+Subject: [PATCH 19/25] pvr, pco: gate 2D view of 3D tex op behind
  sampler2DViewOf3D
 
 The VK_EXT_image_2d_view_of_3d extension introduced two features, one

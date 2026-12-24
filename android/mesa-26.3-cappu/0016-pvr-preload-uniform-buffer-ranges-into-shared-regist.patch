@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 12:19:10 -0600
-Subject: [PATCH 16/24] pvr: preload uniform buffer ranges into shared
+Subject: [PATCH 16/25] pvr: preload uniform buffer ranges into shared
  registers
 
 Mark plain uniform buffer bindings with a single descriptor as

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Mon, 21 Dec 2026 12:19:10 -0600
-Subject: [PATCH 15/24] pco: add a pass that has uniform buffer ranges
+Subject: [PATCH 15/25] pco: add a pass that has uniform buffer ranges
  preloaded
 
 A load from a uniform buffer is compiled to a memory load that every

@@ -1,7 +1,7 @@
 Mesa 26.3.3 for the Mi Pad 3: the patch series
 ==============================================
 
-Twenty-four commits on Mesa 26.3.3 (fdf425f), in the order they apply. 0001 is the Android
+Twenty-five commits on Mesa 26.3.3 (fdf425f), in the order they apply. 0001 is the Android
 bring-up patch; the build recipe is ../mesa-26.3-BUILD-NOTES.txt. Each patch carries its
 own description. This file is about what they were for and what was measured on the
 tablet. The same commits are a branch of a Mesa fork: github.com/t-chamb/mesa, branch
@@ -9,10 +9,10 @@ cappu-26.3.3. The series was first written on 26.3.1 (fec8830, branch cappu-26.3
 stays as it was published); the move to 26.3.3 is described at the end ("Mesa 26.3.3").
 
 0001 to 0023 are ours except 0019, Icenowy Zheng's (upstream in main); 0024 is Alex
-Novak's zink fix. The Ubuntu package is mesa-cappu 26.3.3+cappu24.g5948020-1, and the prebuilt
-libraries of the LineageOS 24 device tree are built from the same commits (their version
-string reads "Mesa 26.3.3 (git-5948020cc6)"). 0008 to 0023 were written and measured on
-the tablet.
+Novak's zink fix and 0025 Frank Bouwer's fix from Mesa main (8a95af82c82). The Ubuntu
+package is mesa-cappu 26.3.3+cappu25.g41634a2-1, and the prebuilt libraries of the
+LineageOS 24 device tree are built from the same commits (their version string reads
+"Mesa 26.3.3 (git-41634a2624)"). 0008 to 0023 were written and measured on the tablet.
 
 Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
 -------------------------------------------------------------------
@@ -479,8 +479,8 @@ with git-7321c1a71a under LineageOS 24, 2026-12-22):
   on the GPU. With the big cores held at 2.1 GHz the rates are the same (drawer 36.2,
   shade 35.5), so the CPU is not the limit; the fragment rate of the GPU is.
 
-Mesa 26.3.3 (2026-12-23): 0006 changed, 0024
---------------------------------------------
+Mesa 26.3.3 (2026-12-23): 0006 changed, 0024, 0025
+--------------------------------------------------
 
 The series moved from 26.3.1 to the 26.3.3 release (fdf425f). Twenty-two of the
 twenty-three commits apply as they were (the same patch ids); 0006 does not:
@@ -497,6 +497,17 @@ twenty-three commits apply as they were (the same patch ids); 0006 does not:
         again, until the stack overflowed. The pending clears are saved and zeroed around
         the blit and put back after it.
 
+  0025  Frank Bouwer's 8a95af82c82 from Mesa main ("pvr: Fix creating a 2D view on 3D
+        image"): a 2D view of a 3D image created with VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT
+        selects its slice as 2D_VIEW_COMPATIBLE does. Its message names regressions in
+        dEQP-GLES3 fbo.color.tex3d and dEQP-GLES31 copy_image after zink e83add4819d
+        (in 26.3.1 and 26.3.3). Added on 2026-12-23 in the hope that it was behind the
+        copy_image lockups below; it is not. copy_image with 0025: 3853 fail, 280 pass,
+        the same per case as without it, and 21863 GPU recoveries. The other lists of
+        the checks below (GLES3.1 without copy_image, GLES3, GLES2, VK) give the same
+        result per case as 0001 to 0024, but for the GLES2 stencil test that changes
+        from run to run.
+
 Checks, per test, against the installed 26.3.1+cappu23 with the same kernel:
   the 53 off-screen GLES outputs, byte for byte;
   dEQP-GLES2, 17165 cases (16989 pass, 63 fail, 110 not supported, 3 quality warnings),
@@ -511,10 +522,10 @@ Checks, per test, against the installed 26.3.1+cappu23 with the same kernel:
 The GPU recovered once in each GLES 3.1 run and seven times in each Vulkan run, the same
 for both libraries.
 
-copy_image is left out because it locks up the GPU with 26.3.1+cappu23 already: 3853 of
-the 4002 GLES 3.1 failures of the full run (12601 cases) were in it, with about 30000
-recoveries, each a lockup of the fragment data master with a page fault at the same
-address. After that run the kernel could not tear the test's context down (a thread
+copy_image is left out because it locks up the GPU with 26.3.1+cappu23 already (and with
+0025): 3853 of the 4002 GLES 3.1 failures of the full run (12601 cases) were in it, with
+about 30000 recoveries, each a lockup of the fragment data master with a page fault at the
+same address. After that run the kernel could not tear the test's context down (a thread
 asleep in drm_sched_entity_kill, from pvr_context_destroy) and no GPU job ran until the
 tablet was restarted. See Open.
 
@@ -530,6 +541,6 @@ Open:
     about 1.2 ms more per pass than the same pass in Vulkan (3.3 ms against 2.1 ms).
   - glCopyImageSubData (dEQP-GLES31 copy_image) locks up the GPU, thousands of times in a
     run, and after such a run drm/imagination does not finish tearing the context down.
-    Neither is looked into yet.
+    0025 does not change it; neither is looked into further yet.
   - 0017 to 0023 have not been sent upstream. 0019 is upstream already; 0020 and 0021
     would go to main as they are; 0022 and 0023 have to be checked against main.

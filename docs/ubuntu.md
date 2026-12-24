@@ -30,11 +30,11 @@ record of the method; to run them elsewhere, change the paths in this table firs
 | system | Ubuntu 26.04.1 LTS, arm64, from Ubuntu's `ubuntu-base-26.04.1-base-arm64.tar.gz`; systemd 259 |
 | where | the logical volume `linux_root` (10 GiB) in the volume group `cappu` on GPT entry 27; ext4 with the label `linux_root` |
 | started by | the "Linux" entry of the boot menu in the recovery slot |
-| kernel | the boot image's, everything built in, no modules; now `cappu-rc7-next` as `7.4.0-rc7-00131-g9918dd7deffd`: its five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed"), and the top one (2026-12-23) gives the video decoder's visible rectangle to GStreamer |
+| kernel | the boot image's, everything built in, no modules; now `cappu-rc7-next` as `7.4.0-rc7-00132-gcbb0ece566e0`: its five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed"), and the top two (2026-12-23) give the video decoder's visible rectangle to GStreamer and fix a use-after-free in the GPU driver's job submission |
 | login | GDM, which logs the user in to the Ubuntu desktop without asking (Phosh until 2026-12-23) |
 | sessions | Ubuntu (GNOME Shell, from `ubuntu-desktop-minimal`; the default, with GNOME's touch keyboard and automatic rotation), Phosh, Lomiri |
 | keys | power; the touch keys as under Android in GNOME: left = overview, Home = application grid, Back = Escape (GSettings default + XKB option `cappu:back_as_escape`); volume keys reach GNOME but have no sound device |
-| GPU | mesa-cappu `26.3.3+cappu24.g5948020-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
+| GPU | mesa-cappu `26.3.3+cappu25.g41634a2-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
 | compositor | Phosh's phoc `0.54.0-1+cappu1`: Ubuntu's build with one patch, opaque surfaces drawn without blending |
 | video | the decoders (H.264, VP8, VP9), the encoders and the MDP through GStreamer (gst-plugins-good `+cappu5`) |
 | sound | off on purpose |
@@ -363,7 +363,7 @@ The boot time did not change beyond its spread between boots.
 
 The PowerVR GX6250 has no Gallium driver: OpenGL ES is zink on Mesa's PowerVR Vulkan
 driver. Ubuntu's own Mesa 26.2.4 gives OpenGL ES 2.0 that way. mesa-cappu is Mesa 26.3.3
-with the 24 commits of `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (head `5948020`),
+with the 25 commits of `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (head `41634a2`),
 the same source as the Android build's libraries. With it a GBM probe on `card1` reports
 "zink Vulkan 1.2 (PowerVR Rogue GX6250)" and OpenGL ES 3.1. What each commit is for and
 what it changed: [../android/mesa-26.3-cappu/NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt).
@@ -457,7 +457,8 @@ in with apt from `/var/tmp`.
 | `26.3.1+cappu16.g32b5d1f-1` | 2026-12-21 | 0015 and 0016: uniform buffer ranges preloaded into shared registers | Phosh from 15.0 to 28.3 fps; phoc's fragment job from 46.9 to 18.4 ms |
 | `26.3.1+cappu21.g7321c1a-1` | 2026-12-22 | 0017 to 0021: submissions chained, load op shaders kept, 2D texture samples no longer done as 3D ones, smaller sample vectors; its own Vulkan manifest, in place of `mesa-vulkan-drivers` | Phosh from 30 to 60 fps with a full-screen client, phoc's GPU job from 18.3 to 10.8 ms; GNOME from 42-51 to 59-60 fps |
 | `26.3.1+cappu23.g475e851-1` | 2026-12-23 | 0022 and 0023: alpha-to-one only where the pipeline can turn it on, no dynamic color write enable in zink on this driver | a blended solid full-screen layer from 5.28 to 3.81 ms |
-| `26.3.3+cappu24.g5948020-1` | 2026-12-23, installed now | the series on Mesa 26.3.3, 0006 without the plane offset 26.3.3 now sets, and Alex Novak's zink fix (0024) | the same results per test as cappu23 (render test, dEQP GLES2/3/3.1 and VK; [bring-up-log.md](bring-up-log.md), "Mesa 26.3.3 and hardware decoding in GStreamer") |
+| `26.3.3+cappu24.g5948020-1` | 2026-12-23 | the series on Mesa 26.3.3, 0006 without the plane offset 26.3.3 now sets, and Alex Novak's zink fix (0024) | the same results per test as cappu23 (render test, dEQP GLES2/3/3.1 and VK; [bring-up-log.md](bring-up-log.md), "Mesa 26.3.3 and hardware decoding in GStreamer") |
+| `26.3.3+cappu25.g41634a2-1` | 2026-12-23, installed now | Mesa main's 8a95af82c82 (2D views of 3D images created with the 2D array compatible flag), as 0025 | dEQP-GLES31 `copy_image` unchanged (3853 fail, 280 pass, the GPU still locks up); everything else the same per test as cappu24 |
 
 For cappu16 the 53 off-screen GLES outputs of the render test stayed identical, and each
 of 29632 dEQP-VK cases gave the same result as before (14258 pass, 37 fail, 15337 not

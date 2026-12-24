@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Frank Bouwer <frank.bouwer@imgtec.com>
+Date: Wed, 9 Dec 2026 12:17:14 +0000
+Subject: [PATCH 25/25] pvr: Fix creating a 2D view on 3D image.
+
+Check for VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT when creating
+2D view of 3D image.
+
+Fixes regressions in GLES CTS that were triggered by Zink commit e83add48.
+
+Regressions were in the following groups:
+dEQP-GLES3.functional.fbo.color.tex3d.*
+dEQP-GLES31.functional.copy_image.*
+
+Fixes: b461335f64c ("pvr: add support for VK_KHR_maintenance1")
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47619>
+(cherry picked from commit 8a95af82c82ab1a2ffed614e27a6fab35b09cf99)
+---
+ src/imagination/vulkan/pvr_arch_image.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_image.c b/src/imagination/vulkan/pvr_arch_image.c
+index 391a469ce50..0d333520adf 100644
+--- a/src/imagination/vulkan/pvr_arch_image.c
++++ b/src/imagination/vulkan/pvr_arch_image.c
+@@ -127,7 +127,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
+    info.format = pCreateInfo->format;
+    info.layer_size = plane->layer_size;
+ 
+-   if (image->vk.create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) {
++   if (image->vk.create_flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT ||
++       image->vk.create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) {
+       info.offset = 0;
+       info.z_slice = iview->vk.base_array_layer;
+    } else if (image->vk.image_type == VK_IMAGE_TYPE_3D

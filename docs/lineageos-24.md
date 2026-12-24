@@ -30,14 +30,14 @@ It is a bring-up build, and these settings are deliberate:
   line (`cappu-spike.config`);
 - no verified boot, no A/B, no super partition (`BoardConfig.mk`);
 - no kernel in the tree (`TARGET_NO_KERNEL`): the kernel is `github.com/t-chamb/linux`
-  (the tablet runs `cappu-rc7-next` as `7.4.0-rc7-00131-g9918dd7deffd`; five of its top six
+  (the tablet runs `cappu-rc7-next` as `7.4.0-rc7-00132-gcbb0ece566e0`; five of its top seven
   commits are from 2026-12-22, "Interface speed" below), and the boot image is packed outside
   the tree.
 
 Rendering is on the GPU by default: OpenGL ES through zink on Mesa's PowerVR Vulkan driver.
-Mesa is `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (Mesa 26.3.3 plus 24 commits, head
-5948020). The vendor volume on the tablet has carried libraries built from that head since
-2026-12-23, and the system reports "OpenGL ES 3.1 Mesa 26.3.3 (git-5948020cc6)".
+Mesa is `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (Mesa 26.3.3 plus 25 commits, head
+41634a2). The vendor volume on the tablet has carried libraries built from that head since
+2026-12-23, and the system reports "OpenGL ES 3.1 Mesa 26.3.3 (git-41634a2624)".
 `persist.vendor.cappu.gfx=sw` and a restart switch to ANGLE on SwiftShader, at about half
 the speed ("Properties and switches" below).
 
@@ -160,7 +160,7 @@ Six binaries. The build fails without them, because they are the sources of modu
 `mesa-prebuilt/Android.bp` and `firmware/Android.bp`.
 
 Mesa: build `github.com/t-chamb/mesa`, branch `cappu-26.3.3`, or Mesa 26.3.3 (fdf425f) with
-the same twenty-four commits from [../android/mesa-26.3-cappu/](../android/mesa-26.3-cappu/),
+the same twenty-five commits from [../android/mesa-26.3-cappu/](../android/mesa-26.3-cappu/),
 as [../android/mesa-26.3-BUILD-NOTES.txt](../android/mesa-26.3-BUILD-NOTES.txt) says: host
 tools first (its step 1), then the cross build with `android/mesa-android-aarch64.cross`
 for API level 37 (step 2). The tree's own `external/mesa3d` is generated for gfxstream only.

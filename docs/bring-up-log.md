@@ -2340,6 +2340,30 @@ two bugs of their own: the copies that lock up the GPU (Mesa's driver or zink), 
 context teardown in drm/imagination that never finishes after a run of recoveries. Both
 are open. The 26.3.3 runs leave `copy_image` out.
 
+Mesa main has a fix whose message names these tests: Frank Bouwer's 8a95af82c82 ("pvr:
+Fix creating a 2D view on 3D image"), for regressions in `copy_image` and in GLES3's
+`fbo.color.tex3d` that a zink change of October (in 26.3.1 and 26.3.3) set off. It went in
+as 0025, and `copy_image` gave the same result for every case as before (3853 fail, 280
+pass) with 21863 recoveries; every kind of copy fails, 2D to 2D as well. The cause here is
+something else. 0025 stays, as it changes nothing else (the lists above, per case).
+
+**A use-after-free in the GPU driver.** During that work the kernel hit a BUG 22 seconds
+after a boot, while GNOME was starting, before any test:
+
+    refcount_t: addition on 0; use-after-free.
+    kernel BUG at lib/refcount.c:34!
+    Workqueue: powervr-sched drm_sched_run_job_work
+     pvr_queue_get_job_cccb_fence+0x16c/0x180
+     pvr_queue_prepare_job+0xd0/0x2a0
+
+The scheduler's worker died, and the `copy_image` run on that boot ended with the tablet
+hung and the loader in fastboot. `pvr_queue_get_job_cccb_fence()` (upstream's code)
+publishes the job in the queue's CCCB fence context, drops the lock and only then takes the
+reference it returns. In between, `pvr_queue_check_job_waiting_for_cccb_space()` can find
+room, signal the fence and put the job's only reference to it, and the `dma_fence_get()`
+that follows works on freed memory. `cbb0ece566e0` takes the reference under the lock. It
+happened once in eight boots; the fix is from reading the code, not from a reproduction.
+
 **Decoding in GStreamer.** The decoder writes only MT21C, MediaTek's tiled format, so
 GStreamer under Ubuntu had no hardware decoder ("Video at the panel's size"). Alex Novak
 had written the two patches for Nura: MT21C as caps of its own, and each decoder whose only
@@ -2373,13 +2397,13 @@ profile by default, which the decoder refuses (it takes constrained baseline, ma
 high). The script is `userspace/tests/gpu-bench/gst-decode-check.sh`, with
 `gst-decode-cmp.py` on the host.
 
-Installed on 2026-12-23: mesa-cappu 26.3.3+cappu24.g5948020-1 under Ubuntu, a vendor volume
-with the same commits under LineageOS 24 ("OpenGL ES 3.1 Mesa 26.3.3 (git-5948020cc6)"),
-gst-plugins-good `+cappu5` under Ubuntu, and `boot-lvm-rc7-perf4.img` in the recovery slot
-(7.4.0-rc7-00131-g9918dd7deffd). LineageOS 24, frames per second while animating, three
-rounds, against the images installed in the morning: Settings list 62.5 and 62.5, app
-drawer 51.7 and 52.2, notification shade 40.8 and 43.1, recents 36.6 and 36.9; the same
-within the noise.
+Installed on 2026-12-23: mesa-cappu 26.3.3+cappu25.g41634a2-1 under Ubuntu, a vendor volume
+with the same commits under LineageOS 24 ("OpenGL ES 3.1 Mesa 26.3.3 (git-41634a2624)"),
+gst-plugins-good `+cappu5` under Ubuntu, and `boot-lvm-rc7-perf5.img` in the recovery slot
+(7.4.0-rc7-00132-gcbb0ece566e0). LineageOS 24, frames per second while animating, three
+rounds, against the images installed in the morning, with 0024, and with 0025 and the
+kernel fix: Settings list 62.5, 62.5 and 62.3, app drawer 51.7, 52.2 and 50.6, notification
+shade 40.8, 43.1 and 45.4, recents 36.6, 36.9 and 35.8; the same within the noise.
 
 ## Two lessons from 2026-11-22
 

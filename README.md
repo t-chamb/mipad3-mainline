@@ -4,9 +4,9 @@ Bring-up notes and tools for running mainline Linux on the Mi Pad 3 (MediaTek MT
 MT8173 family) from its stock bootloader. A mainline kernel in the recovery slot starts
 LineageOS 24 (Android 17) or Ubuntu 26.04 from LVM volumes on the eMMC, chosen in a boot
 menu; LineageOS 19.1 stays on the boot slot with its 3.18 kernel. The tablet runs branch
-`cappu-rc7-next` of `github.com/t-chamb/linux` (`7.4.0-rc7-00131-g9918dd7deffd`); the
+`cappu-rc7-next` of `github.com/t-chamb/linux` (`7.4.0-rc7-00132-gcbb0ece566e0`); the
 other branches are in [docs/building.md](docs/building.md#branches). Both systems use
-Mesa from `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (Mesa 26.3.3 plus 24 commits).
+Mesa from `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (Mesa 26.3.3 plus 25 commits).
 
 See also `github.com/Neur-alx/nura-xiaomi-cappu`, Nura Linux (with postmarketOS
 packaging) for the same tablet on v7.4-rc7. It had deep sleep through the SPM (Ryan
@@ -23,7 +23,7 @@ on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
 | Storage | eMMC, HS400. LineageOS 19.1's data partition is 12 GiB; GPT entry 27 is now a 43039 MiB LVM physical volume, volume group `cappu`, holding the volumes of LineageOS 24 and Ubuntu |
 | Console | LK's framebuffer until the display driver binds; USB serial gadget; pstore |
 | Display | mediatek-drm, dual-link DSI, 1536x2048 at 59.97 Hz, panel power (reset, bias at 5.6 V) and backlight; survives blanking and Android's display sleep |
-| GPU | PowerVR GX6250 with drm/imagination and Mesa's Vulkan driver: Mesa 26.3.3 plus the 24 commits of `t-chamb/mesa` `cappu-26.3.3`. OpenGL ES 3.1 through zink; LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.3 (git-5948020cc6)". Under Ubuntu (package `mesa-cappu`) Phosh and GNOME with a full-screen client draw at every refresh, 60 fps; under LineageOS 24 lists scroll at 60 fps, while the app drawer runs at about 52 fps, the notification shade at 41 to 43 and recents at 37, held back by the GPU's fragment rate |
+| GPU | PowerVR GX6250 with drm/imagination and Mesa's Vulkan driver: Mesa 26.3.3 plus the 25 commits of `t-chamb/mesa` `cappu-26.3.3`. OpenGL ES 3.1 through zink; LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.3 (git-41634a2624)". Under Ubuntu (package `mesa-cappu`) Phosh and GNOME with a full-screen client draw at every refresh, 60 fps; under LineageOS 24 lists scroll at 60 fps, while the app drawer runs at about 52 fps, the notification shade at 41 to 43 and recents at 37, held back by the GPU's fragment rate |
 | Power | bq24297 charger and bq27520 gauge; charges at about 1.4 A from a 3 A USB-C port. Under Android a health HAL of the tablet's own keeps a battery that sags under load from shutting the system down |
 | Wi-Fi | BCM4356 over SDIO (brcmfmac). Under Android through wificond and wpa_supplicant: scans both bands, connects. Under Ubuntu it has connected, but the image has no profile for it |
 | Touch | FT5426 multi-touch works under Android (taps, swipes); the three keys below the panel are mapped (Recents, Home, Back) and lit |

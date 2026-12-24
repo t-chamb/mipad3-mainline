@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Sat, 28 Nov 2026 08:49:16 -0600
-Subject: [PATCH 01/24] pvr, zink, util: Android bring-up changes for the Mi
+Subject: [PATCH 01/25] pvr, zink, util: Android bring-up changes for the Mi
  Pad 3 (GX6250)
 
 The 26.1.6 patch merged onto 26.3.1:

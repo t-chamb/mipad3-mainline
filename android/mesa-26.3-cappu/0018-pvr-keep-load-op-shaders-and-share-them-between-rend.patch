@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
 Date: Tue, 22 Dec 2026 12:20:57 -0600
-Subject: [PATCH 18/24] pvr: keep load op shaders and share them between render
+Subject: [PATCH 18/25] pvr: keep load op shaders and share them between render
  passes
 
 Every vkCmdBeginRendering() that clears or loads a color attachment

@@ -100,6 +100,7 @@ the build directories are separate, so the 26.1.6 libraries can be rebuilt as th
 7. Since 2026-12-23 the series is on 26.3.3 (fdf425f): twenty-four commits, the 0022 and
    0023 of 2026-12-22 and Alex Novak's zink fix (0024) added, 0006 without the plane
    offset that 26.3.3 now sets itself (github.com/t-chamb/mesa, branch cappu-26.3.3,
-   5948020). The recipe of 1 to 3 is unchanged; the build directory is a new one, as
-   for each source tree. LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.3
-   (git-5948020cc6)".
+   5948020), and since the same evening twenty-five, with Mesa main's 8a95af82c82 as
+   0025 (head 41634a2). The recipe of 1 to 3 is unchanged; the build directory is a new
+   one, as for each source tree. LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.3
+   (git-41634a2624)".
