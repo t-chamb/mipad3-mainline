@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Keeping <john@metanate.com>
 Date: Tue, 12 Sep 2017 10:24:40 +0100
-Subject: [PATCH 2/3] usb: gadget: ffs: handle I/O completion in-order
+Subject: [PATCH 2/4] usb: gadget: ffs: handle I/O completion in-order
 
 By submitting completed transfers to the system workqueue there is no
 guarantee that completion events will be queued up in the correct order,

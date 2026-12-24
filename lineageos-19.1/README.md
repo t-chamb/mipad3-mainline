@@ -1,4 +1,4 @@
-# LineageOS 19.1 on the boot slot
+# LineageOS 19.1 in the recovery slot
 
 LineageOS 19.1 (Android 12) on MediaTek's 3.18 kernel is the system the tablet ran before
 the mainline work, and it stays. This directory has the patches that its boot image's
@@ -7,9 +7,14 @@ and put it into a boot image.
 
 ## What it is here
 
-- It is on the boot slot (GPT entry 7, `boot`). LK starts the boot slot when neither of its
-  two flags in the RTC is set: the fastboot flag, or the one for the recovery slot, where
-  the mainline kernel and its boot menu live.
+- Its boot image is in the recovery slot (GPT entry 8, `recovery`) since 2026-12-24. The
+  boot slot (GPT entry 7, `boot`) holds the boot menu, which LK starts at every power-on
+  without a key. LK loads the recovery slot, and so 19.1, when Volume Up is held at
+  power-on, when the RTC's recovery flag is set (what `reboot recovery` asks for), or
+  when the misc partition holds a `boot-recovery` message
+  ([../docs/boot-chain.md](../docs/boot-chain.md), "Which slot LK starts"). From
+  2026-12-20 to 2026-12-24 it was the other way round, 19.1 in the boot slot and the menu
+  in the recovery slot; a power-on then went to 19.1 unless Volume Up was held.
 - Its data partition is GPT entry 31 (`userdata`), plain ext4 without encryption. On
   2026-12-20 it was shrunk from 55328 MiB to 12288 MiB (3145728 blocks of 4 KiB) to make
   room for the LVM partition that holds LineageOS 24 and Ubuntu. Its `/los24` directory,
@@ -26,7 +31,10 @@ The mainline side relies on it for a few things:
   the conversion (a `dd` onto `mmcblk0p8` after checking that its `PARTNAME` is `recovery`,
   then a read-back).
 - LK's fastboot does not charge the battery, so a tablet that is low is charged from
-  LineageOS 19.1.
+  LineageOS 19.1 or another running system. Switched off with the cable in, the tablet
+  is started by LK in its charging mode (KPOC), which loads the boot slot: that is the
+  boot menu's charging screen now, not 19.1's own charging mode, which is no longer
+  reached.
 - LineageOS 24 takes the tablet's own Bluetooth address from a copy of the `BT_Addr` item
   of 19.1's nvdata partition, made once by hand.
 - The mainline RTC driver keeps the year as the vendor software does (years since 1968), so
@@ -59,9 +67,9 @@ The two of `cappu-lineage-19.1-ddk19`:
 - "gpu: PowerVR DDK 1.9 kernel driver and matching GED"
 - "pvr: kill an app whose GPU context caused a lockup"
 
-The kernel in the boot slot is `cappu-lineage-19.1-ddk19` plus the three patches in
+The kernel in the recovery slot is `cappu-lineage-19.1-ddk19` plus the four patches in
 [kernel/](kernel/). They are `git format-patch` output (`git am` takes them), written by
-`tools/sync-from-work.sh` from the local branch `cappu-19.1-ffs-aio` (24f003f70), which is
+`tools/sync-from-work.sh` from the local branch `cappu-19.1-ffs-aio` (927de2933), which is
 not on GitHub.
 
 [build19.sh](build19.sh) builds it: `cappu_defconfig`, then the target `Image.gz-dtb`
@@ -82,19 +90,33 @@ anything it proves the recipe on the donor: packing the donor's own kernel and r
 has to give the donor byte for byte (zero bytes after the image, as in a partition dump, are
 accepted). It then packs the new kernel, unpacks the result, and compares its ramdisk,
 kernel and header fields with the donor's. It uses the mkbootimg of the 19.1 tree and never
-flashes.
+flashes. A donor whose OS version word is 0 unpacks as version 0.0.0 and patch level
+"2000-00", which mkbootimg does not take back; for such a donor the script leaves both
+options out, which writes the same 0.
 
-The boot slot's image was made this way from LineageOS 19.1's own `boot.img`, then run
-through `tools/los-boot-ramoops.py`:
+Each image is then run through `tools/los-boot-ramoops.py`:
 
     usage: los-boot-ramoops.py IN.img OUT.img
 
 The tool adds a reserved-memory node at 0x90000000 to the device tree appended to the
 kernel, and the matching ramoops settings to the command line, so that 19.1's pstore holds
-the console of a mainline kernel that failed before it. Applied to the old kernel's image,
-it gives what was in the boot slot byte for byte.
+the console of a mainline kernel that failed before it.
 
-## The three patches
+The first image, the one in the boot slot from 2026-12-20, was made this way from
+LineageOS 19.1's own `boot.img`; the tool, applied to the old kernel's image, gives what
+was in the boot slot byte for byte. The image in the recovery slot since 2026-12-24 was
+made from that one as the donor, with the kernel that has patch 0004:
+
+    mkboot19.sh Image.gz-dtb OLD-BOOT-SLOT.img new.img
+    los-boot-ramoops.py new.img recovery19.img
+
+Its ramdisk, device tree and command line are the same as before; only the kernel
+changed. From LK's fastboot it goes on with `fastboot flash recovery recovery19.img`. From
+a running Ubuntu it was written with `dd` onto `/dev/mmcblk0p8` (`conv=fsync`) after
+checking that `/sys/class/block/mmcblk0p8/uevent` says `PARTNAME=recovery`, then compared
+with the image by `cmp`.
+
+## The FunctionFS patches (0001 to 0003)
 
 Upstream fixes to FunctionFS (`drivers/usb/gadget/function/f_fs.c`), cherry-picked onto
 3.18:
@@ -142,21 +164,55 @@ the host tools that move data over 19.1's adb (`tools/multiboot/backup-19.1.sh`,
 again when it differs. `multiboot-fill.sh` also takes the USB device away from the host and
 gives it back (through sudo) when the link stops answering.
 
+## Patch 0004: started from the recovery slot
+
+`0004-cappu-the-recovery-partition-holds-Android-boot-it-a.patch` ("cappu: the recovery
+partition holds Android: boot it as a normal boot") is the tablet's own, not an upstream
+commit. LK passes the boot mode it used in `/chosen/atag,boot`, and when it loads the
+recovery slot that is `RECOVERY_BOOT` (2). The 3.18 kernel then acts as if it ran a
+recovery: `mtkfb_blank()` returns without blanking, so the screen never turns off and the
+tablet does not suspend, mtkfb treats the panel as in factory mode, and the fuel gauge
+takes its start value from the RTC. The patch takes `RECOVERY_BOOT` as `NORMAL_BOOT` where
+`drivers/misc/mediatek/boot/mt_boot_common.c` reads the mode, so every user of
+`get_boot_mode()` sees a normal boot.
+
+Checked on the tablet on 2026-12-24 with 19.1 started from the recovery slot:
+`/sys/class/BOOT/BOOT/boot/boot_mode` reads 0, and turning the screen off runs
+`early_suspend` and `lcm_suspend`. Deep sleep on battery has not been tried there yet (with
+the cable in, USB keeps the tablet awake).
+
 ## To and from the other systems
 
 | From | Do | Lands in |
 |---|---|---|
-| LineageOS 19.1 | `reboot recovery`, or Restart, Recovery in the power menu | the recovery slot: the boot menu, LineageOS 24 after 5 s |
+| power-on | no key | the boot menu (boot slot), LineageOS 24 after 5 s |
+| power-on | Volume Up held | LineageOS 19.1 |
+| power-on | Volume Down held | LK's fastboot |
+| LineageOS 19.1 | a plain restart | the boot menu, LineageOS 24 after 5 s |
+| LineageOS 19.1 | `reboot recovery`, or Restart, Recovery in the power menu | LineageOS 19.1 again |
+| LineageOS 19.1 | `reboot bootloader` | LK's fastboot |
+| LineageOS 19.1 | power off with the cable in | the boot menu's charging screen |
 | LineageOS 24 | `reboot recovery`, or Restart, Recovery in the power menu | LineageOS 19.1 |
-| the boot menu | "LineageOS 19.1 (restart)" | LineageOS 19.1; tried only in a QEMU rehearsal, not chosen by key on the tablet |
+| the boot menu | "LineageOS 19.1 (restart)" | LineageOS 19.1; not yet chosen by key on the tablet |
 | the rescue shell | `/bin/cappu-helper restartto recovery` | LineageOS 19.1 |
-| Ubuntu | `systemctl reboot` | LineageOS 19.1 (a reboot parameter of `recovery`) |
-| LK's fastboot | `fastboot reboot` | LineageOS 19.1 |
-| LK's fastboot | `fastboot oem reboot-recovery` | the recovery slot |
+| Ubuntu | `systemctl reboot recovery` | LineageOS 19.1 |
+| Ubuntu | `systemctl reboot` | the boot menu |
+| LK's fastboot | `fastboot reboot` | the boot slot: the boot menu |
+| LK's fastboot | `fastboot oem reboot-recovery` | the recovery slot: LineageOS 19.1 |
 
 The Recovery entry of the power menu needs advanced restart in both Android systems:
-`settings put --lineage secure advanced_reboot 1`. The first two rows were checked on the
-tablet on 2026-12-20. Seen from 19.1's stock kernel, `reboot recovery` starts the recovery
-slot; the mainline kernel turns the same word into the boot slot, so the same entry leads
-from either Android to the other. [../docs/multiboot.md](../docs/multiboot.md) has the boot
-menu, and [../docs/lineageos-24.md](../docs/lineageos-24.md) the exits of LineageOS 24.
+`settings put --lineage secure advanced_reboot 1`. Seen from 19.1's stock kernel,
+`reboot recovery` sets the RTC's recovery flag, and LK then loads the recovery slot, which
+is 19.1 itself; `reboot bootloader` sets the fastboot flag; a plain restart sets neither,
+and LK loads the boot slot, the menu. The mainline kernels (LineageOS 24, Ubuntu, the
+menu) turn the word `recovery` into LineageOS 19.1 in whichever slot it is, so "restart to
+recovery" leads to 19.1 from every system. To go from 19.1 to LineageOS 24 or Ubuntu,
+restart and let the menu start its default, or pick the entry there.
+
+Checked on the tablet on 2026-12-24: Volume Up and no key at power-on, a plain restart from
+19.1 to the menu and LineageOS 24, and a restart into 19.1 in the recovery slot. The
+other rows follow from LK's rules and the kernels' code and were not tried with this
+layout.
+[../docs/multiboot.md](../docs/multiboot.md) has the boot menu,
+[../docs/boot-chain.md](../docs/boot-chain.md) LK's rules, and
+[../docs/lineageos-24.md](../docs/lineageos-24.md) the exits of LineageOS 24.

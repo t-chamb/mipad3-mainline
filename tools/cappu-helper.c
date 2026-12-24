@@ -3711,10 +3711,10 @@ static int loader_boot(const struct bls_entry *e)
 
 /*
  * The boot menu, on the panel's text console: the boot entries of the loader volume,
- * or, when there is none, what the recovery slot's kernel can start by itself (Android
+ * or, when there is none, what the menu's own kernel can start by itself (Android
  * or a Linux from their volumes); then the helper's own shell for a host on the USB
  * port (the place to repair or resize volumes from), LineageOS 19.1 by a restart into
- * the boot slot, and power off. Volume keys move, the power key starts; the default
+ * the recovery slot, and power off. Volume keys move, the power key starts; the default
  * starts by itself after SECONDS, and a key stops that clock and the restart that
  * waits for a host. A menu nobody touches for IDLE seconds ends as well (*idled set),
  * so that a tablet woken in a bag does not sit there with the panel lit.
@@ -3780,6 +3780,105 @@ static int boot_menu(const struct menu_item *item, int n, int sel, int seconds, 
 	}
 	klog("menu: \"%s\"%s", item[sel].label, *idled ? " (nobody there)" : "");
 	return sel;
+}
+
+/*
+ * LK's boot mode, the third word of /chosen/atag,boot ({size 3, tag 0x41000802, mode}
+ * in LK's little-endian byte order), or -1. 8 is KPOC: the start LK makes when a
+ * charger is plugged into a tablet that is off, into the boot slot.
+ */
+#define LK_MODE_KPOC	8
+
+static int lk_boot_mode(void)
+{
+	unsigned char b[12];
+	int fd = open("/proc/device-tree/chosen/atag,boot", O_RDONLY | O_CLOEXEC);
+	ssize_t n = fd >= 0 ? read(fd, b, sizeof(b)) : -1;
+
+	if (fd >= 0)
+		close(fd);
+	if (n != (ssize_t)sizeof(b))
+		return -1;
+	return (int)(b[8] | b[9] << 8 | b[10] << 16 | (unsigned int)b[11] << 24);
+}
+
+/* The panel off (the console's blanking, which turns the display pipe off) or on. */
+static void screen_blank(int blank)
+{
+	char arg = blank ? TIOCL_BLANKSCREEN : TIOCL_UNBLANKSCREEN;
+	int fd = open("/dev/tty1", O_RDWR | O_NOCTTY | O_CLOEXEC);
+
+	if (fd < 0)
+		return;
+	if (ioctl(fd, TIOCLINUX, &arg) < 0)
+		klog("screen: %s: %s", blank ? "blank" : "unblank", strerror(errno));
+	close(fd);
+}
+
+/*
+ * A start to charge (LK's KPOC mode): a charger plugged into a tablet that was off, or
+ * a power-off with the cable in, which the kernel turns into a restart. The panel shows
+ * the battery level for 30 s and then goes dark; a key lights it again, and the power
+ * key while it is lit goes on to the boot menu. Without the charger for two readings a
+ * second apart the tablet powers off. No restart timers meanwhile: a charge takes hours.
+ */
+#define CHARGING_LIT	30
+
+static void charging_wait(void)
+{
+	int pg = open(CHARGER "f_pg_stat", O_RDONLY | O_CLOEXEC);
+	int cap = open(GAUGE "capacity", O_RDONLY | O_CLOEXEC);
+	int fds[MENU_KEYDEVS], nfd = 0, lit = CHARGING_LIT, gone = 0;
+
+	deadman_stop();
+	if (host_seen)
+		host_seen->limit = 0;
+	klog("charging: LK started the tablet to charge (battery %d %%)", attr_get(cap));
+	for (;;) {
+		int key;
+
+		if (pg >= 0 && attr_get(pg) == 0) {
+			if (++gone >= 2) {
+				klog("charging: the charger is gone, power off");
+				sync();
+				reboot(RB_POWER_OFF);
+			}
+		} else {
+			gone = 0;
+		}
+		if (lit > 0) {
+			int tty = open("/dev/tty1", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+
+			if (tty >= 0) {
+				dprintf(tty, "\033[2J\033[H\033[?25l\n\n\n     Mi Pad 3\n\n\n"
+					"     Charging: %d %%\n\n\n     Power key: boot menu\n",
+					attr_get(cap));
+				close(tty);
+			}
+			if (--lit == 0)
+				screen_blank(1);
+		}
+		if (nfd < 2) {
+			while (nfd > 0)
+				close(fds[--nfd]);
+			nfd = keys_open(fds);
+		}
+		key = key_wait(fds, nfd, 1000);
+		if (!key)
+			continue;
+		if ((key == KEY_POWER || key == KEY_ENTER) && lit > 0)
+			break;
+		if (lit == 0)
+			screen_blank(0);
+		lit = CHARGING_LIT;
+	}
+	while (nfd > 0)
+		close(fds[--nfd]);
+	if (pg >= 0)
+		close(pg);
+	if (cap >= 0)
+		close(cap);
+	klog("charging: power key, on to the boot menu");
 }
 
 /* A line on the panel under the menu's place, for a start that failed. */
@@ -3870,7 +3969,7 @@ static int entries_show(const char *root)
 	return n_bls ? 0 : 1;
 }
 
-/* A restart with a word for the kernel: "recovery" is the boot slot (LineageOS 19.1). */
+/* A restart with a word for the kernel: "recovery" is LineageOS 19.1, in either slot. */
 static int restart_to(const char *arg)
 {
 	sync();
@@ -4373,6 +4472,8 @@ static int init_main(void)
 		struct menu_item item[LOADER_MAX + 5];
 		int n, sel, seconds, idled, failed = 0, kind;
 
+		if (lk_boot_mode() == LK_MODE_KPOC)
+			charging_wait();
 		n = menu_build(item, &sel, &seconds);
 		for (;;) {
 			/*
@@ -4451,7 +4552,7 @@ int main(int argc, char **argv)
 	}
 	if (argc == 2 && !strcmp(argv[1], "restart"))
 		return restart();
-	/* restartto recovery: the boot slot (LineageOS 19.1); restartto bootloader: fastboot */
+	/* restartto recovery: LineageOS 19.1 (the recovery slot); restartto bootloader: fastboot */
 	if (argc == 3 && !strcmp(argv[1], "restartto"))
 		return restart_to(argv[2]);
 	if (argc == 4 && !strcmp(argv[1], "nbdprobe"))

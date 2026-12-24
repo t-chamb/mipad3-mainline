@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Thu, 24 Dec 2026 01:18:29 -0600
+Subject: [PATCH 4/4] cappu: the recovery partition holds Android: boot it as a
+ normal boot
+
+The Mi Pad 3's multi-boot puts the boot menu in the boot partition, which
+LK starts at power-on, and LineageOS 19.1 in the recovery partition. LK
+passes RECOVERY_BOOT in atag,boot when it loads that partition, and this
+kernel then acts as if it ran a recovery: mtkfb_blank() returns without
+blanking, so the screen never turns off and the device does not suspend,
+mtkfb treats the panel as in factory mode, and the fuel gauge takes its
+start value from the RTC. Take RECOVERY_BOOT as NORMAL_BOOT where the mode
+is read, so every user of get_boot_mode() sees a normal boot.
+
+Signed-off-by: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+---
+ drivers/misc/mediatek/boot/mt_boot_common.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/misc/mediatek/boot/mt_boot_common.c b/drivers/misc/mediatek/boot/mt_boot_common.c
+index 4a74dcf56..c9cb50e4b 100644
+--- a/drivers/misc/mediatek/boot/mt_boot_common.c
++++ b/drivers/misc/mediatek/boot/mt_boot_common.c
+@@ -67,6 +67,14 @@ static int __init dt_get_boot_common(unsigned long node, const char *uname, int
+ 
+ 	if (tags) {
+ 		g_boot_mode = tags->bootmode;
++		/*
++		 * On the Mi Pad 3's multi-boot layout this kernel's boot image is in the
++		 * recovery partition, which LK loads in RECOVERY_BOOT. What runs there is
++		 * Android, not a recovery, so it is a normal boot: otherwise mtkfb ignores
++		 * blanking (no screen off, no suspend) and treats the panel as in factory mode.
++		 */
++		if (g_boot_mode == RECOVERY_BOOT)
++			g_boot_mode = NORMAL_BOOT;
+ 		atomic_set(&g_boot_status, 1);
+ 	} else {
+ 		pr_warn("'atag,boot' is not found\n");

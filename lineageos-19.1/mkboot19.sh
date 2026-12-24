@@ -19,6 +19,11 @@ python3 $MK/unpack_bootimg.py --boot_img "$donor" --out "$T/donor" > "$T/donor.t
 field() { sed -n "s/^$1: //p" "$T/donor.txt"; }
 [ "$(field 'boot image header version')" = 0 ] || { echo "donor is not a version 0 image" >&2; exit 1; }
 cmdline=$(field 'command line args')
+# an os_version word of 0 (the boot slot's image) unpacks as 0.0.0 and 2000-00, which
+# mkbootimg does not take back; leaving both out writes the same 0
+osv=()
+[ "$(field 'os version')" = 0.0.0 ] ||
+  osv=(--os_version "$(field 'os version')" --os_patch_level "$(field 'os patch level')")
 
 pack() {  # KERNEL OUT
   python3 $MK/mkbootimg.py \
@@ -27,7 +32,7 @@ pack() {  # KERNEL OUT
     --ramdisk_offset "$(field 'ramdisk load address')" \
     --second_offset "$(field 'second bootloader load address')" \
     --tags_offset "$(field 'kernel tags load address')" \
-    --os_version "$(field 'os version')" --os_patch_level "$(field 'os patch level')" \
+    "${osv[@]}" \
     --kernel "$1" --ramdisk "$T/donor/ramdisk" \
     --cmdline "$cmdline" \
     -o "$2"

@@ -1,20 +1,24 @@
 # Multi-boot: LineageOS 19.1, LineageOS 24 and Ubuntu on one eMMC
 
-Since 2026-12-20 the tablet carries three systems on its own storage. LineageOS 19.1 stays
-where it was: the boot slot, and its own data partition, now 12 GiB. LineageOS 24 and
-Ubuntu 26.04 live in logical volumes of one LVM volume group, `cappu`, on a partition that
-used to be an empty spare. The recovery slot holds a mainline kernel whose init,
-`cappu-helper`, shows a boot menu on the panel and starts the system chosen there. Since
-2026-12-24 the menu lists boot entries in the Boot Loader Specification's format from a
-volume of their own, `cappu/boot`, and starts each with kexec: Ubuntu with its own
-packaged kernel and initramfs, LineageOS 24 with its own kernel (see "Boot entries and
-kexec").
+Since 2026-12-20 the tablet carries three systems on its own storage. LineageOS 19.1 keeps
+its own data partition, now 12 GiB. LineageOS 24 and Ubuntu 26.04 live in logical volumes
+of one LVM volume group, `cappu`, on a partition that used to be an empty spare. A mainline
+kernel whose init, `cappu-helper`, shows a boot menu on the panel starts the system chosen
+there. Since 2026-12-24 the menu lists boot entries in the Boot Loader Specification's
+format from a volume of their own, `cappu/boot`, and starts each with kexec: Ubuntu with
+its own packaged kernel and initramfs, LineageOS 24 with its own kernel (see "Boot entries
+and kexec").
+
+Since the slot swap of 2026-12-24 the boot slot holds the boot menu and the recovery slot
+holds LineageOS 19.1's boot image, so a power-on without a key reaches the menu. From
+2026-12-20 to 2026-12-24 it was the other way round: 19.1 in the boot slot, where it had
+always been, and the menu in the recovery slot. "The two slots" has the reasons.
 
 Related subjects are in other documents:
 
 | subject | document |
 |---|---|
-| building the kernel and the boot images, flashing the recovery slot | [building.md](building.md) |
+| building the kernel and the boot images, writing them to the slots | [building.md](building.md) |
 | the boot chain (secure boot, LK) and what a boot menu can hook into | [boot-chain.md](boot-chain.md) |
 | building LineageOS 24, its properties and switches | [lineageos-24.md](lineageos-24.md) |
 | the Ubuntu root file system | [ubuntu.md](ubuntu.md) |
@@ -35,8 +39,8 @@ The conversion changed two entries, 27 and 31, and kept their type and unique GU
 
 | entry | name | sectors | size | holds |
 |---|---|---|---|---|
-| 7 | boot | 60416 to 191487 | 64 MiB | the boot slot: LineageOS 19.1's boot image, its 3.18 kernel with the f_fs fixes |
-| 8 | recovery | 191488 to 322559 | 64 MiB | the recovery slot: the multi-boot image (mainline kernel, `cappu-helper` as init) |
+| 7 | boot | 60416 to 191487 | 64 MiB | the boot slot: the boot menu image (mainline kernel, `cappu-helper` as init); until 2026-12-24 LineageOS 19.1's boot image |
+| 8 | recovery | 191488 to 322559 | 64 MiB | the recovery slot: LineageOS 19.1's boot image, its 3.18 kernel with the f_fs fixes and patch 0004; until 2026-12-24 the boot menu image |
 | 27 | lvm (was bk2) | 33996800 to 122140671 | 43039 MiB | the LVM physical volume of group `cappu` |
 | 31 | userdata | 8830976 to 33996799 | 12288 MiB (was 55328 MiB) | LineageOS 19.1's /data, ext4 |
 
@@ -46,8 +50,8 @@ The conversion changed two entries, 27 and 31, and kept their type and unique GU
   to the last whole MiB below the backup table.
 - The entry numbers did not change, so the device names stay: the physical volume is
   `/dev/mmcblk0p27` (partition name `lvm`), 19.1's data is still `/dev/mmcblk0p31`, the
-  recovery slot `/dev/mmcblk0p8`. The order of the entries no longer follows the disk:
-  entry 27 lies behind entry 31.
+  boot slot `/dev/mmcblk0p7` and the recovery slot `/dev/mmcblk0p8`. The order of the
+  entries no longer follows the disk: entry 27 lies behind entry 31.
 - Every other entry is as it was. LineageOS 24 does not use the real misc partition (see
   below).
 
@@ -80,9 +84,9 @@ Free: 8.96 GiB (18.96 GiB before linux_root was added).
   them in a fixed order and stops the boot when one comes up under another number.
 - los24_misc takes the message for the bootloader that Android's init writes before
   `reboot recovery`. The real misc must never get one: LK would start the recovery slot
-  for ever. It plays the part `misc.img` played in the image-file mode
-  ([bring-up-log.md](bring-up-log.md), "From one system to the other, and three things
-  found on the way (2026-11-26)").
+  at every start, ahead of the keys (see "The two slots"). It plays the part `misc.img`
+  played in the image-file mode ([bring-up-log.md](bring-up-log.md), "From one system
+  to the other, and three things found on the way (2026-11-26)").
 - Under the Linux entry, linux_root is the only volume the helper activates, and it mounts
   it by name, `/dev/mapper/cappu-linux_root`.
 
@@ -117,11 +121,70 @@ a table with more than 31 entries in use.
 The preloader is thought to take the whole 128-entry table. That was not checked; only
 LK's limit was disassembled.
 
+## The two slots
+
+LK picks the slot, and LK cannot be changed: it is signed, and secure boot is fused on
+([boot-chain.md](boot-chain.md)). A cold power-on always loads the boot slot. LK loads the
+recovery slot only for one of three things: the RTC's recovery flag (RTC_PDN1 bits 5:4 =
+01), a bootloader message `boot-recovery` in the misc partition, or Volume Up held at
+power-on. Volume Down held at power-on is fastboot.
+
+From 2026-12-20 the menu was in the recovery slot and 19.1 stayed in the boot slot. A
+power-on therefore went to 19.1 unless Volume Up was held, and restarts reached the menu
+only because the systems set the RTC flag before them. A permanent `boot-recovery` message
+in misc would have sent every start to the recovery slot, but LK checks it before the keys:
+Volume Down would no longer reach fastboot, and 19.1 would have been unreachable without
+more workarounds. That was rejected. On 2026-12-24 the two images changed places instead:
+
+| slot | partition | holds | LK loads it |
+|---|---|---|---|
+| boot | `mmcblk0p7` | the boot menu image, `boot-loader2.img` (see "The image") | at a power-on without a key, a restart with no flag set, and a start to charge |
+| recovery | `mmcblk0p8` | LineageOS 19.1's boot image, its kernel with patch 0004 | with Volume Up held at power-on, or after a restart with the RTC recovery flag |
+
+19.1's recovery-slot image was made with `lineageos-19.1/mkboot19.sh` from its new kernel
+(`Image.gz-dtb`) and the boot image it replaced as the donor, then run through
+`tools/los-boot-ramoops.py`. It has the same ramdisk, device tree and command line as
+before; only the kernel changed. `mkboot19.sh` leaves out `--os_version` and
+`--os_patch_level` when the donor's OS version is 0.0.0, since mkbootimg cannot parse the
+patch level `2000-00` it would otherwise be handed.
+
+Patch 0004 ([../lineageos-19.1/README.md](../lineageos-19.1/README.md), commit "cappu: the
+recovery partition holds Android: boot it as a normal boot" on `cappu-19.1-ffs-aio`) is
+what lets 19.1 run from the recovery slot. LK passes `RECOVERY_BOOT` in `atag,boot` when
+it loads that slot, and without the patch the 3.18 kernel behaves as a recovery:
+`mtkfb_blank()` returns without blanking, so the screen never turns off and the tablet
+never suspends, mtkfb treats the panel as in factory mode, and the fuel gauge takes its
+start value from the RTC. The patch takes `RECOVERY_BOOT` as `NORMAL_BOOT` where
+`drivers/misc/mediatek/boot/mt_boot_common.c` reads the mode. On the tablet
+`/sys/class/BOOT/BOOT/boot/boot_mode` reads 0 and screen-off runs early_suspend and
+lcm_suspend (2026-12-24).
+
+The mainline kernel works with either layout. It reads the boot mode LK used for the menu
+from `/chosen/atag,boot`: mode 2 (`RECOVERY_BOOT`) means the menu came from the recovery
+slot, any other the boot slot. kexec passes LK's `/chosen` on, so a system the menu started
+sees the mode LK used for the menu. The log says which, for example `cappu-spike: LK started
+the menu in boot mode 0: the menu is in the boot slot`, and the RTC flags for each exit
+follow from it (see "Moving between systems").
+
+### Writing the two slots
+
+From LK's fastboot (Volume Down at power-on):
+
+    fastboot flash boot spike/boot-loader2.img
+    fastboot flash recovery LINEAGE19-RECOVERY-SLOT.img
+
+From a running Ubuntu, as root, which is how it was done on 2026-12-24: check that
+`/sys/class/block/mmcblk0p7/uevent` says `PARTNAME=boot` and `mmcblk0p8` says
+`PARTNAME=recovery`, write each image with `dd if=IMG of=/dev/mmcblk0pN conv=fsync`, then
+compare the partition with the image using `cmp`. The way back is in "Back to the slot
+layout before 2026-12-24". The helper's `@recv` (and so `tools/spike-shell.py --upload
+FILE recovery`) writes only the recovery slot, which now holds 19.1, not the menu.
+
 ## The boot menu
 
 ### Boot entries and kexec
 
-Since 2026-12-24 the image in the recovery slot is a loader: its configuration
+Since 2026-12-24 the menu image, now in the boot slot, is a loader: its configuration
 (`tools/android-boot-lvm-loader.conf`) has the line `loader boot`, and the menu lists the
 entries on the volume `cappu/boot` instead of starting a system on its own kernel. The
 volume is laid out as the Boot Loader Specification's boot partition, the same files
@@ -155,7 +218,9 @@ entry, the built-in LineageOS 24 and Linux entries below stand in.
 The kernels started this way are built with `cappu-target.config`: the command line is
 the entry's, not the built-in one (the loader's kernel keeps `CONFIG_CMDLINE_FORCE`,
 because what LK passes is not a usable command line). The kernel's `bindeb-pkg` makes
-Ubuntu's package of it, `linux-image-7.4.0-rc7-cappu-...`. Under Ubuntu the package
+Ubuntu's package of it, `linux-image-7.4.0-rc7-cappu-...`; since 2026-12-24 Ubuntu and the
+LineageOS 24 entry both have 7.4.0-rc7-cappu-00134-gf3f84e86b395 (LineageOS 24's put in
+place by `install-boot-entry.sh` with `VERSION` set to it). Under Ubuntu the package
 `cappu-tablet` (`ubuntu/cappu-tablet/`, built by `ubuntu/build-cappu-tablet.sh`) holds the
 rest: `/etc/kernel/install.conf` (layout `bls`, `/boot`), the entry token `ubuntu`, the
 command line in `/etc/kernel/cmdline`, the hooks that run `kernel-install` after a kernel
@@ -165,7 +230,8 @@ Bluetooth firmware the built-in drivers ask for before the root file system is t
 the helper's children ran before, as `cappu-helper daemon`), systemd holding the
 hardware watchdog (30 s), `cappu-restart-to-menu.service` and `cappu-boot`.
 
-Tried on 2026-12-24: the menu image with the loader, a one-shot Ubuntu entry, Ubuntu up
+Tried on 2026-12-24, before the slot swap: the menu image with the loader in the recovery
+slot, a one-shot Ubuntu entry, Ubuntu up
 46 s after "restart to recovery" in 19.1 on its packaged kernel and initramfs-tools'
 initrd (GPU, Wi-Fi, Bluetooth, panel, the USB link from `cappu-tablet.service`; 11 s from
 kernel to a running system); then a plain restart from Ubuntu, the menu's default,
@@ -176,9 +242,16 @@ registration".
 
 ### What happens at power-on
 
-LK starts the recovery slot when the RTC's recovery flag asks for it (see "Moving between
-systems") or on `fastboot oem reboot-recovery`. The kernel runs `cappu-helper` as init.
-Before the menu the helper:
+| at power-on | lands in |
+|---|---|
+| no key | the boot menu, which starts its default (LineageOS 24) after 5 s |
+| Volume Up held | LineageOS 19.1, from the recovery slot |
+| Volume Down held | LK fastboot |
+| a charger plugged into a tablet that is off | the menu's charging screen (see "Charging while off") |
+
+LK starts the boot slot, where the menu is, at a power-on without a key and at every
+restart that leaves no flag for it (see "Moving between systems"). The kernel runs
+`cappu-helper` as init. Before the menu the helper:
 
 - mounts the pseudo file systems and sends the kernel's console output to the second
   virtual terminal, so that the first one, on the panel, is free for the menu;
@@ -189,9 +262,34 @@ Before the menu the helper:
 - sets up charging;
 - reads `/android-boot.conf` from the ramdisk.
 
-With a `menu` line it shows the menu. Without one it hands over to Android at once when
-`/init.real` is there, as the older images did. A restart from the dead-man or from the
-host-silence check lands in LK fastboot, the kernel's default exit.
+With a `menu` line it shows the menu, after the charging screen when LK started the tablet
+to charge. Without one it hands over to Android at once when `/init.real` is there, as the
+older images did. A restart from the dead-man or from the host-silence check lands in LK
+fastboot, the kernel's default exit.
+
+### Charging while off
+
+A charger plugged into a tablet that is off, or a power-off with the cable in, makes LK
+start in its KPOC mode (boot mode 8), which loads the boot slot: the menu image handles it.
+The helper reads LK's mode from `/proc/device-tree/chosen/atag,boot` (the third
+little-endian word) and in KPOC shows on the panel
+
+    Mi Pad 3
+    Charging: N %
+    Power key: boot menu
+
+- The screen goes dark after 30 s. Any key lights it again.
+- Power or Enter while the screen is lit goes on to the boot menu.
+- When the charger reports `pg_stat` 0 twice (it is read every second), the helper syncs
+  and powers off.
+- Charging is set up as on every menu start (`charger_setup`, `charge_guard`). The 120 s
+  dead-man and the host-silence restart are stopped while it waits.
+
+The code is `charging_wait()`, `lk_boot_mode()` and `screen_blank()` in
+`tools/cappu-helper.c`. Before the slot swap a power-off with the cable in started 19.1's
+own charging mode from the boot slot; that is no longer reached. Tried on 2026-12-24: a
+power-off from LineageOS 24 with the cable in, the charging screen, a key lit it, Power
+opened the menu.
 
 ### Entries
 
@@ -200,12 +298,16 @@ host-silence check lands in LK fastboot, the kernel's default exit.
 | LineageOS 24 | `/init.real` is executable and an `lvm`, `local` or `nbd` source is configured | android | activates the volumes in order and starts Android's first-stage init |
 | Linux | both an `lvm` and a `linux` line are present; whether the volume exists is not checked | linux | mounts the Linux volume and starts its init |
 | Rescue shell (USB) | always | rescue | stops the restart timers and serves the shell on the USB serial port |
-| LineageOS 19.1 (restart) | always | stock | restarts with the word `recovery`, which this kernel turns into the boot slot |
+| LineageOS 19.1 (restart) | always | stock | restarts with the word `recovery`, which the kernel turns into the RTC recovery flag: the recovery slot, where 19.1 is |
 | Power off | always | off | syncs and powers off |
 
-The default is the entry whose word follows the seconds in the `menu` line. With no word,
-or a word that matches no shown entry, it is the first entry. In the images built from the
-three configurations in `tools/`, all five entries are shown.
+The table lists the built-in entries; with the loader, the boot entries of `cappu/boot`
+take the place of the first two (see "Boot entries and kexec"). The default is the entry
+whose word follows the seconds in the `menu` line. With no word, or a word that matches no
+shown entry, it is the first entry. In the images built from the three configurations in
+`tools/`, all five entries are shown. With the loader, the default comes from
+`loader.conf`, whose `default` can only name a boot entry on the volume (`los24` or
+`ubuntu`); the built-in LineageOS 19.1 entry cannot be made the default there.
 
 ### Keys and timers
 
@@ -273,7 +375,8 @@ The ramdisk of an image with an `lvm` line has every toybox applet, `lvm`, `e2fs
 `/etc/lvm/lvm.conf`: only `/dev/mmcblk0p*` is scanned, no udev, no metadata backup or
 archive, lock directory `/run/lock/lvm`. It is the place to repair volumes from.
 `tools/spike-shell.py --upload FILE recovery` writes a boot image into the recovery slot
-from there.
+from there; since the slot swap that is 19.1's slot, and the menu's boot slot cannot be
+written this way.
 
 If the LineageOS 24 or the Linux entry fails, the helper logs `init: Android handover
 failed, serving the shell instead` or `init: Linux did not start, serving the shell
@@ -360,28 +463,45 @@ The images that went onto the tablet are local files in `spike/`, not published.
 conversion used one built from `android-boot-rescue.conf` (`boot-rescue-rc7-base.img`),
 and the first everyday image was built from `android-boot-lvm.conf`
 (`boot-lvm-rc7-base.img`); both have the `cappu-rc7` kernel,
-7.4.0-rc7-00108-gc1526e8aa3fa. The recovery slot now holds `boot-lvm-rc7-perf5.img`: the
-`cappu-rc7-next` kernel, 7.4.0-rc7-00132-gcbb0ece566e0 (since 2026-12-23; before that
+7.4.0-rc7-00108-gc1526e8aa3fa.
+
+Since the slot swap of 2026-12-24 the boot slot holds `boot-loader2.img`, the loader built
+from `android-boot-lvm-loader.conf` with the kernel 7.4.0-rc7-00134-gf3f84e86b395
+(`cappu-rc7-perf2`):
+
+    S=KERNEL-TREE O=BUILD-DIR CONF=WORK/android-boot-lvm-loader.conf IMG=boot-loader2.img \
+        tools/mkandroid-bootimg.sh
+
+Before the loader, the recovery slot held `boot-lvm-rc7-perf5.img`: the `cappu-rc7-next`
+kernel, 7.4.0-rc7-00132-gcbb0ece566e0 (from 2026-12-23; before that
 `boot-lvm-rc7-perf4.img` with 7.4.0-rc7-00131-g9918dd7deffd, earlier that day
 `boot-lvm-rc7-perf3.img` with 7.4.0-rc7-00130-g86cba18691a4 from 2026-12-22, and
 `boot-lvm-rc7-next3.img` with 7.4.0-rc7-00125-gb7de9ee683d6), put under the ramdisk of
 `boot-lvm-rc7-base.img` with `swap-kernel-bootimg.sh`, so LineageOS 24 is the default after
 5 s. The same kernel under the ramdisk of `boot-lvm-rc7-base-linux.img` makes
-`boot-lvm-rc7-perf5-linux.img`, with Linux as the default.
+`boot-lvm-rc7-perf5-linux.img`, with Linux as the default. Kernels before 00134 take the
+menu to be in the recovery slot, so these older images belong only in the old layout.
 
 ## Moving between systems
 
 Two mechanisms decide where a restart lands. Both are in the kernel's `cappu-spike` driver.
 
-- `/sys/module/cappu_spike/parameters/exit` (`fastboot`, `recovery` or `normal`) sets the
-  flags in RTC_PDN1 that LK acts on at the next start: bit 13 for fastboot, bits 5:4 = 01
-  for the recovery slot, neither for the boot slot. The kernel starts with `fastboot`.
-  LineageOS 24's `init.cappu.rc` writes `recovery` at `sys.boot_completed`. A restart, a
-  panic or a watchdog reset after that comes back to the recovery slot; one before it stops
-  in fastboot and cannot loop.
+- `/sys/module/cappu_spike/parameters/exit` names the place the next restart, panic or
+  watchdog reset lands in: `menu`, `lineage19` or `fastboot`. The kernel sets the flags in
+  RTC_PDN1 that LK acts on at the next start: bit 13 for fastboot, bits 5:4 = 01 for the
+  recovery slot, neither for the boot slot. Which slot `menu` and `lineage19` need comes
+  from the slot LK started the menu from (see "The two slots"); with the menu in the boot
+  slot, `menu` sets no flag and `lineage19` the recovery flag. The kernel starts with
+  `fastboot`, and a system writes `menu` once it is up, so a failure before that ends in
+  fastboot and cannot loop. The names from when the menu was always in the recovery slot
+  still work and mean the same places as before: `normal` is `lineage19`, `recovery` is
+  `menu`. `cappu_spike.fastboot` is the same switch as a boolean (off is `lineage19`).
+  Reading `exit` gives the new name.
 - Two reboot words override the flag for one restart: `bootloader` is fastboot, and
-  `recovery` is the boot slot, LineageOS 19.1. 19.1's own kernel sends `reboot recovery`
-  to the recovery slot. So "restart to recovery" leads from either system to the other.
+  `recovery` is LineageOS 19.1. 19.1's own 3.18 kernel sets the RTC recovery flag for
+  `reboot recovery`, which now leads to 19.1 itself; a plain restart from 19.1 sets no flag
+  and lands in the menu. So "restart to recovery" leads to 19.1 from every system, and a
+  plain restart from every system leads to the menu.
 
 The background is in [bring-up-log.md](bring-up-log.md), "Out of LineageOS 24 without a
 host (2026-11-25)" and "From one system to the other, and three things found on the way
@@ -389,26 +509,39 @@ host (2026-11-25)" and "From one system to the other, and three things found on 
 
 | from | how | lands in | tried on the tablet |
 |---|---|---|---|
-| LineageOS 19.1 | `reboot recovery`, or Restart, Recovery in the power menu | the menu, then after 5 s its default, LineageOS 24 | yes, 2026-12-20 |
-| LineageOS 24 | `reboot recovery`, or Restart, Recovery in the power menu | LineageOS 19.1 | yes, 2026-12-20 |
-| LineageOS 24 | Restart; a panic or watchdog reset after `sys.boot_completed` | the menu, then its default | in the image-file mode (2026-11-25 and 2026-11-26), where the recovery slot started LineageOS 24 directly |
+| power-on | no key | the menu, then after 5 s its default, LineageOS 24 | yes, 2026-12-24 |
+| power-on | Volume Up held | LineageOS 19.1 | yes, 2026-12-24 |
+| power-on | Volume Down held | LK fastboot | LK's own; the swap did not change it |
+| LineageOS 19.1 | Restart | the menu, then its default | yes, 2026-12-24: the menu, LineageOS 24, the `cappu-spike` line quoted in "The two slots", `exit` reading `menu` |
+| LineageOS 19.1 | `reboot recovery`, or Restart, Recovery in the power menu | LineageOS 19.1 | from the code; before the swap this led to the menu (2026-12-20) |
+| LineageOS 24 | `reboot recovery`, or Restart, Recovery in the power menu | LineageOS 19.1 | before the swap (2026-12-20); since then from the code |
+| LineageOS 24 | Restart; a panic or watchdog reset after `sys.boot_completed` | the menu, then its default | in the image-file mode (2026-11-25 and 2026-11-26), where the recovery slot started LineageOS 24 directly; since the swap `exit` reads `menu` under LineageOS 24 |
+| LineageOS 24 | Power off with the cable in | the menu's charging screen | yes, 2026-12-24 |
 | LineageOS 24 | `reboot bootloader` | LK fastboot | in the image-file mode (2026-11-25 and 2026-11-26) |
 | LineageOS 24 | any reset before `sys.boot_completed` | LK fastboot | from the code; before 2026-11-25 every exit from this kernel landed there |
-| boot menu | "LineageOS 19.1 (restart)" | LineageOS 19.1 | no; only in the x86 QEMU rehearsal |
-| boot menu | "Linux", "Rescue shell (USB)" | Ubuntu, the serial shell | yes, as the default of their image; not by key |
-| helper's serial shell | `/bin/cappu-helper restartto recovery` | LineageOS 19.1 | yes, at the end of the conversion (2026-12-20) |
+| boot menu | "LineageOS 19.1 (restart)" | LineageOS 19.1 | not recorded on the tablet; in the x86 QEMU rehearsal |
+| boot menu | "Linux", "Rescue shell (USB)" | Ubuntu, the serial shell | yes, as the default of their image; "Linux" also by key (2026-12-23) |
+| helper's serial shell | `/bin/cappu-helper restartto recovery` | LineageOS 19.1 | yes, at the end of the conversion (2026-12-20), before the swap |
 | helper's serial shell | `/bin/cappu-helper restartto bootloader` | LK fastboot | no |
-| Ubuntu | `systemctl reboot`, or `cappu-boot reboot [ENTRY]` | the menu, then ENTRY or its default | yes, 2026-12-24 |
+| Ubuntu | `systemctl reboot`, or `cappu-boot reboot [ENTRY]` | the menu, then ENTRY or its default | yes, 2026-12-24, before the swap |
+| Ubuntu | `systemctl reboot recovery` | LineageOS 19.1 | from the code |
 | Ubuntu | a panic or watchdog reset after `multi-user.target` | the menu, then its default | from the code |
-| LK fastboot | `fastboot reboot` | LineageOS 19.1 | yes (2026-11-25) |
-| LK fastboot | `fastboot oem reboot-recovery` | the recovery slot: the menu | the way into the recovery slot since the first boot (2026-11-21); with the menu image in the slot, not recorded |
+| LK fastboot | `fastboot reboot` | the boot slot: the menu | before the swap it led to 19.1 (2026-11-25); since then not recorded |
+| LK fastboot | `fastboot oem reboot-recovery` | the recovery slot: LineageOS 19.1 | not recorded since the swap |
+
+Also tried on 2026-12-24: 19.1 started from the recovery slot reports boot mode 0 and
+blanks its panel (patch 0004, see "The two slots").
 
 Recovery in the power menus needs Advanced restart (Settings, System, Buttons, Power menu;
 or `settings put --lineage secure advanced_reboot 1`).
 
-Under Ubuntu, `cappu-restart-to-menu.service` (package `cappu-tablet`) writes `recovery`
-to the exit parameter once `multi-user.target` is reached, as LineageOS 24 does at
-`sys.boot_completed`. Until 2026-12-24 `build-rootfs.sh` wrote
+Under Ubuntu, `cappu-restart-to-menu.service` (package `cappu-tablet`) writes `menu` to
+the exit parameter once `multi-user.target` is reached, and `cappu-boot reboot` writes it
+too (both wrote `recovery`, the old name of the same place, before `cappu-tablet` 0.4).
+Ubuntu's kernel package is `7.4.0-rc7-cappu-00134-gf3f84e86b395`; that it writes `menu` at
+boot on this kernel has not been tried yet. LineageOS 24's `init.cappu.rc` still writes
+`recovery` at `sys.boot_completed`, which with kernel 00134 means `menu`; changing it to
+`menu` waits for the next vendor image. Until 2026-12-24 `build-rootfs.sh` wrote
 `/etc/tmpfiles.d/cappu-reboot.conf` instead, which made every `systemctl reboot` carry the
 word `recovery` and so land in 19.1; it was removed from the script and the tablet (a copy
 is in `/var/backups/cappu-tuning/2026-12-24/`). `cappu-boot reboot` also removes a
@@ -416,7 +549,8 @@ leftover `/run/systemd/reboot-param`.
 
 ## How the conversion was done
 
-On 2026-12-20, after a rehearsal in QEMU, in this order:
+On 2026-12-20, after a rehearsal in QEMU, in the slot layout of the time (19.1 in the boot
+slot, the menu images in the recovery slot, see "The two slots"), in this order:
 
 1. A raw backup of 19.1's userdata, from 19.1 over adb (`backup-19.1.sh`).
 2. The new partition table, made on the host from the tablet's own table (`gpt-plan.py`).
@@ -566,8 +700,8 @@ The helper's commands for this work:
 | `cappu-helper minsize DEV MiB` | exit 0 when DEV is at least that large |
 | `cappu-helper run FILE` | runs the one command line in FILE with `sh -c`; toybox sh crashes on `sh FILE` |
 | `cappu-helper gptwrite DISK PRIMARY BACKUP [write]` | checks a new partition table and, with `write`, writes it |
-| `cappu-helper restartto WORD` | restarts with a word: `recovery` for LineageOS 19.1, `bootloader` for fastboot |
-| `@recv SIZE recovery\|/tmp/FILE` | a line on the serial channel: takes SIZE raw bytes (at most 768 MiB) and writes them to the recovery partition or a file under `/tmp`, then replies with the CRC-32 of what arrived and of what reads back |
+| `cappu-helper restartto WORD` | restarts with a word: `recovery` for LineageOS 19.1 (in whichever slot it is), `bootloader` for fastboot |
+| `@recv SIZE recovery\|/tmp/FILE` | a line on the serial channel: takes SIZE raw bytes (at most 768 MiB) and writes them to the recovery partition or a file under `/tmp`, then replies with the CRC-32 of what arrived and of what reads back; since the slot swap the recovery partition holds 19.1, and the boot slot is not a target |
 | `@watchdog SECONDS` | a line on the serial channel: sets the host-silence limit; 0 switches it off |
 
 `gptwrite` takes PRIMARY as the image of sectors 0 to 33 (protective MBR, header, 128
@@ -706,7 +840,22 @@ before it goes into a volume. It needs debugfs on the host.
 - Nothing for the volume group: no copy of its metadata and no copy of the volumes since
   the conversion.
 
-### Back to the old layout
+### Back to the slot layout before 2026-12-24
+
+Volume Down at power-on always reaches fastboot, whatever the slots hold. From there:
+
+    fastboot flash boot LINEAGE19-BOOT-SLOT.img
+    fastboot flash recovery OLD-MENU.img
+
+puts 19.1's boot image back into the boot slot and the old menu image into the recovery
+slot. The new layout goes back on with the commands in "Writing the two slots". A system
+running kernel 00134 or later finds the menu in either slot by itself. An older kernel,
+such as the one in `boot-lvm-rc7-perf5.img`, which starts its systems on that kernel,
+knows only the names `fastboot`, `recovery` and `normal` (from the code): `recovery`,
+which LineageOS 24's `init.cappu.rc` writes, still means the menu there, but the `menu`
+that `cappu-tablet` 0.4 writes is refused, and the exit stays at fastboot.
+
+### Back to the old partition layout
 
 This has never been tried. The only instruction in the scripts is the comment in
 `backup-19.1.sh`:
@@ -750,11 +899,26 @@ file, and do it again after every change to the volumes. This has not been done 
 
 - The dead-man timer starts with init and restarts the tablet into LK fastboot 120 s
   later unless a host session has created `/tmp/host-attached`. A key in the menu, a
-  kexec and the LineageOS 24, Linux and rescue paths stop it.
+  kexec, the charging screen and the LineageOS 24, Linux and rescue paths stop it.
+- Since the slot swap, not yet tried: Ubuntu on kernel 00134 writing `menu` at boot
+  (`cappu-restart-to-menu.service`), and deep sleep of 19.1 on battery from the recovery
+  slot (USB keeps it awake while plugged in).
+- 19.1 in the recovery slot needs a kernel with patch 0004; one without it never blanks
+  the screen or suspends there (see "The two slots").
+- LineageOS 24's `init.cappu.rc` still writes the old name `recovery` to
+  `cappu_spike.exit` (`android/device-xiaomi-cappu_ml/init.cappu.rc`); it means `menu`,
+  and changing it waits for the next vendor image.
+- `loader.conf`'s `default` can name only a boot entry on `cappu/boot`, so LineageOS 19.1
+  cannot be the menu's default.
+- 19.1's own charging mode is no longer reached: a start to charge loads the boot slot,
+  and the menu's charging screen takes it over.
+- `@recv` cannot write the boot slot, so a new menu image goes on from fastboot or from
+  Ubuntu (see "Writing the two slots").
 - The Linux entry is shown whenever the configuration has `lvm` and `linux` lines, whether
   or not the volume exists. Chosen without it, the activation fails and the helper falls
   back to the rescue shell (from the code; not tried).
-- The 19.1 entry ran only in QEMU, and Power off has not been chosen on the tablet; what a
+- The 19.1 entry is not recorded on the tablet, only in QEMU, and Power off has not been
+  chosen on the tablet; what a
   power-off does on this board is in [bring-up-log.md](bring-up-log.md), "From one system
   to the other, and three things found on the way (2026-11-26)".
 - The built-in Linux entry (the fallback when `cappu/boot` cannot be read) is not a full
@@ -774,7 +938,7 @@ file, and do it again after every change to the volumes. This has not been done 
   `backup-19.1.sh` and `multiboot-fill.sh` work in checksummed pieces with retries for
   this reason.
 - The kexec'd kernels get the loader's device tree: a change to the device tree needs a
-  new loader image in the recovery slot, not only a new kernel package.
+  new loader image in the boot slot, not only a new kernel package.
 - The loader's kernel is the full kernel (GPU, codecs and all), because the built-in
   entries still need it; a smaller one would start the menu sooner.
 - `volumes.map` lacks linux_root. The map and fill approach assumes volumes in one piece on
@@ -782,8 +946,8 @@ file, and do it again after every change to the volumes. This has not been done 
   Resizing volumes has not been tried.
 - The lvm setup under LineageOS 24 is put in place by hand (see "Managing volumes from
   LineageOS 24").
-- No LVM metadata backup exists (see "LVM metadata"), and the way back to the old layout
-  has never been tried.
+- No LVM metadata backup exists (see "LVM metadata"), and the way back to the old
+  partition layout has never been tried.
 - Whether the preloader takes more than 31 GPT entries is not known; only LK's limit was
   read from its code.
 - The image-file mode's boot images (`android-boot-local.conf`) no longer work, because

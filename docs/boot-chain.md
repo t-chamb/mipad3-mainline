@@ -2,7 +2,8 @@
 
 Gathered on 2026-12-23 to decide how the multi-boot menu should start each system: a menu
 in the bootloader (LK, MediaTek's counterpart of Qualcomm's ABL) or a Linux loader that
-starts each system's own kernel with kexec.
+starts each system's own kernel with kexec. It became the second: a kexec loader, which
+sits in the boot slot since 2026-12-24 ("Which slot LK starts" below).
 
 ## The chain
 
@@ -95,7 +96,68 @@ come after LK: a second stage that LK starts like any boot image.
 a bad write, but there is no way to make a patched LK boot. Unlocking the bootloader only
 lets LK start unsigned boot images.
 
-## A kexec loader in the recovery slot: the facts it depends on
+## Which slot LK starts
+
+LK chooses between fastboot, the boot slot and the recovery slot, and passes the boot mode
+it used in `/chosen/atag,boot` (the third little-endian word; the mode numbers are those of
+`mt_boot_common.h` in the 3.18 kernel). The two RTC flags are the ones the vendor kernel
+sets, and LK clears a flag when it acts on it.
+
+| what LK finds | where it goes | boot mode passed |
+|---|---|---|
+| RTC_PDN1 bit 13 (`rtc_mark_fast`, the vendor kernel's `reboot bootloader`) | fastboot | none, no kernel is started |
+| RTC_PDN1 bits 5:4 = 01 (`rtc_mark_recovery`, the vendor kernel's `reboot recovery`) | the recovery slot | 2 (`RECOVERY_BOOT`) |
+| a `boot-recovery` message (bootloader control block) in the `misc` partition | the recovery slot | 2 |
+| Volume Down held at power-on | fastboot | none |
+| Volume Up held at power-on | the recovery slot | 2 |
+| a charger plugged into a tablet that is off (also a power-off with the cable in) | the boot slot | 8 (`KERNEL_POWER_OFF_CHARGING_BOOT`, KPOC) |
+| none of these | the boot slot | 0 (`NORMAL_BOOT`) |
+
+Alarm starts (7) and the other modes that start a kernel load the boot slot as well; only
+mode 2 means the recovery slot. LK reads the `misc` message before the keys. A cold
+power-on without a key therefore always loads the boot slot.
+
+Where the images are since 2026-12-24:
+
+| slot | partition | image |
+|---|---|---|
+| boot | GPT entry 7, `boot` (`mmcblk0p7`) | the boot menu: the mainline kernel (7.4.0-rc7-00134-gf3f84e86b395) with the helper's kexec loader, `spike/boot-loader2.img` |
+| recovery | GPT entry 8, `recovery` (`mmcblk0p8`) | LineageOS 19.1's boot image, 3.18 kernel with patch 0004 ([../lineageos-19.1/README.md](../lineageos-19.1/README.md)) |
+
+From 2026-12-20 to 2026-12-24 it was the other way round: 19.1 in the boot slot and the
+menu in the recovery slot. A power-on then went to 19.1 unless Volume Up was held, and a
+restart reached the menu only because the systems set the RTC's recovery flag. A permanent
+`boot-recovery` message in `misc` would have made LK load the recovery slot at every
+start, but LK reads it before the keys, so Volume Down would no longer have reached
+fastboot, and 19.1 would have needed another way in. The slots were swapped instead:
+
+- power-on without a key: the menu, which starts its default entry (LineageOS 24) after
+  5 s; Volume Up: LineageOS 19.1; Volume Down: fastboot;
+- a plain restart from any system: the menu;
+- `reboot recovery` (the power menu's "restart to recovery"): LineageOS 19.1 from every
+  system. 19.1's own kernel sets the RTC's recovery flag, which now means 19.1 itself; the
+  mainline kernel's `cappu-spike` maps the word to `lineage19`. The menu's "LineageOS 19.1"
+  entry restarts the same way;
+- `reboot bootloader`: fastboot;
+- charging while off (KPOC loads the boot slot): the menu shows a charging screen
+  ([multiboot.md](multiboot.md)). 19.1's own charging mode, which a power-off with the
+  cable in used to start from the boot slot, is no longer reached.
+
+LK passes `RECOVERY_BOOT` to the 19.1 kernel it now loads from the recovery slot, and that
+kernel then behaved as a recovery (no screen blanking, no suspend); patch 0004 takes the
+mode as a normal boot. The mainline kernel needs no layout setting: `cappu-spike` reads the
+mode LK started the menu in from `atag,boot` (mode 2 means the menu is in the recovery
+slot, anything else the boot slot) and sets the RTC flags to match. kexec passes LK's
+`/chosen` on, so a system the menu started sees the same mode. It logs, for example,
+"cappu-spike: LK started the menu in boot mode 0: the menu is in the boot slot". The same
+kernel works with either layout.
+
+Volume Down at power-on always reaches fastboot. From there,
+`fastboot flash boot spike/boot-loader2.img` and `fastboot flash recovery IMAGE` (19.1's
+recovery-slot image) put this layout on the tablet; flashing 19.1's old boot image to
+`boot` and the old menu image to `recovery` brings back the earlier one.
+
+## A kexec loader as the second stage: the facts it depends on
 
 | requirement | state |
 |---|---|

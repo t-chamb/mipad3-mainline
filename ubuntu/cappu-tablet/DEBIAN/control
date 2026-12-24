@@ -8,7 +8,7 @@ Priority: optional
 Installed-Size: @SIZE@
 Description: Mi Pad 3 (cappu) boot entries and tablet services
  What Ubuntu on the Xiaomi Mi Pad 3 needs to be started from the boot menu in
- the recovery slot with its own kernel: kernel-install writes Boot Loader
+ the boot slot with its own kernel: kernel-install writes Boot Loader
  Specification entries onto the volume cappu/boot (mounted at /boot), and
  cappu-tablet.service runs the charger guard, the USB gadget and the serial
  command server that the boot helper ran before. cappu-boot sets the menu's

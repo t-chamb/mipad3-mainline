@@ -29,8 +29,8 @@ record of the method; to run them elsewhere, change the paths in this table firs
 |---|---|
 | system | Ubuntu 26.04.1 LTS, arm64, from Ubuntu's `ubuntu-base-26.04.1-base-arm64.tar.gz`; systemd 259 |
 | where | the logical volume `linux_root` (10 GiB) in the volume group `cappu` on GPT entry 27; ext4 with the label `linux_root` |
-| started by | the boot menu in the recovery slot, which since 2026-12-24 starts Ubuntu's own boot entry with kexec ("Its own kernel" below); the built-in "Linux" entry remains as the fallback |
-| kernel | since 2026-12-24 Ubuntu's own package, `linux-image-7.4.0-rc7-cappu-00133-g41dc832ed4ea` (`cappu-rc7-perf2` with `cappu-target.config`, 645 modules), with an initramfs-tools initrd; before that the boot image's, everything built in, no modules; then `cappu-rc7-next` as `7.4.0-rc7-00132-gcbb0ece566e0`: its five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed"), and the top two (2026-12-23) give the video decoder's visible rectangle to GStreamer and fix a use-after-free in the GPU driver's job submission |
+| started by | the boot menu, which since 2026-12-24 is in the boot slot (the recovery slot before; [multiboot.md](multiboot.md), "The two slots") and starts Ubuntu's own boot entry with kexec ("Its own kernel" below); the built-in "Linux" entry remains as the fallback |
+| kernel | since 2026-12-24 Ubuntu's own package, now `linux-image-7.4.0-rc7-cappu-00134-gf3f84e86b395` (`cappu-rc7-perf2` with `cappu-target.config`; the first package, `00133-g41dc832ed4ea`, had 645 modules), with an initramfs-tools initrd; before that the boot image's, everything built in, no modules; then `cappu-rc7-next` as `7.4.0-rc7-00132-gcbb0ece566e0`: its five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed"), and the top two (2026-12-23) give the video decoder's visible rectangle to GStreamer and fix a use-after-free in the GPU driver's job submission |
 | login | GDM, which logs the user in to the Ubuntu desktop without asking (Phosh until 2026-12-23) |
 | sessions | Ubuntu (GNOME Shell, from `ubuntu-desktop-minimal`; the default, with GNOME's touch keyboard and automatic rotation), Phosh, Lomiri |
 | keys | power; the touch keys as under Android in GNOME: left = overview, Home = application grid, Back = Escape (GSettings default + XKB option `cappu:back_as_escape`); volume keys reach GNOME but have no sound device |
@@ -80,7 +80,7 @@ entries and kexec". On Ubuntu's side it is ordinary Debian packaging:
   debug information). Installing `linux-image-*.deb` runs initramfs-tools, which needs
   `initramfs-tools` and `lvm2`.
 - The package `cappu-tablet` (`ubuntu/cappu-tablet/`, built by
-  `ubuntu/build-cappu-tablet.sh`, version 0.3 on the tablet) sets systemd's
+  `ubuntu/build-cappu-tablet.sh`, version 0.4 on the tablet) sets systemd's
   `kernel-install` to the BLS layout on `/boot` with the entry token `ubuntu` and the
   command line in `/etc/kernel/cmdline`, and its hooks in `/etc/kernel/postinst.d`,
   `postrm.d` and `/usr/share/initramfs/post-update.d` add or remove the entry after each
@@ -92,7 +92,11 @@ entries and kexec". On Ubuntu's side it is ordinary Debian packaging:
   under the old handover. It does not start when those children are already there (the
   fallback "Linux" entry). systemd feeds the hardware watchdog (`RuntimeWatchdogSec=30s`).
 - `cappu-boot list | default GLOB | timeout N | next ENTRY | reboot [ENTRY]` edits
-  `/boot/loader/loader.conf` and `/boot/loader/oneshot`.
+  `/boot/loader/loader.conf` and `/boot/loader/oneshot`. `reboot` also writes `menu` to
+  `cappu_spike.exit` and removes systemd's restart word, so the restart lands in the menu
+  whichever slot it is in.
+- `cappu-restart-to-menu.service` writes `menu` to `cappu_spike.exit` once
+  `multi-user.target` is reached (see "Moving to the other systems").
 
 Tried on 2026-12-24: from the menu and by a kexec straight from a running Ubuntu, 11 s
 from kernel to "running", no failed units, GDM up, Wi-Fi, Bluetooth, the GPU and the USB
@@ -242,16 +246,24 @@ volume's place in the partition. It needs the volume in the map, and
 
 ## Starting it and reaching it
 
-The recovery slot must hold a multi-boot image whose configuration has the lines
-`lvm lvm cappu` and `linux linux_root`; the menu offers "Linux" only then. The three
-configurations in `tools/` (`android-boot-lvm.conf`, `android-boot-lvm-linux.conf`,
-`android-boot-rescue.conf`) all have them and differ in the menu's default. In the menu
-the volume keys move and the power key starts. An image made from
-`android-boot-lvm-linux.conf` (`menu 5 linux`) starts Linux by itself after 5 s; the
-Ubuntu boots recorded so far all came from such an image, so picking "Linux" with the
-volume keys has not been tried by a person. Making and flashing the images:
-[building.md](building.md). From LineageOS 19.1, "restart to recovery" (`adb reboot
-recovery`) brings the menu up.
+A power-on without a key, or a plain restart from LineageOS 19.1 or LineageOS 24, brings
+up the boot menu, which since 2026-12-24 is in the boot slot (until then "restart to
+recovery" from 19.1 brought it up). The tablet's image
+(`tools/android-boot-lvm-loader.conf`) lists Ubuntu's own entry from the volume
+`cappu/boot`; `cappu-boot default` or `cappu-boot next` makes it the one that starts by
+itself.
+
+For the built-in "Linux" entry the boot slot must hold a multi-boot image whose
+configuration has the lines `lvm lvm cappu` and `linux linux_root`; the menu offers
+"Linux" only then. The three configurations in `tools/` (`android-boot-lvm.conf`,
+`android-boot-lvm-linux.conf`, `android-boot-rescue.conf`) all have them and differ in
+the menu's default. In the menu the volume keys move and the power key starts. An image
+made from `android-boot-lvm-linux.conf` (`menu 5 linux`) starts Linux by itself after
+5 s; the boots of the built-in entry recorded so far all came from such an image, and
+those of Ubuntu's own entry from a one-shot choice or a kexec from a running Ubuntu, so
+picking an entry with the volume keys has not been tried by a person. Making and
+flashing the images:
+[building.md](building.md).
 
 On the host, `tools/link-up.sh` brings up its end of the USB link: it finds the
 interface by the host-side MAC address 02:77:00:00:00:01, takes it away from
@@ -614,15 +626,25 @@ and no wake by the power key or the cover.
 
 ## Moving to the other systems
 
-Since 2026-12-24 `cappu-restart-to-menu.service` writes `recovery` to the kernel's exit
+Since 2026-12-24 `cappu-restart-to-menu.service` writes `menu` to the kernel's exit
 setting (`cappu_spike.exit`) once `multi-user.target` is reached, so a plain
-`systemctl reboot`, a panic and a watchdog reset all end in the boot menu, which starts
-its default (LineageOS 24 on the tablet). `cappu-boot reboot ubuntu-*` comes back to
-Ubuntu; `cappu-boot next ENTRY` picks the entry for the next start only. Tried on
-2026-12-24: a plain restart reached LineageOS 24 through the menu. Before that the image
-wrote `recovery` to `/run/systemd/reboot-param` at every boot, which sent each restart
-to LineageOS 19.1 (the word `recovery` in a restart means the boot slot on this tablet);
-the file is gone from `build-rootfs.sh` and from the tablet. All the ways between the
+`systemctl reboot`, a panic and a watchdog reset all end in the boot menu, whichever slot
+it is in, and the menu starts its default (LineageOS 24 on the tablet).
+`cappu-boot reboot` writes `menu` too and removes `/run/systemd/reboot-param`;
+`cappu-boot reboot ubuntu-*` comes back to Ubuntu, and `cappu-boot next ENTRY` picks the
+entry for the next start only. Two restart words override the setting for one restart:
+`recovery` (`systemctl reboot recovery`) goes to LineageOS 19.1, in the recovery slot
+since 2026-12-24, and `bootloader` to LK's fastboot. Before a system writes `menu` the
+kernel's default exit is fastboot.
+
+The name `menu` came with kernel 134 (`cappu-rc7-perf2`, f3f84e86b395). Version 0.3 of
+`cappu-tablet` wrote `recovery`, then the name of the menu's slot; kernel 134 still takes
+that name as `menu`. Tried on 2026-12-24, before the slot swap, on kernel 133 with
+version 0.3: a plain restart reached LineageOS 24 through the menu. Not tried yet: Ubuntu
+on kernel 134 with version 0.4 writing `menu` at start. Before all this the
+image wrote `recovery` to `/run/systemd/reboot-param` at every boot, which sent each
+restart to LineageOS 19.1 (the restart word `recovery` means 19.1 on this tablet); the
+file is gone from `build-rootfs.sh` and from the tablet. All the ways between the
 systems: [multiboot.md](multiboot.md).
 
 ## Not done and known issues

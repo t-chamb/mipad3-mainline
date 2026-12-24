@@ -1,6 +1,6 @@
 # Bring-up log
 
-Findings in the order they were made, from 2026-11-21 to 2026-12-22; where a later section
+Findings in the order they were made, from 2026-11-21 to 2026-12-24; where a later section
 says otherwise, the later one is right. The current how-tos are in [building.md](building.md),
 [multiboot.md](multiboot.md), [lineageos-24.md](lineageos-24.md) and [ubuntu.md](ubuntu.md).
 Until 2026-12-21 this log was part of the README, and kernel commits and other files cite its
@@ -2437,6 +2437,94 @@ was below the screen. Its clamp to the keyboard's minimum height measured that m
 while its own earlier height was still set, and so read that height back. A rebuild of
 Ubuntu's gnome-shell with the size unset before measuring (`50.1-0ubuntu1.5+cappu1`,
 [../ubuntu/gnome-shell/](../ubuntu/gnome-shell/)) fits all four rows.
+
+## The menu in the boot slot, 19.1 in the recovery slot (2026-12-24)
+
+**The problem.** Since the conversion of 2026-12-20 the boot slot held LineageOS 19.1 and
+the recovery slot the boot menu. LK picks the slot, and LK cannot be changed (secure boot
+is fused on, [boot-chain.md](boot-chain.md)). A cold power-on always loads the boot slot;
+LK loads the recovery slot only for the RTC's recovery flag (RTC_PDN1 bits 5:4 = 01), a
+`boot-recovery` message in `misc`, or Volume Up held at power-on. So a power-on went to
+19.1 unless Volume Up was held, and restarts reached the menu only because the systems set
+the RTC flag. A permanent `boot-recovery` message in `misc` was considered and dropped:
+LK reads it before the keys, so Volume Down would no longer reach fastboot, and 19.1 would
+have been unreachable without more tricks.
+
+**The swap.** The boot slot now holds the menu image (`spike/boot-loader2.img`, kernel
+7.4.0-rc7-00134-gf3f84e86b395, built by `tools/mkandroid-bootimg.sh` with
+`CONF=android-boot-lvm-loader.conf IMG=boot-loader2.img`), and the recovery slot 19.1's boot
+image, made by `lineageos-19.1/mkboot19.sh` from the old boot-slot image as donor and then
+`tools/los-boot-ramoops.py`: same ramdisk, device tree and command line, only the kernel
+new. `mkboot19.sh` had to learn one thing for that donor: its OS version word is 0, which
+unpacks as 0.0.0 and "2000-00", and mkbootimg does not take that patch level back, so the
+script now leaves both options out for such a donor. Both slots were written from Ubuntu
+with `dd` (`conv=fsync`) after checking `PARTNAME` in each partition's `uevent`, then
+compared with the images by `cmp`.
+
+Three things had to change with it:
+
+- **19.1 started from the recovery slot gets `RECOVERY_BOOT` from LK** and its 3.18 kernel
+  acts as a recovery: `mtkfb_blank()` returns without blanking, so the screen never goes
+  off and the tablet never suspends, mtkfb treats the panel as in factory mode, and the
+  fuel gauge takes its start value from the RTC. The kernel patch 0004 ("cappu: the
+  recovery partition holds Android: boot it as a normal boot", branch
+  `cappu-19.1-ffs-aio`) takes that mode as `NORMAL_BOOT` in `mt_boot_common.c`
+  ([../lineageos-19.1/README.md](../lineageos-19.1/README.md)).
+- **The mainline kernel's exits** (`cappu-spike`, commit f3f84e86b395 "soc: mediatek:
+  cappu-spike: exits name the menu and LineageOS 19.1", branch `cappu-rc7-perf2`) now
+  name places instead of slots: `cappu_spike.exit` takes `menu`, `lineage19` or
+  `fastboot`. The default stays `fastboot` until a system writes `menu` once it is up,
+  so a failure before that still ends in fastboot and cannot loop. The old names mean
+  what they meant before (`normal` is `lineage19`, `recovery` is `menu`), and
+  `cappu_spike.fastboot` is the same switch as a boolean (off is `lineage19`). Which
+  slot the menu is in comes from LK's boot mode in `atag,boot`: 2 means the recovery
+  slot, anything else the boot slot. kexec passes LK's `/chosen` on, so a system the menu
+  started sees the mode LK used for the menu. The kernel logs "cappu-spike: LK started
+  the menu in boot mode 0: the menu is in the boot slot" and sets the RTC flags to match;
+  the restart word `recovery` is `lineage19`. One kernel works with either layout.
+- **Charging while off.** LK's charging mode (KPOC, boot mode 8) loads the boot slot, so
+  the menu now handles it: the helper reads the mode from `atag,boot` and shows
+  "Mi Pad 3 / Charging: N % / Power key: boot menu" on the console. The screen goes dark
+  after 30 s, any key lights it again, and Power (or Enter) while it is lit goes on to the
+  menu. Unplugging the charger (the charger's `pg_stat` 0 twice, read every second) syncs
+  and powers off. Charging is set up as on every start of the menu; the 120 s dead-man
+  restart and the host-silence watchdog are stopped while it waits (`charging_wait()`,
+  `lk_boot_mode()` and `screen_blank()` in `tools/cappu-helper.c`). Before the swap a
+  power-off with the cable in started 19.1's own charging mode; that is no longer reached.
+
+Ubuntu's `cappu-tablet` 0.4 writes `menu` (`cappu-boot reboot`,
+`cappu-restart-to-menu.service`), and Ubuntu and the LineageOS 24 entry both run kernel
+7.4.0-rc7-cappu-00134-gf3f84e86b395. LineageOS 24's `init.cappu.rc` still writes
+`recovery`, which with this kernel means `menu` (read back on the tablet: `exit` says
+`menu`); it changes with the next vendor image.
+
+| key or command | lands in |
+|---|---|
+| power-on, no key | the menu, LineageOS 24 after 5 s |
+| power-on, Volume Up | LineageOS 19.1 |
+| power-on, Volume Down | fastboot |
+| plain restart from 19.1, LineageOS 24 or Ubuntu | the menu |
+| `reboot recovery`, the power menu's restart to recovery, from any system | LineageOS 19.1 |
+| `reboot bootloader` | fastboot |
+| the menu's "LineageOS 19.1" entry | LineageOS 19.1 (a restart with the word `recovery`) |
+| power-off with the cable in | the menu's charging screen |
+
+Tried on the tablet, all passed:
+
+1. a restart into 19.1 in the recovery slot: `/sys/class/BOOT/BOOT/boot/boot_mode` reads 0,
+   and turning the screen off runs `early_suspend` and `lcm_suspend`, so the panel blanks;
+2. a plain restart from 19.1: the menu, then LineageOS 24, with the log line above and
+   `exit` reading `menu`;
+3. a power-off from LineageOS 24 with the cable in: the charging screen; a key lit it, and
+   Power opened the menu;
+4. a cold power-on without a key: the menu, then LineageOS 24;
+5. Volume Up at power-on: 19.1.
+
+Not tried yet: Ubuntu on kernel 134 writing `menu` at start
+(`cappu-restart-to-menu.service`), and deep sleep of 19.1 on battery in the recovery slot
+(with the cable in, USB keeps it awake). The way back is through fastboot, which Volume
+Down at power-on always reaches: 19.1's old boot image to `boot` and the old menu image to
+`recovery`.
 
 ## Two lessons from 2026-11-22
 

@@ -55,11 +55,10 @@ reboot)
 		echo "$2" > $L/oneshot
 		sync -f $L/oneshot
 	fi
-	# the recovery slot, where the menu is (cappu_spike.exit; LK's own default is the
-	# boot slot, LineageOS 19.1)
+	# the boot menu, in whichever slot it is (cappu_spike.exit)
 	[ -w /sys/module/cappu_spike/parameters/exit ] &&
-		echo recovery > /sys/module/cappu_spike/parameters/exit
-	# and no restart word: "recovery" as the word would mean the boot slot
+		echo menu > /sys/module/cappu_spike/parameters/exit
+	# and no restart word: "recovery" as the word means LineageOS 19.1
 	rm -f /run/systemd/reboot-param
 	exec systemctl reboot ;;
 *)
