@@ -21,6 +21,9 @@ The scripts carry the paths of the machine they were written on; the table at th
 | `ubuntu-write-vendor.sh` | the same for `los24_vendor` alone (calls `ubuntu-write-volume.sh`) |
 | `ubuntu-write-recovery.sh` | writes a boot image into the recovery slot from Ubuntu and reads it back |
 | `files/61-sensor-local.hwdb` | the accelerometer's mount matrix for iio-sensor-proxy (auto-rotation) |
+| `gnome-shell/README.md` | Ubuntu's gnome-shell rebuilt with two patches to the on-screen keyboard (it did not fit on the screen) |
+| `gnome-shell/build-gnome-shell.sh` | builds that package in an arm64 chroot (host, as root) |
+| `gnome-shell/patches/` | the two patches |
 | `gst-plugins-good/README.md` | Ubuntu's gst-plugins-good rebuilt with three patches for the V4L2 encoders: why, how and how to install it |
 | `gst-plugins-good/build-gst-good.sh` | builds that package in an arm64 chroot (host, as root) |
 | `gst-plugins-good/patches/` | the three patches, `0001` to `0003` |

@@ -2405,6 +2405,39 @@ rounds, against the images installed in the morning, with 0024, and with 0025 an
 kernel fix: Settings list 62.5, 62.5 and 62.3, app drawer 51.7, 52.2 and 50.6, notification
 shade 40.8, 43.1 and 45.4, recents 36.6, 36.9 and 35.8; the same within the noise.
 
+**The copies that locked up the GPU.** `copy_image` failed in every form, 2D to 2D as well,
+so the next step was a small Vulkan program outside dEQP: copy an image into a buffer and
+back, and map each wrong pixel to the source pixel it came from. Uploads were right; reading
+back into a buffer went wrong only when both the row length and the height were odd (3x3:
+7 of 9 pixels wrong, 65x63: 3304 of 4095 and two GPU recoveries). The transfer code doubles
+an odd row pitch and splits the rows into two clip rectangles that cannot be merged, so such
+a copy writes through two render targets in one pass. A dump of the transfer state per pass
+showed the second render target's PBE words two words after the first one's, while the code
+that packs them writes three and the firmware reads three per render target: the second
+target's address word landed in the first target's byte mask, and the second target was read
+from the wrong place, a bogus address and a page fault for the larger copies. With the
+words three apart (0026) the 3x3 case still lost its middle row once each pass was limited
+to one clip rectangle: the DRM winsys submitted only the first pass of a transfer with
+several, the check for one being an assert that release builds drop (0027). Both bugs are in
+Mesa 26.3.3 and in main, and both fixes are on `t-chamb/mesa` `cappu-26.3.3` (53ed71b).
+
+With them `copy_image` passes all 4133 cases (280 before) with no GPU recovery (21863), and
+nothing passes less elsewhere: GLES3 has 403 more passes (shader derivatives, texture
+specification, framebuffer blits; recoveries in the run from 67 to 1), GLES2 48 (texture
+specification and formats, NPOT renderbuffers, read-back), VK 4, and the image and buffer
+copies of dEQP-VK's `copy_and_blit.core` all pass (431 supported of 2564). Details per test:
+[../android/mesa-26.3-cappu/NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt). Installed the
+same evening: mesa-cappu `26.3.3+cappu27.g53ed71b-1` under Ubuntu and a vendor volume with
+the same commits under LineageOS 24 ("OpenGL ES 3.1 Mesa 26.3.3 (git-53ed71bfe1)"), with
+`boot-lvm-rc7-perf5.img` still in the recovery slot.
+
+**GNOME's on-screen keyboard** did not fit: at 576x768 logical pixels GNOME Shell sized it
+to a quarter of the height, 192 pixels, while it needs about 226, and the bottom row of keys
+was below the screen. Its clamp to the keyboard's minimum height measured that minimum
+while its own earlier height was still set, and so read that height back. A rebuild of
+Ubuntu's gnome-shell with the size unset before measuring (`50.1-0ubuntu1.5+cappu1`,
+[../ubuntu/gnome-shell/](../ubuntu/gnome-shell/)) fits all four rows.
+
 ## Two lessons from 2026-11-22
 
 ### A shell that cannot be killed (lesson of 2026-11-22)

@@ -35,9 +35,9 @@ It is a bring-up build, and these settings are deliberate:
   the tree.
 
 Rendering is on the GPU by default: OpenGL ES through zink on Mesa's PowerVR Vulkan driver.
-Mesa is `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (Mesa 26.3.3 plus 25 commits, head
-41634a2). The vendor volume on the tablet has carried libraries built from that head since
-2026-12-23, and the system reports "OpenGL ES 3.1 Mesa 26.3.3 (git-41634a2624)".
+Mesa is `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (Mesa 26.3.3 plus 27 commits, head
+53ed71b). The vendor volume on the tablet has carried libraries built from that head since
+2026-12-23, and the system reports "OpenGL ES 3.1 Mesa 26.3.3 (git-53ed71bfe1)".
 `persist.vendor.cappu.gfx=sw` and a restart switch to ANGLE on SwiftShader, at about half
 the speed ("Properties and switches" below).
 

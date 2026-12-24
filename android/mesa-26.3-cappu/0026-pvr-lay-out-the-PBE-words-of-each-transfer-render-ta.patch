@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Wed, 23 Dec 2026 19:19:40 -0600
+Subject: [PATCH 26/27] pvr: lay out the PBE words of each transfer render
+ target as the firmware reads them
+
+A transfer pass with more than one clip rectangle writes through one
+render target per rectangle, and each render target has three PBE
+register words. pvr_arch_pbe_pack_state() writes all three, the winsys
+array holds three per render target (ROGUE_NUM_PBESTATE_REG_WORDS) and
+the firmware reads three per render target
+(ROGUE_PBE_WORDS_REQUIRED_FOR_TQS). pvr_pbe_setup() placed them two
+apart (ROGUE_NUM_PBESTATE_REG_WORDS_FOR_TRANSFER, "the last word is not
+used"), so the second render target's first word overwrote the first
+one's third word, and every render target after the first was read from
+the wrong place.
+
+The first render target then wrote with the second one's address word as
+its third word, a byte mask that left bytes of its pixels unwritten; the
+second wrote nothing, or to a bogus address, and larger copies faulted
+the GPU. It shows wherever a copy's destination has an odd row pitch and
+the copy an odd height: the doubled pitch then takes two clip rectangles
+that cannot be merged. Reading a 65x63 image into a tightly packed
+buffer gave 3304 wrong pixels of 4095 and two GPU recoveries, a 3x3
+image 7 wrong pixels of 9.
+
+Place the words of render target i at i * ROGUE_NUM_PBESTATE_REG_WORDS,
+check the whole block against the array, and drop the transfer-only
+define.
+
+Signed-off-by: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+---
+ src/imagination/include/hwdef/rogue_hw_defs.h  | 5 -----
+ src/imagination/vulkan/pvr_arch_job_transfer.c | 4 ++--
+ 2 files changed, 2 insertions(+), 7 deletions(-)
+
+diff --git a/src/imagination/include/hwdef/rogue_hw_defs.h b/src/imagination/include/hwdef/rogue_hw_defs.h
+index 21f6c0ad61d..041f2279dfb 100644
+--- a/src/imagination/include/hwdef/rogue_hw_defs.h
++++ b/src/imagination/include/hwdef/rogue_hw_defs.h
+@@ -95,11 +95,6 @@
+ /* Number of PBESTATE_REG_WORD values that need setting up. */
+ #define ROGUE_NUM_PBESTATE_REG_WORDS 3U
+ 
+-/* Number of PBESTATE_REG_WORD used in transfer.
+- * The last word is not used.
+- */
+-#define ROGUE_NUM_PBESTATE_REG_WORDS_FOR_TRANSFER 2U
+-
+ /* Number of PBESTATE_STATE_WORD values that need setting up. */
+ #define ROGUE_NUM_PBESTATE_STATE_WORDS 2U
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_job_transfer.c b/src/imagination/vulkan/pvr_arch_job_transfer.c
+index 0e8fc413789..0ad8d28bdde 100644
+--- a/src/imagination/vulkan/pvr_arch_job_transfer.c
++++ b/src/imagination/vulkan/pvr_arch_job_transfer.c
+@@ -1159,14 +1159,14 @@ static VkResult pvr_pbe_setup(const struct pvr_transfer_cmd *transfer_cmd,
+       uint32_t *pbe_words;
+ 
+       /* Ensure the access into the pbe_wordx_mrty is made within its bounds. */
+-      assert(i * ROGUE_NUM_PBESTATE_REG_WORDS_FOR_TRANSFER <
++      assert((i + 1U) * ROGUE_NUM_PBESTATE_REG_WORDS <=
+              ARRAY_SIZE(state->regs.pbe_wordx_mrty));
+       /* Ensure the access into pbe_setup_words is made within its bounds. */
+       assert(i * ROGUE_NUM_PBESTATE_STATE_WORDS < ARRAY_SIZE(pbe_setup_words));
+ 
+       pbe_regs =
+          &state->regs
+-             .pbe_wordx_mrty[i * ROGUE_NUM_PBESTATE_REG_WORDS_FOR_TRANSFER];
++             .pbe_wordx_mrty[i * ROGUE_NUM_PBESTATE_REG_WORDS];
+       pbe_words = &pbe_setup_words[i * ROGUE_NUM_PBESTATE_STATE_WORDS];
+ 
+       if (PVR_HAS_ENHANCEMENT(dev_info, 42064))

@@ -1,18 +1,19 @@
 Mesa 26.3.3 for the Mi Pad 3: the patch series
 ==============================================
 
-Twenty-five commits on Mesa 26.3.3 (fdf425f), in the order they apply. 0001 is the Android
+Twenty-seven commits on Mesa 26.3.3 (fdf425f), in the order they apply. 0001 is the Android
 bring-up patch; the build recipe is ../mesa-26.3-BUILD-NOTES.txt. Each patch carries its
 own description. This file is about what they were for and what was measured on the
 tablet. The same commits are a branch of a Mesa fork: github.com/t-chamb/mesa, branch
 cappu-26.3.3. The series was first written on 26.3.1 (fec8830, branch cappu-26.3, which
 stays as it was published); the move to 26.3.3 is described at the end ("Mesa 26.3.3").
 
-0001 to 0023 are ours except 0019, Icenowy Zheng's (upstream in main); 0024 is Alex
-Novak's zink fix and 0025 Frank Bouwer's fix from Mesa main (8a95af82c82). The Ubuntu
-package is mesa-cappu 26.3.3+cappu25.g41634a2-1, and the prebuilt libraries of the
+0001 to 0023, 0026 and 0027 are ours except 0019, Icenowy Zheng's (upstream in main); 0024
+is Alex Novak's zink fix and 0025 Frank Bouwer's fix from Mesa main (8a95af82c82). The
+Ubuntu package is mesa-cappu 26.3.3+cappu27.g53ed71b-1, and the prebuilt libraries of the
 LineageOS 24 device tree are built from the same commits (their version string reads
-"Mesa 26.3.3 (git-41634a2624)"). 0008 to 0023 were written and measured on the tablet.
+"Mesa 26.3.3 (git-53ed71bfe1)"). 0008 to 0023, 0026 and 0027 were written and measured on
+the tablet.
 
 Video colours and speed in the GPU stack (2026-11-28): 0002 to 0006
 -------------------------------------------------------------------
@@ -539,8 +540,57 @@ Open:
     copies of shared registers that copy propagation could drop, blending in 32 bits
     where 16 would do, and the unpack and pack around it. GLES through zink also pays
     about 1.2 ms more per pass than the same pass in Vulkan (3.3 ms against 2.1 ms).
-  - glCopyImageSubData (dEQP-GLES31 copy_image) locks up the GPU, thousands of times in a
-    run, and after such a run drm/imagination does not finish tearing the context down.
-    0025 does not change it; neither is looked into further yet.
-  - 0017 to 0023 have not been sent upstream. 0019 is upstream already; 0020 and 0021
+  - After a run of thousands of GPU recoveries drm/imagination does not finish tearing the
+    context down. copy_image no longer causes such runs (0026, 0027); the teardown itself
+    is not looked into yet.
+  - 0017 to 0023, 0026 and 0027 have not been sent upstream (0026 and 0027 apply to main,
+    which has the same two bugs). 0019 is upstream already; 0020 and 0021
     would go to main as they are; 0022 and 0023 have to be checked against main.
+
+The copies that locked up the GPU (2026-12-23): 0026, 0027
+-----------------------------------------------------------
+
+Both bugs are in Mesa 26.3.3 and in main. They show in a copy whose destination has an odd
+row pitch and whose height is odd: the transfer code doubles such a pitch and splits the
+rows into two clip rectangles that cannot be merged, so the pass writes through two render
+targets, or the transfer takes two passes. A 3x3 image read back into a tightly packed
+buffer came back with 7 of its 9 pixels wrong, a 65x63 one with 3304 of 4095 wrong and two
+GPU recoveries. Uploads and even sizes were right, which is why it looked like a copy_image
+problem only.
+
+  0026  pvr_pbe_setup() put the PBE register words of each render target two words apart
+        (ROGUE_NUM_PBESTATE_REG_WORDS_FOR_TRANSFER, "the last word is not used"), while
+        pvr_arch_pbe_pack_state() writes three, the winsys array holds three per render
+        target and the firmware reads three (ROGUE_PBE_WORDS_REQUIRED_FOR_TQS, in the
+        kernel's firmware interface as well). The second render target's first word
+        overwrote the first one's third word, a byte mask, so bytes of the first target's
+        pixels stayed unwritten; the second was read from the wrong place, and with a
+        bogus address the fragment data master faulted (the lockups: a page fault, then
+        a recovery). The words now sit three apart and the transfer-only define is gone.
+  0027  The DRM winsys sent only the first command of a transfer that needs more than one
+        pass (the check that there is one is an assert, gone in release builds), so every
+        later pass was dropped without an error. It came out once 0026's bug was out of
+        the way by limiting a pass to one clip rectangle: a 3x3 read-back then kept its
+        middle row unwritten. Each command is now a job of its own in one submit; the
+        first takes the wait and the last the signal.
+
+Found with a small Vulkan program that copies an image to a buffer and back and maps each
+wrong pixel to the source pixel it came from (scratch work, not in this repository), then a
+dump of the transfer state per pass.
+
+Checks, per test, against 26.3.3+cappu25 (0001 to 0025) with the same kernel:
+  dEQP-GLES31 copy_image, 4133 cases: 4133 pass, against 280 pass and 3853 fail, and no
+  GPU recovery (21863 before);
+  dEQP-GLES3, 11192 cases: 10931 pass, 92 fail (10529 / 494 before): 403 from fail to
+  pass, most in shaders.derivate (131), texture.specification (115) and fbo.blit (109),
+  and fbo.invalidate.default.render_color from pass to fail once, which passed in three
+  runs of its own; GPU recoveries in the run 1 (67 before);
+  dEQP-GLES2, 17165 cases: 17036 pass, 16 fail (16988 / 64): 48 from fail to pass
+  (texture.specification, texture.format, fbo.render with NPOT renderbuffers, read_pixels),
+  none from pass to fail;
+  dEQP-GLES31 without copy_image, 8469 cases: the same counts, one test each way
+  (image_atomic_overwrite, which changes from run to run, and
+  stencil_texturing.render.depth24_stencil8_clear);
+  dEQP-VK, 3616 cases: 358 pass, 7 fail (354 / 11), 4 from fail to pass, none back;
+  dEQP-VK copy_and_blit.core, image-to-buffer, buffer-to-image, image-to-image and
+  buffer-to-buffer (2564 cases, 431 supported): all 431 pass, no recovery.

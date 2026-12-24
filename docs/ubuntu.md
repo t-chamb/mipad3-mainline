@@ -34,8 +34,9 @@ record of the method; to run them elsewhere, change the paths in this table firs
 | login | GDM, which logs the user in to the Ubuntu desktop without asking (Phosh until 2026-12-23) |
 | sessions | Ubuntu (GNOME Shell, from `ubuntu-desktop-minimal`; the default, with GNOME's touch keyboard and automatic rotation), Phosh, Lomiri |
 | keys | power; the touch keys as under Android in GNOME: left = overview, Home = application grid, Back = Escape (GSettings default + XKB option `cappu:back_as_escape`); volume keys reach GNOME but have no sound device |
-| GPU | mesa-cappu `26.3.3+cappu25.g41634a2-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
+| GPU | mesa-cappu `26.3.3+cappu27.g53ed71b-1`: zink on the PowerVR Vulkan driver, OpenGL ES 3.1 |
 | compositor | Phosh's phoc `0.54.0-1+cappu1`: Ubuntu's build with one patch, opaque surfaces drawn without blending |
+| shell | GNOME Shell `50.1-0ubuntu1.5+cappu1`: Ubuntu's build with two patches to the on-screen keyboard ("GNOME's on-screen keyboard" below) |
 | video | the decoders (H.264, VP8, VP9), the encoders and the MDP through GStreamer (gst-plugins-good `+cappu5`) |
 | sound | off on purpose |
 | network | the USB network link (`usb0`, 10.77.0.2); Wi-Fi has worked, but the image has no profile for it |
@@ -296,6 +297,19 @@ In Phosh, the on-screen keyboard running at the first boot was phosh-osk-stevia;
 squeekboard is installed as well. Phosh locks on suspend, and a locked session gives its
 clients no frames; without touch, `loginctl unlock-sessions` unlocks it.
 
+### GNOME's on-screen keyboard
+
+At the panel's scale (576x768 logical pixels) GNOME Shell 50 gave its keyboard a quarter of
+the screen height, 192 pixels, while the suggestion row and four rows of keys need about
+226, so the bottom row (space, emoji, language, hide) was below the screen.
+`Keyboard._relayout()` raises the height to the keyboard's minimum, but it reads that
+minimum while the height it set the time before is still fixed, so it reads back its own
+height and never raises it (GNOME Shell's main branch has the same code). The rebuilt
+package unsets the size before measuring; a second patch stops `maybeHandleEvent()` from
+throwing on the lock screen for touch events without a target. Source package, patches and
+build script: [../ubuntu/gnome-shell/](../ubuntu/gnome-shell/). Installed on 2026-12-23;
+with it all four rows fit, seen on the tablet.
+
 ## Tuning
 
 `ubuntu/files/tuning.list` names the files and masks that make up the tuning.
@@ -363,7 +377,7 @@ The boot time did not change beyond its spread between boots.
 
 The PowerVR GX6250 has no Gallium driver: OpenGL ES is zink on Mesa's PowerVR Vulkan
 driver. Ubuntu's own Mesa 26.2.4 gives OpenGL ES 2.0 that way. mesa-cappu is Mesa 26.3.3
-with the 25 commits of `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (head `41634a2`),
+with the 27 commits of `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (head `53ed71b`),
 the same source as the Android build's libraries. With it a GBM probe on `card1` reports
 "zink Vulkan 1.2 (PowerVR Rogue GX6250)" and OpenGL ES 3.1. What each commit is for and
 what it changed: [../android/mesa-26.3-cappu/NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt).
@@ -458,7 +472,8 @@ in with apt from `/var/tmp`.
 | `26.3.1+cappu21.g7321c1a-1` | 2026-12-22 | 0017 to 0021: submissions chained, load op shaders kept, 2D texture samples no longer done as 3D ones, smaller sample vectors; its own Vulkan manifest, in place of `mesa-vulkan-drivers` | Phosh from 30 to 60 fps with a full-screen client, phoc's GPU job from 18.3 to 10.8 ms; GNOME from 42-51 to 59-60 fps |
 | `26.3.1+cappu23.g475e851-1` | 2026-12-23 | 0022 and 0023: alpha-to-one only where the pipeline can turn it on, no dynamic color write enable in zink on this driver | a blended solid full-screen layer from 5.28 to 3.81 ms |
 | `26.3.3+cappu24.g5948020-1` | 2026-12-23 | the series on Mesa 26.3.3, 0006 without the plane offset 26.3.3 now sets, and Alex Novak's zink fix (0024) | the same results per test as cappu23 (render test, dEQP GLES2/3/3.1 and VK; [bring-up-log.md](bring-up-log.md), "Mesa 26.3.3 and hardware decoding in GStreamer") |
-| `26.3.3+cappu25.g41634a2-1` | 2026-12-23, installed now | Mesa main's 8a95af82c82 (2D views of 3D images created with the 2D array compatible flag), as 0025 | dEQP-GLES31 `copy_image` unchanged (3853 fail, 280 pass, the GPU still locks up); everything else the same per test as cappu24 |
+| `26.3.3+cappu25.g41634a2-1` | 2026-12-23 | Mesa main's 8a95af82c82 (2D views of 3D images created with the 2D array compatible flag), as 0025 | dEQP-GLES31 `copy_image` unchanged (3853 fail, 280 pass, the GPU still locks up); everything else the same per test as cappu24 |
+| `26.3.3+cappu27.g53ed71b-1` | 2026-12-23, installed now | 0026 and 0027: each transfer render target's PBE words where the firmware reads them, and every pass of a multi-pass transfer submitted | dEQP-GLES31 `copy_image` 4133 of 4133 pass and no GPU recovery (was 280 pass, 21863 recoveries); GLES3 403 and GLES2 48 more passes, VK 4; nothing passes less ([../android/mesa-26.3-cappu/NOTES.txt](../android/mesa-26.3-cappu/NOTES.txt), "The copies that locked up the GPU") |
 
 For cappu16 the 53 off-screen GLES outputs of the render test stayed identical, and each
 of 29632 dEQP-VK cases gave the same result as before (14258 pass, 37 fail, 15337 not
@@ -592,7 +607,7 @@ fastboot. That is read from the code and has not been tried.
   back to ALSA stay away from the card too.
 - The image has no Wi-Fi profile. Wi-Fi did work under Ubuntu on 2026-12-21 (an address
   from DHCP, the default route, apt over it), but how it was set up was not recorded.
-- Not tried by a person under Ubuntu: touch, the on-screen keyboards, the keys below the
+- Not tried by a person under Ubuntu: Phosh's on-screen keyboards, the keys below the
   panel, the volume keys, auto-rotation and Bluetooth pairing. libinput sees the touch
   panel and the keys. The rotation file is right by analysis and matches Neur-alx's
   port, but nobody has looked at the picture since (the tablet lay flat). On a running

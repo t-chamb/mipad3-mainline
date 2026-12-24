@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Wed, 23 Dec 2026 19:19:40 -0600
+Subject: [PATCH 27/27] pvr: submit every pass of a multi-pass transfer
+
+pvr_queue_transfer() prepares a transfer that needs more than one pass
+as one command per pass and hands them to the winsys in one submit, but
+the DRM winsys only ever sent the first command; the check that there
+was just one is an assert, gone in release builds. Every pass after the
+first was dropped without an error.
+
+A copy into a buffer with an odd row pitch and an odd height takes a
+second pass as soon as its clip rectangles do not fit in one pass; with
+the clip rectangles limited to one per pass, a 3x3 image read back into
+a tightly packed buffer kept its middle row unwritten.
+
+Send one job per command in a single DRM_IOCTL_PVR_SUBMIT_JOBS. They go
+to the same context, which runs its jobs in submission order, so the
+first job takes the wait and the last one the signal.
+
+Signed-off-by: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+---
+ .../winsys/powervr/pvr_drm_job_transfer.c     | 54 +++++++++++++------
+ 1 file changed, 39 insertions(+), 15 deletions(-)
+
+diff --git a/src/imagination/vulkan/winsys/powervr/pvr_drm_job_transfer.c b/src/imagination/vulkan/winsys/powervr/pvr_drm_job_transfer.c
+index 9ae0f64dade..10c3dca2075 100644
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm_job_transfer.c
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm_job_transfer.c
+@@ -131,29 +131,26 @@ VkResult pvr_drm_winsys_transfer_submit(
+    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
+    const struct pvr_drm_winsys_transfer_ctx *drm_ctx =
+       to_pvr_drm_winsys_transfer_ctx(ctx);
++   const uint32_t last = submit_info->cmd_count - 1U;
+ 
+-   struct drm_pvr_sync_op sync_ops[2];
+-
+-   struct drm_pvr_job job_args = {
+-      .type = DRM_PVR_JOB_TYPE_TRANSFER_FRAG,
+-      .cmd_stream = (__u64)&submit_info->cmds[0].fw_stream[0],
+-      .cmd_stream_len = submit_info->cmds[0].fw_stream_len,
+-      .flags = pvr_winsys_transfer_flags_to_drm(&submit_info->cmds[0].flags),
+-      .context_handle = drm_ctx->handle,
+-      .sync_ops = DRM_PVR_OBJ_ARRAY(0, sync_ops),
+-   };
++   struct drm_pvr_job job_args[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
++   struct drm_pvr_sync_op first_ops[2];
++   struct drm_pvr_sync_op last_ops[1];
++   uint32_t first_count = 0U;
++   uint32_t last_count = 0U;
+ 
+    struct drm_pvr_ioctl_submit_jobs_args args = {
+-      .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
++      .jobs = DRM_PVR_OBJ_ARRAY(submit_info->cmd_count, job_args),
+    };
+ 
+-   assert(submit_info->cmd_count == 1);
++   assert(submit_info->cmd_count > 0U &&
++          submit_info->cmd_count <= ARRAY_SIZE(job_args));
+ 
+    if (submit_info->wait) {
+       struct vk_sync *sync = submit_info->wait;
+ 
+       assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
+-      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
++      first_ops[first_count++] = (struct drm_pvr_sync_op){
+          .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
+          .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+@@ -162,13 +159,40 @@ VkResult pvr_drm_winsys_transfer_submit(
+    }
+ 
+    if (signal_sync) {
+-      assert(!(signal_sync->flags & VK_SYNC_IS_TIMELINE));
+-      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
++      const struct drm_pvr_sync_op signal_op = {
+          .handle = vk_sync_as_drm_syncobj(signal_sync)->syncobj,
+          .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+          .value = 0,
+       };
++
++      assert(!(signal_sync->flags & VK_SYNC_IS_TIMELINE));
++      if (last == 0U)
++         first_ops[first_count++] = signal_op;
++      else
++         last_ops[last_count++] = signal_op;
++   }
++
++   /* A transfer done in more than one pass has one command per pass. They all
++    * go to this context, which runs its jobs in the order they were submitted,
++    * so the first job waits and the last one signals.
++    */
++   for (uint32_t i = 0U; i <= last; i++) {
++      job_args[i] = (struct drm_pvr_job){
++         .type = DRM_PVR_JOB_TYPE_TRANSFER_FRAG,
++         .cmd_stream = (__u64)&submit_info->cmds[i].fw_stream[0],
++         .cmd_stream_len = submit_info->cmds[i].fw_stream_len,
++         .flags =
++            pvr_winsys_transfer_flags_to_drm(&submit_info->cmds[i].flags),
++         .context_handle = drm_ctx->handle,
++         .sync_ops = DRM_PVR_OBJ_ARRAY(0, first_ops),
++      };
++   }
++
++   job_args[0].sync_ops.count = first_count;
++   if (last > 0U) {
++      job_args[last].sync_ops =
++         (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(last_count, last_ops);
+    }
+ 
+    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */

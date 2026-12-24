@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Frank Bouwer <frank.bouwer@imgtec.com>
 Date: Wed, 9 Dec 2026 12:17:14 +0000
-Subject: [PATCH 25/25] pvr: Fix creating a 2D view on 3D image.
+Subject: [PATCH 25/27] pvr: Fix creating a 2D view on 3D image.
 
 Check for VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT when creating
 2D view of 3D image.

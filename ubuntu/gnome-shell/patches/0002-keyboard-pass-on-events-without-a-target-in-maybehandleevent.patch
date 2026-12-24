@@ -1,0 +1,27 @@
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Wed, 23 Dec 2026 19:30:00 -0600
+Subject: keyboard: Pass on events without a target in maybeHandleEvent()
+
+The unlock dialog hands every captured event to maybeHandleEvent(). For
+some touch events the stage has no event actor, and
+keyboardBox.contains(null) threw "Argument descendant may not be null"
+(20 times while a password was typed with the on-screen keyboard). Let
+such events go on as if the keyboard did not want them.
+
+GNOME Shell's main branch no longer has maybeHandleEvent() (the keyboard
+moved to the input panel group), so this is for 50 only.
+
+Forwarded: not-needed
+Last-Update: 2026-12-23
+---
+--- a/js/ui/keyboard.js
++++ b/js/ui/keyboard.js
+@@ -1155,6 +1155,8 @@
+             return false;
+ 
+         const actor = global.stage.get_event_actor(event);
++        if (!actor)
++            return false;
+ 
+         if (Main.layoutManager.keyboardBox.contains(actor) ||
+             !!actor._extendedKeys || !!actor.extendedKey) {

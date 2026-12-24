@@ -6,7 +6,7 @@ LineageOS 24 (Android 17) or Ubuntu 26.04 from LVM volumes on the eMMC, chosen i
 menu; LineageOS 19.1 stays on the boot slot with its 3.18 kernel. The tablet runs branch
 `cappu-rc7-next` of `github.com/t-chamb/linux` (`7.4.0-rc7-00132-gcbb0ece566e0`); the
 other branches are in [docs/building.md](docs/building.md#branches). Both systems use
-Mesa from `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (Mesa 26.3.3 plus 25 commits).
+Mesa from `github.com/t-chamb/mesa`, branch `cappu-26.3.3` (Mesa 26.3.3 plus 27 commits).
 
 See also `github.com/Neur-alx/nura-xiaomi-cappu`, Nura Linux (with postmarketOS
 packaging) for the same tablet on v7.4-rc7. It had deep sleep through the SPM (Ryan
@@ -23,7 +23,7 @@ on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
 | Storage | eMMC, HS400. LineageOS 19.1's data partition is 12 GiB; GPT entry 27 is now a 43039 MiB LVM physical volume, volume group `cappu`, holding the volumes of LineageOS 24 and Ubuntu |
 | Console | LK's framebuffer until the display driver binds; USB serial gadget; pstore |
 | Display | mediatek-drm, dual-link DSI, 1536x2048 at 59.97 Hz, panel power (reset, bias at 5.6 V) and backlight; survives blanking and Android's display sleep |
-| GPU | PowerVR GX6250 with drm/imagination and Mesa's Vulkan driver: Mesa 26.3.3 plus the 25 commits of `t-chamb/mesa` `cappu-26.3.3`. OpenGL ES 3.1 through zink; LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.3 (git-41634a2624)". Under Ubuntu (package `mesa-cappu`) Phosh and GNOME with a full-screen client draw at every refresh, 60 fps; under LineageOS 24 lists scroll at 60 fps, while the app drawer runs at about 52 fps, the notification shade at 41 to 43 and recents at 37, held back by the GPU's fragment rate |
+| GPU | PowerVR GX6250 with drm/imagination and Mesa's Vulkan driver: Mesa 26.3.3 plus the 27 commits of `t-chamb/mesa` `cappu-26.3.3`. OpenGL ES 3.1 through zink; LineageOS 24 reports "OpenGL ES 3.1 Mesa 26.3.3 (git-53ed71bfe1)". Under Ubuntu (package `mesa-cappu`) Phosh and GNOME with a full-screen client draw at every refresh, 60 fps; under LineageOS 24 lists scroll at 60 fps, while the app drawer runs at about 52 fps, the notification shade at 41 to 43 and recents at 37, held back by the GPU's fragment rate |
 | Power | bq24297 charger and bq27520 gauge; charges at about 1.4 A from a 3 A USB-C port. Under Android a health HAL of the tablet's own keeps a battery that sags under load from shutting the system down |
 | Wi-Fi | BCM4356 over SDIO (brcmfmac). Under Android through wificond and wpa_supplicant: scans both bands, connects. Under Ubuntu it has connected, but the image has no profile for it |
 | Touch | FT5426 multi-touch works under Android (taps, swipes); the three keys below the panel are mapped (Recents, Home, Back) and lit |
@@ -39,7 +39,7 @@ on the seninf and CAMSV drivers of MediaTek's ISP 3.0 series.
 | Cameras | both work through new drivers: S5K3L8 (rear, up to 4208x3120) and S5K5E8 (front, 2592x1944) at 30 fps through the MT8173 sensor interface and CAMSV. Under Android through libcamera and its software ISP: preview, photos and video in the LineageOS camera app, slowly (preview about 15 fps in a dim room, recording 13 to 15 fps with the hardware encoder) |
 | Video | the MT8173 hardware codecs with the VPU firmware of linux-firmware: H.264, VP9 and VP8 decode, bit-exact at the panel's 1536x2048 both ways, H.264 and VP9 up to 4K (VP8 frames wider than 1024 pixels that keep a segment map come out wrong: a firmware limit), H.264 and VP8 encode up to 1920x1088, the MDP scales and converts. Under Android as Codec2 components through v4l2_codec2, decoders offered at the panel's size, the screen recorder at 1088x1450; under Ubuntu the encoders and the MDP through GStreamer (a rebuilt gst-plugins-good), decoding at the V4L2 level only |
 | Lights | panel brightness from Android, notification and battery LED (KTD2026), the light of the keys |
-| Not yet | cpuidle; waking from deep sleep by the Power key or the cover (only the RTC alarm so far); headphones and Bluetooth pairing are untried; choosing a menu entry with the keys, and touch, the on-screen keyboards and screen rotation under Ubuntu, have not been tried by a person; the boot menu does not stop the helper's 120 s dead-man timer, so after a key press an entry has to be started within about two minutes of power-on (read from the code, not seen on the tablet); sound under Ubuntu; WebView pages stay blank (most likely for lack of ashmem; the ashmem kernel and the vendor change that goes with it have not run on the tablet) |
+| Not yet | cpuidle; waking from deep sleep by the Power key or the cover (only the RTC alarm so far); headphones and Bluetooth pairing are untried; choosing a menu entry with the keys, and screen rotation under Ubuntu, have not been tried by a person; the boot menu does not stop the helper's 120 s dead-man timer, so after a key press an entry has to be started within about two minutes of power-on (read from the code, not seen on the tablet); sound under Ubuntu; WebView pages stay blank (most likely for lack of ashmem; the ashmem kernel and the vendor change that goes with it have not run on the tablet) |
 
 ## Where to start
 

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Alex Novak <neur-alx@agentmail.to>
 Date: Mon, 21 Dec 2026 21:00:00 +0100
-Subject: [PATCH 24/25] zink: prevent attachment shadow blit recursion on
+Subject: [PATCH 24/27] zink: prevent attachment shadow blit recursion on
  pending clears
 
 In zink_render_attachment_shadow(), clear_mask selects every attachment

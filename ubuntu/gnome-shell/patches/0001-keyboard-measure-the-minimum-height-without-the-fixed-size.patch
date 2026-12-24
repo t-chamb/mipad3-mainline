@@ -1,0 +1,39 @@
+From: Todd Chamberlain <todd.r.chamberlain@gmail.com>
+Date: Wed, 23 Dec 2026 19:30:00 -0600
+Subject: keyboard: Measure the minimum height without the fixed size
+
+_relayout() gives the on-screen keyboard a third (landscape) or a quarter
+(portrait) of the monitor's height and raises that to the keyboard's
+minimum height, read with get_preferred_height(). But it sets the height
+itself, and once an actor has a fixed size its preferred height is that
+size: every later call read back the height set before, not what the
+suggestion row and the four rows of keys need, so the clamp never raised
+it.
+
+On a 1536x2048 panel at scale 2.67 (576x768 logical pixels) the keyboard
+was given 192 pixels while its rows need about 226, and the bottom row
+(space, emoji, language, hide) was below the screen. Unset the size
+before measuring.
+
+Forwarded: no
+Last-Update: 2026-12-23
+---
+--- a/js/ui/keyboard.js
++++ b/js/ui/keyboard.js
+@@ -1623,11 +1623,15 @@
+ 
+     _relayout() {
+         const monitor = Main.layoutManager.keyboardMonitor;
+-        const [minHeight] = this.get_preferred_height(-1);
+ 
+         if (!monitor)
+             return;
+ 
++        // While a size is set, the preferred height is that size and not
++        // what the keys need, so the clamp below could never raise it.
++        this.set_size(-1, -1);
++        const [minHeight] = this.get_preferred_height(-1);
++
+         this.width = monitor.width;
+ 
+         if (monitor.width > monitor.height)
