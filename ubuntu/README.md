@@ -19,6 +19,7 @@ The scripts carry the paths of the machine they were written on; the table at th
 | `files/uclamp/` | the CPU floor (`cpu.uclamp.min` 65) for the session's shells and the applications, and its README: why, what it covers, how it was measured |
 | `ubuntu-write-volume.sh` | writes a LineageOS 24 system or vendor image into its volume (`los24_system`, `los24_vendor`) from Ubuntu and reads it back |
 | `ubuntu-write-vendor.sh` | the same for `los24_vendor` alone (calls `ubuntu-write-volume.sh`) |
+| `build-cappu-tablet.sh` | the `cappu-tablet` package from `cappu-tablet/`: `kernel-install` set up for the boot menu's entries on `/boot` (the volume `cappu/boot`), the hooks that keep Ubuntu's entry current, the firmware in the initrd, `cappu-helper daemon` as a service, systemd's watchdog, restarts back to the menu, and `cappu-boot` (`VERSION=X HELPER=cappu-helper.c build-cappu-tablet.sh`) |
 | `ubuntu-write-recovery.sh` | writes a boot image into the recovery slot from Ubuntu and reads it back |
 | `files/61-sensor-local.hwdb` | the accelerometer's mount matrix for iio-sensor-proxy (auto-rotation) |
 | `gnome-shell/README.md` | Ubuntu's gnome-shell rebuilt with two patches to the on-screen keyboard (it did not fit on the screen) |

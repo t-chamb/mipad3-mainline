@@ -1,0 +1,10 @@
+#!/bin/sh
+# Mi Pad 3 (cappu): after a kernel package is installed and initramfs-tools has made its
+# initrd, kernel-install copies both onto the boot menu's volume and writes the boot
+# entry (/etc/kernel/install.conf). Arguments from the kernel package: VERSION IMAGE.
+set -e
+version=$1 image=${2:-/boot/vmlinuz-$1}
+initrd=/boot/initrd.img-$version
+[ -e "$initrd" ] || { echo "zz-cappu-kernel-install: no $initrd, entry left alone" >&2; exit 0; }
+mountpoint -q /boot || { echo "zz-cappu-kernel-install: /boot (cappu/boot) not mounted, no entry for $version" >&2; exit 0; }
+exec kernel-install add "$version" "$image" "$initrd"

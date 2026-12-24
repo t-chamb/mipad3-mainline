@@ -230,10 +230,6 @@ pcm.!default { type null }
 ctl.!default { type hw card 0 }
 E
 
-# a restart without an argument ends in the bootloader's fastboot screen on this
-# tablet; "recovery" is the word that starts the boot slot (LineageOS 19.1)
-echo 'f /run/systemd/reboot-param 0644 root root - recovery' > $MNT/etc/tmpfiles.d/cappu-reboot.conf
-
 install -d $MNT/etc/systemd/journald.conf.d
 printf '[Journal]\nSystemMaxUse=100M\n' > $MNT/etc/systemd/journald.conf.d/cappu.conf
 

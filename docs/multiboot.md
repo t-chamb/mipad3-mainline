@@ -4,13 +4,18 @@ Since 2026-12-20 the tablet carries three systems on its own storage. LineageOS 
 where it was: the boot slot, and its own data partition, now 12 GiB. LineageOS 24 and
 Ubuntu 26.04 live in logical volumes of one LVM volume group, `cappu`, on a partition that
 used to be an empty spare. The recovery slot holds a mainline kernel whose init,
-`cappu-helper`, shows a boot menu on the panel and starts the system chosen there.
+`cappu-helper`, shows a boot menu on the panel and starts the system chosen there. Since
+2026-12-24 the menu lists boot entries in the Boot Loader Specification's format from a
+volume of their own, `cappu/boot`, and starts each with kexec: Ubuntu with its own
+packaged kernel and initramfs, LineageOS 24 with its own kernel (see "Boot entries and
+kexec").
 
 Related subjects are in other documents:
 
 | subject | document |
 |---|---|
 | building the kernel and the boot images, flashing the recovery slot | [building.md](building.md) |
+| the boot chain (secure boot, LK) and what a boot menu can hook into | [boot-chain.md](boot-chain.md) |
 | building LineageOS 24, its properties and switches | [lineageos-24.md](lineageos-24.md) |
 | the Ubuntu root file system | [ubuntu.md](ubuntu.md) |
 | LineageOS 19.1 and its kernel patches | [../lineageos-19.1/README.md](../lineageos-19.1/README.md) |
@@ -114,6 +119,61 @@ LK's limit was disassembled.
 
 ## The boot menu
 
+### Boot entries and kexec
+
+Since 2026-12-24 the image in the recovery slot is a loader: its configuration
+(`tools/android-boot-lvm-loader.conf`) has the line `loader boot`, and the menu lists the
+entries on the volume `cappu/boot` instead of starting a system on its own kernel. The
+volume is laid out as the Boot Loader Specification's boot partition, the same files
+systemd-boot reads:
+
+| file on cappu/boot | what it is | written by |
+|---|---|---|
+| `loader/entries/NAME.conf` | one type #1 entry: `title`, `version`, `sort-key`, `linux`, `initrd` (any number), `options` (any number, joined) | Ubuntu's `kernel-install` (layout `bls`) for its kernels; `tools/multiboot/install-boot-entry.sh` for LineageOS 24 |
+| `loader/loader.conf` | `default GLOB` (matched against the entry names), `timeout SECONDS` | `cappu-boot default`, `cappu-boot timeout` under Ubuntu |
+| `loader/oneshot` | the entry for the next start only; the loader removes it when it reads it | `cappu-boot next`, `cappu-boot reboot ENTRY` |
+| `ubuntu/VERSION/linux`, `.../initrd.img-VERSION` | Ubuntu's kernel (gzip) and initrd | `kernel-install` |
+| `los24/linux`, `los24/initrd` | LineageOS 24's kernel and the helper's ramdisk without a menu (`tools/android-boot-lvm-direct.conf`) | `install-boot-entry.sh` |
+
+The entries are sorted as the specification says (by sort key, then newest version
+first). Paths must start with `/` and have no `..`. `timeout 0` waits for a key (in
+systemd-boot it means no menu). A `devicetree` line is ignored: `kexec_file_load()` hands
+the next kernel the device tree LK gave the loader, `/chosen` included. `efi` and `uki`
+entries are skipped. `cappu-helper entries [DIR]` prints what the menu would show from a
+directory, changing nothing; under Ubuntu, `cappu-boot list` runs it on `/boot`.
+
+Starting an entry: the kernel is unpacked to `/tmp` if it is gzip (toybox `zcat`), several
+initrds are joined into one, and `kexec_file_load()` loads and checks them with the
+entry's `options` as the command line. Then the dead-man timer is stopped, the volume
+unmounted, and `reboot(LINUX_REBOOT_CMD_KEXEC)` runs every driver's shutdown hook and
+takes the other cores down with PSCI CPU_OFF. The hardware watchdog keeps running; the
+next kernel's mtk-wdt driver takes it over about 0.4 s into its boot. A start that fails
+puts a line on the panel and the menu back, waiting for a key; nobody pressing one for
+two minutes then powers the tablet off. When the volume is missing or has no usable
+entry, the built-in LineageOS 24 and Linux entries below stand in.
+
+The kernels started this way are built with `cappu-target.config`: the command line is
+the entry's, not the built-in one (the loader's kernel keeps `CONFIG_CMDLINE_FORCE`,
+because what LK passes is not a usable command line). The kernel's `bindeb-pkg` makes
+Ubuntu's package of it, `linux-image-7.4.0-rc7-cappu-...`. Under Ubuntu the package
+`cappu-tablet` (`ubuntu/cappu-tablet/`, built by `ubuntu/build-cappu-tablet.sh`) holds the
+rest: `/etc/kernel/install.conf` (layout `bls`, `/boot`), the entry token `ubuntu`, the
+command line in `/etc/kernel/cmdline`, the hooks that run `kernel-install` after a kernel
+package or `update-initramfs`, an initramfs-tools hook that adds the GPU, Wi-Fi and
+Bluetooth firmware the built-in drivers ask for before the root file system is there,
+`boot.mount`, `cappu-tablet.service` (the charger guard, USB gadget and serial shell that
+the helper's children ran before, as `cappu-helper daemon`), systemd holding the
+hardware watchdog (30 s), `cappu-restart-to-menu.service` and `cappu-boot`.
+
+Tried on 2026-12-24: the menu image with the loader, a one-shot Ubuntu entry, Ubuntu up
+46 s after "restart to recovery" in 19.1 on its packaged kernel and initramfs-tools'
+initrd (GPU, Wi-Fi, Bluetooth, panel, the USB link from `cappu-tablet.service`; 11 s from
+kernel to a running system); then a plain restart from Ubuntu, the menu's default,
+LineageOS 24 on its own entry, `sys.boot_completed` 1. The first kexec on 2026-12-23
+found the panel's TPS65132 bias regulator shut down by the old kernel and not answering;
+the kernel fix is the commit "regulator: tps65132: do not read a shut-down chip at
+registration".
+
 ### What happens at power-on
 
 LK starts the recovery slot when the RTC's recovery flag asks for it (see "Moving between
@@ -162,16 +222,15 @@ clock runs, and the line "Volume keys: move     Power key: start".
 - The helper opens each of `/dev/input/event0` to `event15` that reports one of these
   keys. It looks again every second while it has fewer than two such devices: the keypad
   and the PMIC's power key come up while the menu is already on the panel.
-- The default starts after the configured seconds. Any of the keys stops that clock.
+- The default starts after the configured seconds. Any of the keys stops that clock and
+  the dead-man timer (since 2026-12-24).
 - With no clock running (`menu 0`, or after a key), the selected entry starts after 120 s
-  without a key. The dead-man timer is still running then and fires first; see "Known
-  limits and open issues".
+  without a key.
 - The kernel log gets `menu: N entries, default "...", S s` and then `menu: "..."` with
   the choice. On the first Ubuntu boot these came at 4.13 s and 9.35 s.
 
-Choosing an entry with the tablet's own keys has not been tried by a person. Keys were
-only sent in the QEMU rehearsal, through QEMU's `sendkey` to a virtio keyboard. On the
-tablet the LineageOS 24, Linux and rescue entries ran as the default of their image.
+A person chose "Linux" with the volume and power keys on 2026-12-23 (the kernel log has
+`menu: 5 entries, default "LineageOS 24", 5 s` and then `menu: "Linux"`).
 
 ### What each entry does
 
@@ -339,19 +398,21 @@ host (2026-11-25)" and "From one system to the other, and three things found on 
 | boot menu | "Linux", "Rescue shell (USB)" | Ubuntu, the serial shell | yes, as the default of their image; not by key |
 | helper's serial shell | `/bin/cappu-helper restartto recovery` | LineageOS 19.1 | yes, at the end of the conversion (2026-12-20) |
 | helper's serial shell | `/bin/cappu-helper restartto bootloader` | LK fastboot | no |
-| Ubuntu | `systemctl reboot` | LineageOS 19.1 | yes, 2026-12-21 |
-| Ubuntu | a panic or watchdog reset | LK fastboot, from the code | no |
+| Ubuntu | `systemctl reboot`, or `cappu-boot reboot [ENTRY]` | the menu, then ENTRY or its default | yes, 2026-12-24 |
+| Ubuntu | a panic or watchdog reset after `multi-user.target` | the menu, then its default | from the code |
 | LK fastboot | `fastboot reboot` | LineageOS 19.1 | yes (2026-11-25) |
 | LK fastboot | `fastboot oem reboot-recovery` | the recovery slot: the menu | the way into the recovery slot since the first boot (2026-11-21); with the menu image in the slot, not recorded |
 
 Recovery in the power menus needs Advanced restart (Settings, System, Buttons, Power menu;
 or `settings put --lineage secure advanced_reboot 1`).
 
-Under Ubuntu, `ubuntu/build-rootfs.sh` writes `/etc/tmpfiles.d/cappu-reboot.conf`
-(`f /run/systemd/reboot-param 0644 root root - recovery`), so every `systemctl reboot`
-carries the word `recovery`. Nothing under Ubuntu writes `recovery` to the exit parameter.
-There is no one-step way from Ubuntu to LineageOS 24: restart into 19.1, then
-`reboot recovery` there gives the menu.
+Under Ubuntu, `cappu-restart-to-menu.service` (package `cappu-tablet`) writes `recovery`
+to the exit parameter once `multi-user.target` is reached, as LineageOS 24 does at
+`sys.boot_completed`. Until 2026-12-24 `build-rootfs.sh` wrote
+`/etc/tmpfiles.d/cappu-reboot.conf` instead, which made every `systemctl reboot` carry the
+word `recovery` and so land in 19.1; it was removed from the script and the tablet (a copy
+is in `/var/backups/cappu-tuning/2026-12-24/`). `cappu-boot reboot` also removes a
+leftover `/run/systemd/reboot-param`.
 
 ## How the conversion was done
 
@@ -687,23 +748,19 @@ file, and do it again after every change to the volumes. This has not been done 
 
 ## Known limits and open issues
 
-- The dead-man timer runs through the menu. It starts with init and restarts the tablet
-  into LK fastboot 120 s later unless a host session has created `/tmp/host-attached`;
-  only the LineageOS 24, Linux and rescue paths stop it. Once a key has stopped the
-  countdown, an entry has to be started within 120 s of the helper's start. The menu's
-  own 120 s idle start always comes after the dead-man. Read from the code; not seen on
-  the tablet.
+- The dead-man timer starts with init and restarts the tablet into LK fastboot 120 s
+  later unless a host session has created `/tmp/host-attached`. A key in the menu, a
+  kexec and the LineageOS 24, Linux and rescue paths stop it.
 - The Linux entry is shown whenever the configuration has `lvm` and `linux` lines, whether
   or not the volume exists. Chosen without it, the activation fails and the helper falls
   back to the rescue shell (from the code; not tried).
-- No person has chosen an entry with the volume and power keys on the tablet. The
-  LineageOS 24, Linux and rescue entries ran there only as the default of their image. The
-  19.1 entry ran only in QEMU, and Power off has not been chosen on the tablet; what a
+- The 19.1 entry ran only in QEMU, and Power off has not been chosen on the tablet; what a
   power-off does on this board is in [bring-up-log.md](bring-up-log.md), "From one system
   to the other, and three things found on the way (2026-11-26)".
-- The Linux handover is not a full switch_root. The initramfs's contents are not freed,
-  and the helper's child processes keep running under Ubuntu (the process list shows
-  `/init` twice and `cappu-charge`).
+- The built-in Linux entry (the fallback when `cappu/boot` cannot be read) is not a full
+  switch_root. The initramfs's contents are not freed, and the helper's child processes
+  keep running under Ubuntu; `cappu-tablet.service` sees their charge guard and stays off.
+  The kexec entries do not have this.
 - Rescue mode does not set up the USB network; it starts with the serial shell only. The
   line `@gadget-net` on the serial channel closes the port and switches to the serial and
   network gadget, and goes back to the serial gadget when the host does not take the link
@@ -716,9 +773,10 @@ file, and do it again after every change to the volumes. This has not been done 
   ([bring-up-log.md](bring-up-log.md), "adb under LineageOS 19.1 (2026-12-21)").
   `backup-19.1.sh` and `multiboot-fill.sh` work in checksummed pieces with retries for
   this reason.
-- Under Ubuntu nothing sets the exit flag to `recovery`, so a panic or watchdog reset
-  there most likely lands in fastboot (from the code; not tried). There is no one-step way
-  from Ubuntu to LineageOS 24.
+- The kexec'd kernels get the loader's device tree: a change to the device tree needs a
+  new loader image in the recovery slot, not only a new kernel package.
+- The loader's kernel is the full kernel (GPU, codecs and all), because the built-in
+  entries still need it; a smaller one would start the menu sooner.
 - `volumes.map` lacks linux_root. The map and fill approach assumes volumes in one piece on
   whole MiB; growing a volume can give it a second piece, which the `map` stage refuses.
   Resizing volumes has not been tried.

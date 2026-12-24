@@ -1,0 +1,5 @@
+#!/bin/sh
+# Mi Pad 3 (cappu): a kernel package removed, its boot entry goes too.
+set -e
+mountpoint -q /boot || exit 0
+exec kernel-install remove "$1"

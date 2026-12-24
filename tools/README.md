@@ -53,6 +53,8 @@ named by `CONF` there.
 | File | What it does |
 |---|---|
 | `android-boot-lvm.conf` | Multi-boot, as on the tablet now: LineageOS 24's five logical volumes in volume group `cappu` on the partition named `lvm`, a Linux root on the volume `linux_root`, and the boot menu for 5 s with LineageOS 24 as its default. The menu offers Linux whenever the `linux` line is there; the helper does not check that the volume exists. The same file is `multiboot/ondevice/android-boot-lvm.conf`. See [docs/multiboot.md](../docs/multiboot.md). |
+| `android-boot-lvm-loader.conf` | The recovery slot's image since 2026-12-24: as `android-boot-lvm.conf` plus `loader boot`, so the menu lists the boot entries on the volume `cappu/boot` and starts them with kexec (the image needs a kernel with `cappu-kexec.config`). The built-in entries stand in when the volume has none. See "Boot entries and kexec" in [docs/multiboot.md](../docs/multiboot.md). |
+| `android-boot-lvm-direct.conf` | The volumes of `android-boot-lvm.conf` without a menu: the initrd of LineageOS 24's boot entry, which starts Android's init straight away. |
 | `android-boot-lvm-linux.conf` | As `android-boot-lvm.conf`, with Linux as the menu's default. |
 | `android-boot-rescue.conf` | As `android-boot-lvm.conf`, with the rescue shell as the default: the image for the storage conversion and for repairs. |
 | `android-boot.conf` | Tethered: Android's block devices are network block devices served by the host (`android-host.sh`), with dm-crypt on each. The key is there to change the bit patterns on the wire; it is not a secret. The default of `mkandroid-bootimg.sh`. |
@@ -188,6 +190,8 @@ The storage conversion of 2026-12-20 and the tools to keep the volumes. See
 | `ondevice/lvm.conf` | lvm's configuration in the initramfs: the eMMC's partitions only, no udev, no metadata backup or archive. |
 | `ondevice/lvm-android.conf` | For the static lvm run inside LineageOS 24 from `/data/local/tmp/lvm`: scans /dev/block, accepts only `mmcblk0p27`, no udev. |
 | `ondevice/android-boot-lvm.conf` | The same file as `../android-boot-lvm.conf` above. |
+| `cappu-kexec.c` | Stand-alone test of `kexec_file_load()` for the tablet (static, no kexec-tools): `cappu-kexec [-n] KERNEL INITRD\|- CMDLINE` loads the kernel and initrd and, without `-n`, jumps. A gzip kernel must be unpacked first. |
+| `install-boot-entry.sh` | Run on the host: copies a kernel and initrd to the tablet's `/boot` over ssh and writes a boot entry, each file checked by SHA-256 before it is renamed into place and the entry written last, then shows the menu as the loader would read it. `install-boot-entry.sh ID TITLE SORT-KEY KERNEL INITRD OPTIONS`. Ubuntu's own kernels need no such step: `kernel-install` writes their entries. |
 
 `multiboot/vm/` is the rehearsal of the conversion in QEMU before it ran on the tablet.
 `run-x86.sh` and `run-arm64.sh` need `GPT_DUMPS` to name a directory with the tablet's
@@ -213,7 +217,7 @@ from it.
 
 | File | What it does |
 |---|---|
-| `sync-from-work.sh` | Copies the working files into this repository: from the scratch directory of the machine they were written on (`CAPPU_WORK`, default `/mnt/aosp/tmp/work`) the scripts of this directory, `multiboot/`, `ubuntu/` and `userspace/tests/gpu-bench/`; from the other trees there the Android device tree and the changes to other Android projects, the Mesa recipes and the Mesa 26.3 series, LineageOS 19.1's kernel patches with `build19.sh` and `mkboot19.sh`, and `userspace/tests/android/`. In the copies of eight scripts the tablet's serial number becomes a read of `local.env` and `ANDROID_SERIAL`. When `local.env` names the serial number, the script stops if it is left in any file git would take. `hw-tests/`, `swap-kernel-bootimg.sh` and this file are not among what it copies: they are kept here by hand. |
+| `sync-from-work.sh` | Copies the working files into this repository: from the scratch directory of the machine they were written on (`CAPPU_WORK`, default `/mnt/aosp/tmp/work`) the scripts of this directory, `multiboot/`, `ubuntu/` and `userspace/tests/gpu-bench/`; from the other trees there the Android device tree and the changes to other Android projects, the Mesa recipes and the Mesa 26.3 series, LineageOS 19.1's kernel patches with `build19.sh` and `mkboot19.sh`, and `userspace/tests/android/`. In the copies of eight scripts the tablet's serial number becomes a read of `local.env` and `ANDROID_SERIAL`. When `local.env` names the serial number, the script stops if it is left in any file git would take. `hw-tests/`, `swap-kernel-bootimg.sh`, `multiboot/cappu-kexec.c`, `multiboot/install-boot-entry.sh`, `ubuntu/build-cappu-tablet.sh`, `ubuntu/cappu-tablet/` and this file are not among what it copies: they are kept here by hand. |
 | `local.env` | Not tracked. The place for `ANDROID_SERIAL`. |
 
 ## Superseded since 2026-12-20: the image-file mode

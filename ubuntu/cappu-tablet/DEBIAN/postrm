@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+UNITS="boot.mount cappu-tablet.service cappu-restart-to-menu.service"
+if [ -d /run/systemd/system ]; then
+	systemctl --system daemon-reload >/dev/null || true
+fi
+if [ "$1" = remove ]; then
+	deb-systemd-helper mask $UNITS >/dev/null || true
+fi
+if [ "$1" = purge ]; then
+	deb-systemd-helper purge $UNITS >/dev/null || true
+	deb-systemd-helper unmask $UNITS >/dev/null || true
+fi
+exit 0

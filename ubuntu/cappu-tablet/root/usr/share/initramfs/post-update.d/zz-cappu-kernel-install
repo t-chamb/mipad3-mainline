@@ -1,0 +1,10 @@
+#!/bin/sh
+# Mi Pad 3 (cappu): an initrd made again (update-initramfs -u, after a package that has
+# files in it changed) goes to the boot entry as well: kernel-install copies it onto the
+# boot menu's volume. Arguments from update-initramfs: VERSION INITRD.
+set -e
+version=$1 initrd=$2
+image=/boot/vmlinuz-$version
+[ -e "$image" ] || exit 0
+mountpoint -q /boot || exit 0
+exec kernel-install add "$version" "$image" "$initrd"

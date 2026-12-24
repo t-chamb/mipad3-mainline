@@ -1,0 +1,18 @@
+# Mi Pad 3 (cappu): what the boot helper's children did for an Ubuntu that the helper
+# started as init, for an Ubuntu started by kexec from the boot menu with its own kernel
+# and initramfs: the charger's input limit and the battery temperature guard
+# ("cappu-charge"), the USB gadget (serial and network, 10.77.0.2) and the command
+# server on the serial gadget that the host's tools use. See cappu-helper.c ("daemon").
+[Unit]
+Description=Mi Pad 3 charger guard, USB gadget and serial command server
+After=systemd-udevd.service local-fs.target
+
+[Service]
+# Started by the helper as init, this system has the helper's children already.
+ExecCondition=/usr/libexec/cappu/cappu-helper alone
+ExecStart=/usr/libexec/cappu/cappu-helper daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+/etc/cappu/helper.conf
+/etc/kernel/cmdline
+/etc/kernel/entry-token
+/etc/kernel/install.conf
+/etc/kernel/postinst.d/zz-cappu-kernel-install
+/etc/kernel/postrm.d/zz-cappu-kernel-install

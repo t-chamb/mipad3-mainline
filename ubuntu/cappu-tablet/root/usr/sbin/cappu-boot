@@ -1,0 +1,68 @@
+#!/bin/sh
+# Mi Pad 3 (cappu): the boot menu's entries, on the volume cappu/boot (mounted at /boot).
+#   cappu-boot [list]          what the menu shows, in its order; * marks what starts by itself
+#   cappu-boot default GLOB    the entry started when nobody picks one (matched against the
+#                              entry names: ubuntu-*, los24)
+#   cappu-boot timeout SECONDS how long the menu waits (0: until a key is pressed)
+#   cappu-boot next ENTRY      the entry for the next start only
+#   cappu-boot reboot [ENTRY]  restart into the menu, which starts ENTRY if one is given
+# Files: /boot/loader/loader.conf, /boot/loader/oneshot, /boot/loader/entries/*.conf
+# (the Boot Loader Specification's type #1 entries; kernel-install writes Ubuntu's).
+set -e
+L=/boot/loader
+H=/usr/libexec/cappu/cappu-helper
+die() { echo "cappu-boot: $*" >&2; exit 1; }
+mounted() { mountpoint -q /boot || die "/boot (the volume cappu/boot) is not mounted"; }
+# set KEY VALUE in loader.conf: the line replaced, or added
+conf_set() {
+	mkdir -p $L
+	touch $L/loader.conf
+	if grep -q "^$1[[:space:]]" $L/loader.conf; then
+		sed -i "s|^$1[[:space:]].*|$1 $2|" $L/loader.conf
+	else
+		echo "$1 $2" >> $L/loader.conf
+	fi
+	sync -f $L/loader.conf
+}
+entry_exists() {
+	for f in $L/entries/*.conf; do
+		[ -e "$f" ] || continue
+		n=$(basename "$f" .conf)
+		# shellcheck disable=SC2254
+		case "$n" in $1) return 0 ;; esac
+	done
+	die "no entry matches \"$1\" (cappu-boot list)"
+}
+
+case "${1:-list}" in
+list)
+	mounted
+	exec $H entries /boot ;;
+default)
+	[ -n "$2" ] || die "usage: cappu-boot default GLOB"
+	mounted; entry_exists "$2"; conf_set default "$2" ;;
+timeout)
+	case "$2" in ''|*[!0-9]*) die "usage: cappu-boot timeout SECONDS" ;; esac
+	mounted; conf_set timeout "$2" ;;
+next)
+	[ -n "$2" ] || die "usage: cappu-boot next ENTRY"
+	mounted; entry_exists "$2"
+	echo "$2" > $L/oneshot
+	sync -f $L/oneshot ;;
+reboot)
+	if [ -n "$2" ]; then
+		mounted; entry_exists "$2"
+		echo "$2" > $L/oneshot
+		sync -f $L/oneshot
+	fi
+	# the recovery slot, where the menu is (cappu_spike.exit; LK's own default is the
+	# boot slot, LineageOS 19.1)
+	[ -w /sys/module/cappu_spike/parameters/exit ] &&
+		echo recovery > /sys/module/cappu_spike/parameters/exit
+	# and no restart word: "recovery" as the word would mean the boot slot
+	rm -f /run/systemd/reboot-param
+	exec systemctl reboot ;;
+*)
+	sed -n '2,10s/^# \{0,1\}//p' "$0" >&2
+	exit 2 ;;
+esac

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Mi Pad 3 (cappu): firmware for drivers built into the kernel that ask for it while
+# they probe, before the root file system is mounted: the GPU (powervr), Wi-Fi
+# (brcmfmac, with its board file) and Bluetooth (btbcm). The kernel's own list, which
+# initramfs-tools reads, misses all but one of them; the boot helper's ramdisk carries
+# the same set (tools/mkandroid-bootimg.sh).
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+for fw in powervr/rogue_4.40.2.51_v1.fw brcm/brcmfmac4356-sdio.bin brcm/brcmfmac4356-sdio.txt \
+	"brcm/brcmfmac4356-sdio.xiaomi,cappu.txt" "brcm/BCM4356A2.xiaomi,cappu.hcd" \
+	"brcm/BCM.xiaomi,cappu.hcd"; do
+	add_firmware "$fw" || echo "W: cappu-firmware: no $fw in /lib/firmware" >&2
+done
+exit 0

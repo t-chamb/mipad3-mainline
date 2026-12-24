@@ -25,6 +25,7 @@ cp -p $W/cappu-init/cappu-helper.c $W/spike-shell.py $W/mkspike-bootimg.sh $W/bu
       $W/android-try-libs.sh $W/android-coldstart-loop.sh $W/hwr-watch.sh \
       $W/exit-test.sh $W/soak-monitor.sh $W/preloader-peek.py $W/los-boot-ramoops.py \
       $W/android-boot-lvm.conf $W/android-boot-lvm-linux.conf $W/android-boot-rescue.conf \
+      $W/android-boot-lvm-direct.conf $W/android-boot-lvm-loader.conf \
       $W/los24-uibench.sh $W/los24-uibench-summary.py $W/los24-verify.sh \
       $W/los24-soak-start.sh $W/los24-soak-stop.sh $T/
 # the configuration the boot image's toybox was built with

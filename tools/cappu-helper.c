@@ -21,6 +21,18 @@
  *   cappu-helper console TTY PROGRAM [ARG...]
  *       Forever: open TTY as the controlling terminal of a new session, make it
  *       fds 0-2, run PROGRAM; reopen when it exits.
+ *   cappu-helper daemon [CONF]
+ *       The part of init that a running system needs, as a service of that system
+ *       (Ubuntu's cappu-tablet.service): the charger and its guard, the USB gadget and
+ *       its network address, then the command server on the serial gadget. CONF:
+ *       settings as in /android-boot.conf, default /etc/cappu/helper.conf if present.
+ *   cappu-helper alone
+ *       Exit 0 unless a charge guard ("cappu-charge") is already running, as it is
+ *       when this system was started by the helper as init and inherited its children.
+ *
+ * As init with a "loader" line, the boot menu lists the boot entries on a volume of
+ * their own (the Boot Loader Specification's type #1 files) and starts the chosen one
+ * with kexec, with its own kernel, initrd and command line (see loader_boot()).
  *
  * Every failure is logged with its errno to /dev/kmsg, which reaches ramoops, so a
  * broken console or reboot path shows up in the next log.
@@ -46,6 +58,8 @@
 #include <errno.h>
 #include <drm/drm.h>
 #include <fcntl.h>
+#include <fnmatch.h>
+#include <linux/kexec.h>
 #include <linux/fb.h>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
@@ -70,6 +84,8 @@
 #include <time.h>
 #include <unistd.h>
 
+static int klog_stderr;	/* commands run by a person: the messages on stderr as well */
+
 static void klog(const char *fmt, ...)
 {
 	char buf[512];
@@ -83,6 +99,10 @@ static void klog(const char *fmt, ...)
 	if (n >= (int)sizeof(buf) - 1)
 		n = sizeof(buf) - 2;
 	buf[n++] = '\n';
+	if (klog_stderr) {
+		dprintf(2, "%.*s", n, buf);
+		return;
+	}
 	fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	if (fd >= 0) {
 		if (write(fd, buf, n) < 0)
@@ -264,6 +284,7 @@ static void watchdog_start(void)
 }
 
 static int android_mode;	/* the shell child: run commands in init's root */
+static int daemon_mode;		/* "cappu-helper daemon": a service, in the system's own root */
 static pid_t deadman_pid;	/* stood down once the host serves the block devices */
 static int64_t android_handover;	/* when init was started, CLOCK_MONOTONIC seconds */
 
@@ -1186,8 +1207,9 @@ static void uh_boost_off(void)
  *  -1: no such file: the property was never set, Android is not up, this is the
  *      spike, or the root filesystem is on this port. Everything as it always was.
  */
-#define UH_CTL	HELPER_PROC "/1/root/dev/cappu-usbhost"
-#define UH_ACK	UH_CTL ".ufp"
+#define UH_CTL_FILE	"/dev/cappu-usbhost"
+#define UH_CTL	(daemon_mode ? UH_CTL_FILE : HELPER_PROC "/1/root" UH_CTL_FILE)
+#define UH_ACK	(daemon_mode ? UH_CTL_FILE ".ufp" : HELPER_PROC "/1/root" UH_CTL_FILE ".ufp")
 
 static int usbhost_wanted(void)
 {
@@ -1196,6 +1218,9 @@ static int usbhost_wanted(void)
 
 	if (!usbhost || usbhost->tethered)
 		return -1;
+	/* a service of the running system is in its root already */
+	if (daemon_mode)
+		goto read;
 	/*
 	 * The way into init's root is a mount of proc that nobody has made unless a
 	 * command came in over the serial port (helper_proc()), and that must not
@@ -1209,6 +1234,7 @@ static int usbhost_wanted(void)
 		if (mount("proc", HELPER_PROC, "proc", 0, NULL) < 0)
 			return -1;
 	}
+read:
 	fd = open(UH_CTL, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
@@ -2153,6 +2179,9 @@ static void gadget_revert(const char *why)
 	write_str("/sys/kernel/config/usb_gadget/cappu/UDC", "\n");
 	if (gadget_unbound[0])
 		write_str("/sys/bus/gadget/drivers/g_serial/bind", gadget_unbound);
+	/* a service of a running system does not restart it for the sake of a host */
+	if (daemon_mode)
+		return;
 	/* and if not even that comes back, a restart does (it lands in fastboot) */
 	for (i = 0; i < 200; i++) {
 		if (udc_configured())
@@ -2181,8 +2210,10 @@ static int gadget_setup(const char *dev_mac, const char *host_mac)
 	if (d)
 		closedir(d);
 
+	/* a running system has it mounted already */
 	mkdir("/sys/kernel/config", 0755);
-	if (mount("none", "/sys/kernel/config", "configfs", 0, NULL) < 0 && errno != EBUSY)
+	if (access("/sys/kernel/config/usb_gadget", F_OK) != 0 &&
+	    mount("none", "/sys/kernel/config", "configfs", 0, NULL) < 0 && errno != EBUSY)
 		klog("android: mount configfs: %s", strerror(errno));
 	if (mkdir(g, 0755) < 0 && errno != EEXIST) {
 		klog("android: mkdir %s: %s", g, strerror(errno));
@@ -2770,6 +2801,9 @@ static int nbdprobe(const char *host, int port)
  *   linux LV [INIT]	(a volume with a Linux root file system, for the boot menu)
  *   menu SECONDS [android|linux|rescue|stock]
  *			(show the boot menu; start the default after SECONDS, 0 = wait)
+ *   loader LV		(the menu lists the boot entries on this volume of the "lvm" group
+ *			 and starts them with kexec; the built-in Android and Linux entries
+ *			 are what it shows when the volume cannot be read; see loader_boot())
  *   shell TTY		(where the command shell listens; default /dev/ttyGS0, the USB
  *			 serial gadget)
  *   gadget off		(standalone boots: leave the USB gadget alone, for a system
@@ -2787,7 +2821,7 @@ static struct boot_conf {
 	char lvm_part[64], lvm_vg[64];
 	struct volume vol[8];
 	int n_vol;
-	char linux_lv[64], linux_init[64];
+	char linux_lv[64], linux_init[64], loader_lv[64];
 	int menu, menu_seconds;
 	char menu_default[16];
 	char shell_tty[64], gadget[8];
@@ -2797,6 +2831,8 @@ static struct boot_conf {
 	.dev_mac = "02:77:00:00:00:02", .host_mac = "02:77:00:00:00:01",
 };
 
+static const char *conf_path = ANDROID_CONF;	/* "daemon" reads another file */
+
 static void conf_read(void)
 {
 	static char line[400];
@@ -2805,7 +2841,7 @@ static void conf_read(void)
 	if (bc.read)
 		return;
 	bc.read = 1;
-	f = fopen(ANDROID_CONF, "r");
+	f = fopen(conf_path, "r");
 	while (f && fgets(line, sizeof(line), f)) {
 		if (sscanf(line, "ip %31s %31s %31s", bc.ip, bc.mask, bc.host) == 3 ||
 		    sscanf(line, "mac %31s %31s", bc.dev_mac, bc.host_mac) == 2 ||
@@ -2814,6 +2850,7 @@ static void conf_read(void)
 		    sscanf(line, "local %63s %63s", bc.local_part, bc.local_dir) == 2 ||
 		    sscanf(line, "lvm %63s %63s", bc.lvm_part, bc.lvm_vg) == 2 ||
 		    sscanf(line, "shell %63s", bc.shell_tty) == 1 ||
+		    sscanf(line, "loader %63s", bc.loader_lv) == 1 ||
 		    sscanf(line, "gadget %7s", bc.gadget) == 1)
 			continue;
 		if (!strncmp(line, "menu ", 5)) {
@@ -3276,49 +3313,436 @@ static int key_wait(int *fds, int n, int ms)
 	}
 }
 
-/*
- * The boot menu, on the panel's text console. What the recovery slot's kernel can
- * start: Android or a Linux from their volumes, the helper's own shell for a host on
- * the USB port (the place to repair or resize volumes from), LineageOS 19.1 by a
- * restart into the boot slot, or nothing. Volume keys move, the power key starts;
- * the default starts by itself after the configured time, and a key stops that clock.
- * A menu nobody touches for two minutes starts the default as well, so that a tablet
- * woken in a bag does not sit there with the panel lit.
- */
-enum { BOOT_ANDROID, BOOT_LINUX, BOOT_RESCUE, BOOT_STOCK, BOOT_OFF, BOOT_CHOICES };
-
-static int boot_menu(void)
+/* The restart that waits for a host session, not needed once somebody is there. */
+static void deadman_stop(void)
 {
-	static const char *const label[BOOT_CHOICES] = {
-		"LineageOS 24", "Linux", "Rescue shell (USB)", "LineageOS 19.1 (restart)",
-		"Power off",
-	};
-	static const char *const word[BOOT_CHOICES] = { "android", "linux", "rescue", "stock", "off" };
-	int item[BOOT_CHOICES], n = 0, sel = 0, i, left, idle = 0;
+	if (deadman_pid > 0) {
+		kill(deadman_pid, SIGKILL);
+		waitpid(deadman_pid, NULL, 0);
+		deadman_pid = 0;
+	}
+}
+
+/*
+ * Boot entries. The volume of the "loader" line is laid out as the Boot Loader
+ * Specification's boot partition: /loader/entries/NAME.conf holds one type #1 entry
+ * ("title", "version", "sort-key", "machine-id", "linux", any number of "initrd" and
+ * "options" lines, the latter joined), and /loader/loader.conf has "default GLOB",
+ * matched against the entry names, and "timeout SECONDS" (0 waits for a key, unlike
+ * systemd-boot, where it means no menu). The file /loader/oneshot names the entry for
+ * the next start only and is removed once read. Ubuntu writes its entries with
+ * kernel-install (layout=bls); LineageOS 24's is installed by
+ * tools/multiboot/install-boot-entry.sh.
+ *
+ * kexec_file_load() hands the next kernel the device tree this one was started with
+ * (LK's, with its /chosen), so a "devicetree" line is not used.
+ */
+#define LOADER_MNT	"/boot"	/* where init mounts the volume; "entries" reads any directory */
+#define LOADER_MAX	32
+
+struct bls_entry {
+	char id[128], title[128], version[64], sort_key[64], machine_id[40];
+	char linux_path[192], initrd[4][192], options[2048];
+	int n_initrd;
+};
+
+static struct bls_entry bls[LOADER_MAX];
+static int n_bls, loader_timeout = -1;
+static const char *loader_root = LOADER_MNT;
+static char loader_default[128], loader_oneshot[128];
+
+static char *trim(char *s)
+{
+	char *e;
+
+	while (*s == ' ' || *s == '\t')
+		s++;
+	e = s + strlen(s);
+	while (e > s && strchr(" \t\r\n", e[-1]))
+		*--e = 0;
+	return s;
+}
+
+/* A file named by an entry: on the loader volume, with no way out of it. */
+static int bls_file_ok(const char *entry, const char *p)
+{
+	char path[256];
+
+	if (p[0] != '/' || strstr(p, "..")) {
+		klog("loader: %s: path \"%s\" not taken (must start with / and have no ..)", entry, p);
+		return 0;
+	}
+	snprintf(path, sizeof(path), "%s%s", loader_root, p);
+	if (access(path, R_OK) < 0) {
+		klog("loader: %s: %s: %s", entry, p, strerror(errno));
+		return 0;
+	}
+	return 1;
+}
+
+static int bls_read(const char *file, struct bls_entry *e)
+{
+	static char line[2304];
+	char path[320], *k, *v;
+	size_t n;
+	FILE *f;
+	int i;
+
+	memset(e, 0, sizeof(*e));
+	snprintf(e->id, sizeof(e->id), "%.*s", (int)(strlen(file) - 5), file);
+	snprintf(path, sizeof(path), "%s/loader/entries/%s", loader_root, file);
+	f = fopen(path, "re");
+	if (!f) {
+		klog("loader: %s: %s", path, strerror(errno));
+		return -1;
+	}
+	while (fgets(line, sizeof(line), f)) {
+		k = trim(line);
+		if (!*k || *k == '#')
+			continue;
+		v = k + strcspn(k, " \t");
+		if (*v)
+			*v++ = 0;
+		v = trim(v);
+		if (!strcmp(k, "title"))
+			snprintf(e->title, sizeof(e->title), "%s", v);
+		else if (!strcmp(k, "version"))
+			snprintf(e->version, sizeof(e->version), "%s", v);
+		else if (!strcmp(k, "sort-key"))
+			snprintf(e->sort_key, sizeof(e->sort_key), "%s", v);
+		else if (!strcmp(k, "machine-id"))
+			snprintf(e->machine_id, sizeof(e->machine_id), "%s", v);
+		else if (!strcmp(k, "linux"))
+			snprintf(e->linux_path, sizeof(e->linux_path), "%s", v);
+		else if (!strcmp(k, "initrd") && e->n_initrd < 4)
+			snprintf(e->initrd[e->n_initrd++], sizeof(e->initrd[0]), "%s", v);
+		else if (!strcmp(k, "initrd"))
+			klog("loader: %s: more than 4 initrd lines, \"%s\" left out", e->id, v);
+		else if (!strcmp(k, "options")) {
+			n = strlen(e->options);
+			snprintf(e->options + n, sizeof(e->options) - n, "%s%s", n ? " " : "", v);
+		} else if (!strcmp(k, "devicetree") || !strcmp(k, "devicetree-overlay"))
+			klog("loader: %s: \"%s\" not used: the next kernel gets this kernel's device tree",
+			     e->id, k);
+		else if (!strcmp(k, "efi") || !strcmp(k, "uki") || !strcmp(k, "uki-url")) {
+			klog("loader: %s: \"%s\" entries cannot be started here", e->id, k);
+			fclose(f);
+			return -1;
+		}
+	}
+	fclose(f);
+	if (!e->linux_path[0]) {
+		klog("loader: %s: no \"linux\" line", e->id);
+		return -1;
+	}
+	if (!bls_file_ok(e->id, e->linux_path))
+		return -1;
+	for (i = 0; i < e->n_initrd; i++)
+		if (!bls_file_ok(e->id, e->initrd[i]))
+			return -1;
+	return 0;
+}
+
+/*
+ * The specification's order: entries with a sort key first, by sort key, machine ID
+ * and then version, newest first; the others after them, by name, newest first.
+ */
+static int bls_cmp(const void *a, const void *b)
+{
+	const struct bls_entry *x = a, *y = b;
+	int r;
+
+	if (!x->sort_key[0] != !y->sort_key[0])
+		return x->sort_key[0] ? -1 : 1;
+	if (x->sort_key[0]) {
+		r = strcmp(x->sort_key, y->sort_key);
+		if (!r)
+			r = strcmp(x->machine_id, y->machine_id);
+		if (!r)
+			r = strverscmp(y->version, x->version);
+		if (r)
+			return r;
+	}
+	return strverscmp(y->id, x->id);
+}
+
+/*
+ * Read the loader directory: loader.conf, the one-shot file (removed when TAKE is set,
+ * as it is at boot) and the entries, sorted.
+ */
+static void loader_scan(int take)
+{
+	char path[320], line[256], *k, *v;
+	struct dirent *de;
+	FILE *f;
+	DIR *d;
+
+	snprintf(path, sizeof(path), "%s/loader/loader.conf", loader_root);
+	f = fopen(path, "re");
+	while (f && fgets(line, sizeof(line), f)) {
+		k = trim(line);
+		v = k + strcspn(k, " \t");
+		if (*v)
+			*v++ = 0;
+		v = trim(v);
+		if (!strcmp(k, "default"))
+			snprintf(loader_default, sizeof(loader_default), "%s", v);
+		else if (!strcmp(k, "timeout"))
+			loader_timeout = atoi(v);
+	}
+	if (f)
+		fclose(f);
+	snprintf(path, sizeof(path), "%s/loader/oneshot", loader_root);
+	f = fopen(path, "re");
+	if (f) {
+		if (fgets(line, sizeof(line), f))
+			snprintf(loader_oneshot, sizeof(loader_oneshot), "%s", trim(line));
+		fclose(f);
+		if (take) {
+			if (unlink(path) < 0)
+				klog("loader: removing the one-shot file: %s", strerror(errno));
+			sync();
+		}
+		klog("loader: one-shot entry \"%s\"", loader_oneshot);
+	}
+	snprintf(path, sizeof(path), "%s/loader/entries", loader_root);
+	d = opendir(path);
+	while (d && (de = readdir(d))) {
+		size_t l = strlen(de->d_name);
+
+		if (de->d_name[0] == '.' || l <= 5 || strcmp(de->d_name + l - 5, ".conf"))
+			continue;
+		if (n_bls == LOADER_MAX) {
+			klog("loader: more than %d entries, %s and later ones left out", LOADER_MAX,
+			     de->d_name);
+			break;
+		}
+		if (bls_read(de->d_name, &bls[n_bls]) == 0)
+			n_bls++;
+	}
+	if (d)
+		closedir(d);
+	qsort(bls, n_bls, sizeof(bls[0]), bls_cmp);
+}
+
+/* Mount the loader volume and read it; it stays mounted until an entry is started. */
+static int loader_open(void)
+{
+	char dev[160];
+
+	if (!bc.lvm_vg[0]) {
+		klog("loader: no \"lvm\" line for the volume %s", bc.loader_lv);
+		return -1;
+	}
+	if (lvm_wait_part() < 0 || lvm_activate(bc.loader_lv, 0) < 0)
+		return -1;
+	snprintf(dev, sizeof(dev), "/dev/mapper/%s-%s", bc.lvm_vg, bc.loader_lv);
+	mkdir(LOADER_MNT, 0755);
+	if (mount(dev, LOADER_MNT, "ext4", MS_NOATIME | MS_NODEV | MS_NOSUID, NULL) < 0) {
+		klog("loader: mount %s: %s", dev, strerror(errno));
+		return -1;
+	}
+	loader_scan(1);
+	klog("loader: %d entries on %s, default \"%s\", timeout %d", n_bls, dev,
+	     loader_default, loader_timeout);
+	if (!n_bls) {
+		umount2(LOADER_MNT, MNT_DETACH);
+		return -1;
+	}
+	return 0;
+}
+
+/* The first entry, in the menu's order, whose name matches PATTERN; -1 if none. */
+static int loader_find(const char *pattern)
+{
+	int i;
+
+	for (i = 0; pattern[0] && i < n_bls; i++)
+		if (!fnmatch(pattern, bls[i].id, 0))
+			return i;
+	return -1;
+}
+
+/* An entry's line in the menu: its title, and its version where titles repeat. */
+static void loader_label(int i, char *buf, size_t len)
+{
+	const struct bls_entry *e = &bls[i];
+	int j, twin = 0;
+
+	for (j = 0; j < n_bls; j++)
+		twin |= j != i && !strcmp(bls[j].title, e->title);
+	if (!e->title[0])
+		snprintf(buf, len, "%.60s", e->id);
+	else if (twin)
+		snprintf(buf, len, "%.40s (%.20s)", e->title, e->version[0] ? e->version : e->id);
+	else
+		snprintf(buf, len, "%.60s", e->title);
+}
+
+/* What toybox's zcat makes of SRC, into DST. */
+static int gunzip_to(const char *src, const char *dst)
+{
+	pid_t pid = fork();
+	int st;
+
+	if (pid == 0) {
+		int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+
+		if (fd < 0 || dup2(fd, 1) < 0)
+			_exit(126);
+		execl("/bin/toybox", "zcat", src, (char *)NULL);
+		_exit(127);
+	}
+	if (pid < 0 || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st)) {
+		klog("loader: unpacking %s failed", src);
+		unlink(dst);
+		return -1;
+	}
+	return 0;
+}
+
+/* Several initrds are one: cpio archives can follow each other. */
+static int initrd_join(const struct bls_entry *e, const char *dst)
+{
+	static char buf[1 << 16];
+	char path[256];
+	int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600), in, i;
+	ssize_t n;
+
+	if (out < 0) {
+		klog("loader: %s: %s", dst, strerror(errno));
+		return -1;
+	}
+	for (i = 0; i < e->n_initrd; i++) {
+		snprintf(path, sizeof(path), "%s%s", loader_root, e->initrd[i]);
+		in = open(path, O_RDONLY | O_CLOEXEC);
+		if (in < 0)
+			goto fail;
+		while ((n = read(in, buf, sizeof(buf))) > 0)
+			if (write(out, buf, n) != n)
+				break;
+		close(in);
+		if (n != 0)
+			goto fail;
+	}
+	if (close(out) == 0)
+		return 0;
+	out = -1;
+fail:
+	klog("loader: joining the initrds of %s: %s", e->id, strerror(errno));
+	if (out >= 0)
+		close(out);
+	unlink(dst);
+	return -1;
+}
+
+/*
+ * Start an entry: its kernel (unpacked first if it is gzip; kexec_file_load takes an
+ * arm64 Image as it is), its initrds joined into one, its options as the command line.
+ * The kernel loads the next one and checks it before anything else happens; then the
+ * restart timer goes, the loader volume is unmounted, and reboot(2) jumps, through
+ * every driver's shutdown hook (the panel goes dark) and PSCI's CPU_OFF for the other
+ * cores. The hardware watchdog keeps running: the next kernel's mtk-wdt driver takes
+ * it over some ten seconds in, well inside its half minute. Returns only on failure.
+ */
+static int loader_boot(const struct bls_entry *e)
+{
+	char kpath[256], ipath[256];
+	unsigned char magic[2] = { 0 };
+	unsigned long flags = 0;
+	int kfd, ifd = -1, fd, err;
+	long ret;
+
+	snprintf(kpath, sizeof(kpath), "%s%s", loader_root, e->linux_path);
+	fd = open(kpath, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || read(fd, magic, 2) != 2) {
+		klog("loader: reading %s: %s", kpath, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	close(fd);
+	if (magic[0] == 0x1f && magic[1] == 0x8b) {
+		if (gunzip_to(kpath, "/tmp/kexec-linux") < 0)
+			return -1;
+		snprintf(kpath, sizeof(kpath), "/tmp/kexec-linux");
+	}
+	if (e->n_initrd == 1) {
+		snprintf(ipath, sizeof(ipath), "%s%s", loader_root, e->initrd[0]);
+	} else if (e->n_initrd > 1) {
+		if (initrd_join(e, "/tmp/kexec-initrd") < 0)
+			return -1;
+		snprintf(ipath, sizeof(ipath), "/tmp/kexec-initrd");
+	} else {
+		flags |= KEXEC_FILE_NO_INITRAMFS;
+	}
+	kfd = open(kpath, O_RDONLY | O_CLOEXEC);
+	if (e->n_initrd)
+		ifd = open(ipath, O_RDONLY | O_CLOEXEC);
+	if (kfd < 0 || (e->n_initrd && ifd < 0)) {
+		klog("loader: opening the kernel or initrd of %s: %s", e->id, strerror(errno));
+		ret = -1;
+		err = errno;
+	} else {
+		ret = syscall(SYS_kexec_file_load, kfd, ifd, strlen(e->options) + 1, e->options, flags);
+		err = errno;
+	}
+	if (kfd >= 0)
+		close(kfd);
+	if (ifd >= 0)
+		close(ifd);
+	unlink("/tmp/kexec-linux");
+	unlink("/tmp/kexec-initrd");
+	if (ret < 0) {
+		klog("loader: kexec_file_load of %s: %s", e->id, strerror(err));
+		return -1;
+	}
+	klog("loader: %s loaded, starting it: %s", e->id, e->options);
+	deadman_stop();
+	sync();
+	if (umount2(LOADER_MNT, 0) < 0)
+		klog("loader: umount %s: %s", LOADER_MNT, strerror(errno));
+	syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_KEXEC, NULL);
+	err = errno;
+	klog("loader: reboot(KEXEC): %s", strerror(err));
+	syscall(SYS_kexec_file_load, -1, -1, 0, NULL, KEXEC_FILE_UNLOAD);
+	return -1;
+}
+
+/*
+ * The boot menu, on the panel's text console: the boot entries of the loader volume,
+ * or, when there is none, what the recovery slot's kernel can start by itself (Android
+ * or a Linux from their volumes); then the helper's own shell for a host on the USB
+ * port (the place to repair or resize volumes from), LineageOS 19.1 by a restart into
+ * the boot slot, and power off. Volume keys move, the power key starts; the default
+ * starts by itself after SECONDS, and a key stops that clock and the restart that
+ * waits for a host. A menu nobody touches for IDLE seconds ends as well (*idled set),
+ * so that a tablet woken in a bag does not sit there with the panel lit.
+ */
+enum { BOOT_ANDROID, BOOT_LINUX, BOOT_RESCUE, BOOT_STOCK, BOOT_OFF, BOOT_ENTRY };
+
+struct menu_item {
+	int kind, entry;
+	char label[64];
+};
+
+static int boot_menu(const struct menu_item *item, int n, int sel, int seconds, int idle_limit,
+		     int *idled)
+{
+	int i, left = seconds > 0 ? seconds : -1, idle = 0;
 	int fds[MENU_KEYDEVS], nfd = 0;
 	int tty = open("/dev/tty1", O_WRONLY | O_NOCTTY | O_CLOEXEC);
 
-	if (access(ANDROID_INIT, X_OK) == 0 && (bc.lvm_vg[0] || bc.local_part[0] || bc.n_nbd))
-		item[n++] = BOOT_ANDROID;
-	if (bc.lvm_vg[0] && bc.linux_lv[0])
-		item[n++] = BOOT_LINUX;
-	item[n++] = BOOT_RESCUE;
-	item[n++] = BOOT_STOCK;
-	item[n++] = BOOT_OFF;
-	for (i = 0; i < n; i++)
-		if (!strcmp(bc.menu_default, word[item[i]]))
-			sel = i;
-	left = bc.menu_seconds > 0 ? bc.menu_seconds : -1;
-	klog("menu: %d entries, default \"%s\", %d s", n, label[item[sel]], bc.menu_seconds);
-
+	*idled = 0;
+	klog("menu: %d entries, default \"%s\", %d s", n, item[sel].label, seconds);
 	for (;;) {
 		int key;
 
 		if (tty >= 0) {
 			dprintf(tty, "\033[2J\033[H\033[?25l\n\n\n     Mi Pad 3\n\n\n");
 			for (i = 0; i < n; i++)
-				dprintf(tty, "   %s  %-28s\033[0m\n\n", i == sel ? "\033[7m >" : "  ",
-					label[item[i]]);
+				dprintf(tty, "   %s  %-44s\033[0m\n\n", i == sel ? "\033[7m >" : "  ",
+					item[i].label);
 			if (left >= 0)
 				dprintf(tty, "\n     starts in %d s\n", left);
 			dprintf(tty, "\n     Volume keys: move     Power key: start\n");
@@ -3332,10 +3756,13 @@ static int boot_menu(void)
 		if (!key) {
 			if (left > 0 && --left == 0)
 				break;
-			if (left < 0 && ++idle >= 120)
+			if (left < 0 && ++idle >= idle_limit) {
+				*idled = 1;
 				break;
+			}
 			continue;
 		}
+		deadman_stop();
 		left = -1;
 		idle = 0;
 		if (key == KEY_VOLUMEDOWN || key == KEY_DOWN)
@@ -3348,11 +3775,99 @@ static int boot_menu(void)
 	while (nfd > 0)
 		close(fds[--nfd]);
 	if (tty >= 0) {
-		dprintf(tty, "\033[2J\033[H\n\n\n     %s ...\n", label[item[sel]]);
+		dprintf(tty, "\033[2J\033[H\n\n\n     %s ...\n", item[sel].label);
 		close(tty);
 	}
-	klog("menu: \"%s\"", label[item[sel]]);
-	return item[sel];
+	klog("menu: \"%s\"%s", item[sel].label, *idled ? " (nobody there)" : "");
+	return sel;
+}
+
+/* A line on the panel under the menu's place, for a start that failed. */
+static void menu_say(const char *fmt, ...)
+{
+	int tty = open("/dev/tty1", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	va_list ap;
+
+	if (tty < 0)
+		return;
+	va_start(ap, fmt);
+	dprintf(tty, "\n     ");
+	vdprintf(tty, fmt, ap);
+	dprintf(tty, "\n");
+	va_end(ap);
+	close(tty);
+}
+
+/*
+ * The menu's lines and the default: the one-shot entry, loader.conf's default, the
+ * configuration's word (android, linux, rescue, stock, off), the first line.
+ */
+static int menu_build(struct menu_item *item, int *sel, int *seconds)
+{
+	static const char *const word[] = { "android", "linux", "rescue", "stock", "off" };
+	int n = 0, i, d = -1;
+
+	*seconds = bc.menu_seconds;
+	if (bc.loader_lv[0] && loader_open() == 0) {
+		for (i = 0; i < n_bls; i++) {
+			item[n].kind = BOOT_ENTRY;
+			item[n].entry = i;
+			loader_label(i, item[n].label, sizeof(item[n].label));
+			n++;
+		}
+		d = loader_find(loader_oneshot);
+		if (d < 0)
+			d = loader_find(loader_default);
+		if (loader_timeout >= 0)
+			*seconds = loader_timeout;
+	} else {
+		if (bc.loader_lv[0])
+			klog("loader: no boot entries, the built-in ones instead");
+		if (access(ANDROID_INIT, X_OK) == 0 && (bc.lvm_vg[0] || bc.local_part[0] || bc.n_nbd))
+			item[n++] = (struct menu_item){ BOOT_ANDROID, -1, "LineageOS 24" };
+		if (bc.lvm_vg[0] && bc.linux_lv[0])
+			item[n++] = (struct menu_item){ BOOT_LINUX, -1, "Linux" };
+	}
+	item[n++] = (struct menu_item){ BOOT_RESCUE, -1, "Rescue shell (USB)" };
+	item[n++] = (struct menu_item){ BOOT_STOCK, -1, "LineageOS 19.1 (restart)" };
+	item[n++] = (struct menu_item){ BOOT_OFF, -1, "Power off" };
+	for (i = 0; d < 0 && i < n; i++)
+		if (item[i].kind != BOOT_ENTRY && !strcmp(bc.menu_default, word[item[i].kind]))
+			d = i;
+	*sel = d < 0 ? 0 : d;
+	return n;
+}
+
+/*
+ * "cappu-helper entries [DIR]": what the boot menu would show from the loader
+ * directory DIR (default /boot, where Ubuntu mounts the volume), changing nothing.
+ */
+static int entries_show(const char *root)
+{
+	char label[64];
+	int i, d;
+
+	klog_stderr = 1;
+	loader_root = root ? root : LOADER_MNT;
+	loader_scan(0);
+	d = loader_find(loader_oneshot);
+	if (d < 0)
+		d = loader_find(loader_default);
+	if (d < 0 && n_bls)
+		d = 0;
+	printf("%s: %d entries, default \"%s\", one-shot \"%s\", timeout %d\n", loader_root,
+	       n_bls, loader_default, loader_oneshot, loader_timeout);
+	for (i = 0; i < n_bls; i++) {
+		const struct bls_entry *e = &bls[i];
+		int j;
+
+		loader_label(i, label, sizeof(label));
+		printf("%c %-44s %s\n    linux %s\n", i == d ? '*' : ' ', label, e->id, e->linux_path);
+		for (j = 0; j < e->n_initrd; j++)
+			printf("    initrd %s\n", e->initrd[j]);
+		printf("    options %s\n", e->options);
+	}
+	return n_bls ? 0 : 1;
 }
 
 /* A restart with a word for the kernel: "recovery" is the boot slot (LineageOS 19.1). */
@@ -3372,11 +3887,7 @@ static int restart_to(const char *arg)
  */
 static void rescue_mode(void)
 {
-	if (deadman_pid > 0) {
-		kill(deadman_pid, SIGKILL);
-		waitpid(deadman_pid, NULL, 0);
-		deadman_pid = 0;
-	}
+	deadman_stop();
 	if (host_seen)
 		host_seen->limit = 0;
 	screen_quiet(0);
@@ -3435,11 +3946,7 @@ static int linux_boot(void)
 	}
 	if (host_seen)
 		host_seen->limit = 0;
-	if (deadman_pid > 0) {
-		kill(deadman_pid, SIGKILL);
-		waitpid(deadman_pid, NULL, 0);
-		deadman_pid = 0;
-	}
+	deadman_stop();
 	android_handover = mono_now();
 	pid = fork();
 	if (pid == 0) {
@@ -3759,6 +4266,76 @@ out:
 	return ret;
 }
 
+/*
+ * "cappu-helper daemon": what init's children do for the system they hand over to
+ * (the charger and its guard, the USB gadget with its network address, the command
+ * server), for a system that was started on its own, by kexec from the boot menu, and
+ * runs this as a service. No restart timers: the system's service manager holds the
+ * hardware watchdog.
+ */
+static int daemon_main(const char *conf)
+{
+	char udc[64] = "";
+	pid_t pid;
+	int adv, fd;
+
+	daemon_mode = 1;
+	conf_path = conf ? conf : "/etc/cappu/helper.conf";
+	conf_read();
+	adv = usbc_sink();
+	charger_setup(adv);
+	usbhost_init();
+	pid = fork();
+	if (pid == 0)
+		_exit(charge_guard(adv));
+	if (pid < 0)
+		klog("daemon: fork: %s", strerror(errno));
+	/* started again: the gadget from the last time is still bound */
+	fd = open("/sys/kernel/config/usb_gadget/cappu/UDC", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (read(fd, udc, sizeof(udc) - 1) < 0)
+			udc[0] = 0;
+		close(fd);
+	}
+	if (udc[0] && udc[0] != '\n') {
+		if_config("usb0", bc.ip, bc.mask);
+		klog("daemon: the gadget is bound already");
+	} else {
+		standalone_gadget();
+	}
+	return serve(bc.shell_tty);
+}
+
+/* "cappu-helper alone": 0 unless another process is a charge guard */
+static int alone(void)
+{
+	char path[300], comm[32];
+	struct dirent *e;
+	DIR *d = opendir("/proc");
+	int found = 0;
+	ssize_t n;
+
+	while (d && !found && (e = readdir(d))) {
+		int fd;
+
+		if (e->d_name[0] < '1' || e->d_name[0] > '9' || atoi(e->d_name) == getpid())
+			continue;
+		snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		n = read(fd, comm, sizeof(comm) - 1);
+		close(fd);
+		comm[n > 0 ? n : 0] = 0;
+		found = !strcmp(comm, "cappu-charge\n");
+	}
+	if (d)
+		closedir(d);
+	if (found)
+		printf("a charge guard runs already (this system was started by the helper as init)\n");
+	return found;
+}
+
 static int init_main(void)
 {
 	static const struct { const char *src, *dir, *type; } fs[] = {
@@ -3793,7 +4370,26 @@ static int init_main(void)
 		_exit(charge_guard(adv));
 	conf_read();
 	if (bc.menu) {
-		switch (boot_menu()) {
+		struct menu_item item[LOADER_MAX + 5];
+		int n, sel, seconds, idled, failed = 0, kind;
+
+		n = menu_build(item, &sel, &seconds);
+		for (;;) {
+			/*
+			 * After an entry that did not start the menu waits for a key, and
+			 * nobody pressing one for two minutes means power off rather than
+			 * the same failure again.
+			 */
+			sel = boot_menu(item, n, sel, failed ? 0 : seconds, 120, &idled);
+			kind = failed && idled ? BOOT_OFF : item[sel].kind;
+			if (kind != BOOT_ENTRY)
+				break;
+			loader_boot(&bls[item[sel].entry]);
+			menu_say("%s did not start (dmesg has why)", item[sel].label);
+			sleep(3);
+			failed = 1;
+		}
+		switch (kind) {
 		case BOOT_STOCK:
 			restart_to("recovery");
 			break;
@@ -3830,6 +4426,12 @@ int main(int argc, char **argv)
 		return init_main();
 	if (argc == 4 && !strcmp(argv[1], "deadman"))
 		return deadman(atoi(argv[2]), argv[3]);
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "daemon"))
+		return daemon_main(argc == 3 ? argv[2] : NULL);
+	if (argc == 2 && !strcmp(argv[1], "alone"))
+		return alone();
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "entries"))
+		return entries_show(argc == 3 ? argv[2] : NULL);
 	if (argc == 4 && !strcmp(argv[1], "dump"))
 		return dump(strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
 	if (argc >= 2 && !strcmp(argv[1], "vblank"))

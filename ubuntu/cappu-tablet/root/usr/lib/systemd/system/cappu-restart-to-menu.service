@@ -1,0 +1,15 @@
+# Mi Pad 3 (cappu): once the system is up, a restart, a panic or a watchdog reset leads
+# back to the boot menu in the recovery slot. Until then the kernel's default stands
+# (fastboot), so a system that fails early cannot start itself in a loop. See
+# drivers/soc/mediatek/cappu-spike.c, cappu_spike.exit.
+[Unit]
+Description=Restarts lead back to the boot menu
+After=multi-user.target
+ConditionPathExists=/sys/module/cappu_spike/parameters/exit
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo recovery > /sys/module/cappu_spike/parameters/exit'
+
+[Install]
+WantedBy=multi-user.target

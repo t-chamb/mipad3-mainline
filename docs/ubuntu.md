@@ -29,8 +29,8 @@ record of the method; to run them elsewhere, change the paths in this table firs
 |---|---|
 | system | Ubuntu 26.04.1 LTS, arm64, from Ubuntu's `ubuntu-base-26.04.1-base-arm64.tar.gz`; systemd 259 |
 | where | the logical volume `linux_root` (10 GiB) in the volume group `cappu` on GPT entry 27; ext4 with the label `linux_root` |
-| started by | the "Linux" entry of the boot menu in the recovery slot |
-| kernel | the boot image's, everything built in, no modules; now `cappu-rc7-next` as `7.4.0-rc7-00132-gcbb0ece566e0`: its five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed"), and the top two (2026-12-23) give the video decoder's visible rectangle to GStreamer and fix a use-after-free in the GPU driver's job submission |
+| started by | the boot menu in the recovery slot, which since 2026-12-24 starts Ubuntu's own boot entry with kexec ("Its own kernel" below); the built-in "Linux" entry remains as the fallback |
+| kernel | since 2026-12-24 Ubuntu's own package, `linux-image-7.4.0-rc7-cappu-00133-g41dc832ed4ea` (`cappu-rc7-perf2` with `cappu-target.config`, 645 modules), with an initramfs-tools initrd; before that the boot image's, everything built in, no modules; then `cappu-rc7-next` as `7.4.0-rc7-00132-gcbb0ece566e0`: its five commits of 2026-12-22 change the display driver, cgroup moves and I/O settings ([lineageos-24.md](lineageos-24.md), "Interface speed"), and the top two (2026-12-23) give the video decoder's visible rectangle to GStreamer and fix a use-after-free in the GPU driver's job submission |
 | login | GDM, which logs the user in to the Ubuntu desktop without asking (Phosh until 2026-12-23) |
 | sessions | Ubuntu (GNOME Shell, from `ubuntu-desktop-minimal`; the default, with GNOME's touch keyboard and automatic rotation), Phosh, Lomiri |
 | keys | power; the touch keys as under Android in GNOME: left = overview, Home = application grid, Back = Escape (GSettings default + XKB option `cappu:back_as_escape`); volume keys reach GNOME but have no sound device |
@@ -68,6 +68,35 @@ children keep running under systemd, among them the feeder of the hardware watch
 
 The kernel command line is built in and forced (`CONFIG_CMDLINE_FORCE` in
 `cappu-spike.config`), so Ubuntu runs with the same one as Android.
+
+### Its own kernel (since 2026-12-24)
+
+The boot menu now starts Ubuntu with kexec from a boot entry on the volume `cappu/boot`
+(1 GiB, ext4, mounted on `/boot`); the design is in [multiboot.md](multiboot.md), "Boot
+entries and kexec". On Ubuntu's side it is ordinary Debian packaging:
+
+- The kernel is built with `make bindeb-pkg` from the kernel tree with the default
+  fragments plus `cappu-target.config` (the command line comes from the boot entry; no
+  debug information). Installing `linux-image-*.deb` runs initramfs-tools, which needs
+  `initramfs-tools` and `lvm2`.
+- The package `cappu-tablet` (`ubuntu/cappu-tablet/`, built by
+  `ubuntu/build-cappu-tablet.sh`, version 0.3 on the tablet) sets systemd's
+  `kernel-install` to the BLS layout on `/boot` with the entry token `ubuntu` and the
+  command line in `/etc/kernel/cmdline`, and its hooks in `/etc/kernel/postinst.d`,
+  `postrm.d` and `/usr/share/initramfs/post-update.d` add or remove the entry after each
+  kernel package or `update-initramfs`. An initramfs-tools hook puts the GPU, Wi-Fi and
+  Bluetooth firmware into the initrd, since those drivers are built in and ask for it
+  before the root is mounted.
+- `cappu-tablet.service` runs `cappu-helper daemon`: the charger guard, the USB gadget
+  (`usb0`, 10.77.0.2) and the serial shell, which the helper's own children provided
+  under the old handover. It does not start when those children are already there (the
+  fallback "Linux" entry). systemd feeds the hardware watchdog (`RuntimeWatchdogSec=30s`).
+- `cappu-boot list | default GLOB | timeout N | next ENTRY | reboot [ENTRY]` edits
+  `/boot/loader/loader.conf` and `/boot/loader/oneshot`.
+
+Tried on 2026-12-24: from the menu and by a kexec straight from a running Ubuntu, 11 s
+from kernel to "running", no failed units, GDM up, Wi-Fi, Bluetooth, the GPU and the USB
+link working.
 
 ## Building the root image
 
@@ -131,7 +160,7 @@ hash and the authorized key. Do not publish it.
 | USB network | NetworkManager keyfile `usb0.nmconnection`: 10.77.0.2/24, never the default route, link-local IPv6. `conf.d/cappu.conf`: the keyfile plugin, ifupdown devices managed, no random MAC address when scanning for Wi-Fi |
 | GPU | the environment variables under "Environment" below, and the mesa-cappu package |
 | sound | the PipeWire and WirePlumber units masked for every user; `/etc/asound.conf` makes ALSA's default PCM a null device |
-| restarts | `/etc/tmpfiles.d/cappu-reboot.conf` writes `recovery` to `/run/systemd/reboot-param` (see "Moving to the other systems") |
+| restarts | nothing in the image; the package `cappu-tablet` makes restarts go to the boot menu (see "Moving to the other systems"). Until 2026-12-24 `/etc/tmpfiles.d/cappu-reboot.conf` sent every restart to 19.1 |
 | journal, swap | journald at most 100M; zram of half the RAM (the kernel's zram has lz4 only) |
 | scale | `/etc/phosh/phoc.ini`: scale 2 on `DSI-1`. `/etc/deviceinfo/devices/xiaomi-cappu.yaml` for Lomiri: tablet, grid unit 16 (scale 2), WebKit DPR 2, portrait |
 | rotation | `61-sensor-local.hwdb` in `/etc/udev/hwdb.d/`, then `systemd-hwdb update` |
@@ -585,19 +614,16 @@ and no wake by the power key or the cover.
 
 ## Moving to the other systems
 
-A restart without an argument ends in LK's fastboot screen on this tablet; the word
-`recovery` starts the boot slot, LineageOS 19.1. The image writes `recovery` to
-`/run/systemd/reboot-param` at every boot, so a plain `systemctl reboot` from Ubuntu
-lands in LineageOS 19.1. Tried on 2026-12-21: in three runs that waited for it, 19.1 was
-on USB adb about a minute later. From there "restart to recovery" (`adb reboot recovery`) brings
-up the boot menu, which starts LineageOS 24 after 5 s on the default image. There is no
-one-step way from Ubuntu to LineageOS 24. All the ways between the systems:
-[multiboot.md](multiboot.md).
-
-Where a panic or a watchdog reset lands is the kernel's exit setting
-(`cappu_spike.exit`), `fastboot` until a running system writes another value. Nothing in
-the Ubuntu image writes it, so a panic or a watchdog reset under Ubuntu probably ends in
-fastboot. That is read from the code and has not been tried.
+Since 2026-12-24 `cappu-restart-to-menu.service` writes `recovery` to the kernel's exit
+setting (`cappu_spike.exit`) once `multi-user.target` is reached, so a plain
+`systemctl reboot`, a panic and a watchdog reset all end in the boot menu, which starts
+its default (LineageOS 24 on the tablet). `cappu-boot reboot ubuntu-*` comes back to
+Ubuntu; `cappu-boot next ENTRY` picks the entry for the next start only. Tried on
+2026-12-24: a plain restart reached LineageOS 24 through the menu. Before that the image
+wrote `recovery` to `/run/systemd/reboot-param` at every boot, which sent each restart
+to LineageOS 19.1 (the word `recovery` in a restart means the boot slot on this tablet);
+the file is gone from `build-rootfs.sh` and from the tablet. All the ways between the
+systems: [multiboot.md](multiboot.md).
 
 ## Not done and known issues
 

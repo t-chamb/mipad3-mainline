@@ -50,6 +50,23 @@ later fragment overrides an earlier one.
 | 6 | `cappu-sensors.config` | the IIO sensors |
 | 7 | `cappu-vcodec.config` | the video codecs |
 
+Two more fragments are added at the end for the kernels of the boot menu's kexec
+entries ([multiboot.md](multiboot.md), "Boot entries and kexec"):
+
+| Fragment | For | What it holds |
+|---|---|---|
+| `cappu-kexec.config` | the kernel of the recovery slot's menu image | `CONFIG_KEXEC_FILE` |
+| `cappu-target.config` | the kernels the menu starts (Ubuntu's package, LineageOS 24's entry) | the command line from the boot entry instead of the built-in one, `-cappu` as the local version, no debug information |
+
+The menu image: `S=KERNEL O=BUILD FRAGS="...the seven... cappu-kexec.config"
+tools/build-cappu.sh`, then `CONF=tools/android-boot-lvm-loader.conf IMG=NAME
+tools/mkandroid-bootimg.sh`. Ubuntu's kernel packages: configure the same way with
+`cappu-target.config` last, then `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+KDEB_PKGVERSION=... bindeb-pkg`; it writes `linux-image-*`, `linux-headers-*` and
+`linux-libc-dev` packages in the parent of the build directory. Put `TMPDIR` on a disk with room: the
+packaging copies the modules. `ubuntu/build-cappu-tablet.sh` builds the `cappu-tablet`
+package that installs and boots them.
+
 The fragments build their drivers in, not as modules (the five `=m` lines of
 `cappu-spike.config` are overridden by `cappu-sensors.config`). The modules the build also
 makes come from the arm64 defconfig; no script installs them.
@@ -119,7 +136,9 @@ Since 2026-12-20 the rc7 branches run on the tablet: first `cappu-rc7` (`cappu-m
 rebased onto v7.4-rc7) as 7.4.0-rc7-00108-gc1526e8aa3fa, then, from 2026-12-21,
 `cappu-rc7-next`, first as 7.4.0-rc7-00125-gb7de9ee683d6, from 2026-12-22 as
 7.4.0-rc7-00130-g86cba18691a4 since 2026-12-23 as 7.4.0-rc7-00131-g9918dd7deffd and then as
-7.4.0-rc7-00132-gcbb0ece566e0.
+7.4.0-rc7-00132-gcbb0ece566e0. Since 2026-12-24 the menu image and Ubuntu's kernel package
+are 7.4.0-rc7-00133-g41dc832ed4ea: one commit on top, the TPS65132 fix the kexec needed
+(branch `cappu-rc7-perf2` of t-chamb/linux).
 
 ## What goes into a boot image
 

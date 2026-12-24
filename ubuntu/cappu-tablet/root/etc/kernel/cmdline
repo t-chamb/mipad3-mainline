@@ -1,0 +1,1 @@
+root=/dev/mapper/cappu-linux_root ro rootwait quiet console=tty0 fbcon=font:TER16x32 panic=5 powervr.exp_hw_support=1 cma=128M clk_ignore_unused pd_ignore_unused regulator_ignore_unused initcall_blacklist=sysfb_init printk.devkmsg=on

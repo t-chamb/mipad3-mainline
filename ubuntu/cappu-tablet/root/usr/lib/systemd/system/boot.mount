@@ -1,0 +1,16 @@
+# Mi Pad 3 (cappu): the boot menu's volume, cappu/boot, where kernel-install puts
+# Ubuntu's kernels, initrds and boot entries (/etc/kernel/install.conf) and where
+# LineageOS 24's entry lives too. Not needed to run Ubuntu, so a missing volume does
+# not stop the boot.
+[Unit]
+Description=Boot entries (volume cappu/boot)
+Documentation=man:kernel-install(8)
+
+[Mount]
+What=/dev/mapper/cappu-boot
+Where=/boot
+Type=ext4
+Options=noatime,nodev,nosuid,noexec
+
+[Install]
+WantedBy=local-fs.target
